@@ -275,7 +275,7 @@ export function diffText(oldText, newText, maxLines = 40) {
  * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
  *                 untuk menentukan cara menyajikannya ke model
  */
-export async function executeTool(name, args, { cwd, confirm }) {
+export async function executeTool(name, args, { cwd, confirm, onBeforeWrite }) {
   switch (name) {
     case 'read_file': {
       const p = path.resolve(cwd, args.path);
@@ -299,6 +299,7 @@ export async function executeTool(name, args, { cwd, confirm }) {
           ?? `(${old.split('\n').length} → ${args.content.split('\n').length} lines, too large for diff preview)`;
         if (!(await confirm(`Overwrite ${args.path}?\n${diff}`))) return 'CANCELLED by user';
       }
+      onBeforeWrite?.(p);
       writeFileSync(p, args.content);
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
@@ -332,6 +333,7 @@ export async function executeTool(name, args, { cwd, confirm }) {
       const diff = diffText(src, next)
         ?? `(${src.split('\n').length} → ${next.split('\n').length} lines, too large for diff preview)`;
       if (!(await confirm(`Edit ${args.path}?\n${diff}`))) return 'CANCELLED by user';
+      onBeforeWrite?.(p);
       writeFileSync(p, next);
       return `edited ${args.path} (${count} occurrence${count > 1 ? 's' : ''} replaced)`;
     }

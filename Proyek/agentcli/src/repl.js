@@ -39,6 +39,7 @@ import {
   formatSessions,
 } from './session.js';
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
+import { CheckpointStore, formatUndoResult } from './checkpoint.js';
 
 /**
  * Batas maksimum ronde tool loop.
@@ -91,6 +92,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
   const messages = [{ role: 'system', content: buildSystem(cwd) }];
   const usage = new UsageTracker();
   const onUsage = (u) => usage.record(u, client.model);
+  const checkpoints = new CheckpointStore(sessionId);
 
   const applySession = (loaded) => {
     const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
@@ -99,6 +101,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
     }
     messages.splice(0, messages.length, ...restored);
     sessionId = loaded.id;
+    checkpoints.reset(sessionId);
     const turns = messages.filter((m) => m.role === 'user').length;
     console.log(green(`sesi dimuat: ${sessionId} (${turns} turn)`));
   };
@@ -195,6 +198,19 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       }
       continue;
     }
+    if (input === '/checkpoints') {
+      console.log(checkpoints.formatList(cwd));
+      continue;
+    }
+    if (input === '/undo' || input.startsWith('/undo ')) {
+      const ref = input.slice('/undo'.length).trim() || null;
+      const res = checkpoints.undo(ref, messages);
+      console.log(res.ok ? green(formatUndoResult(res, cwd)) : yellow(res.reason));
+      if (res.ok && messages.some((m) => m.role === 'user')) {
+        try { saveSession({ id: sessionId, cwd, model: client.model, messages }); } catch { /* non-fatal */ }
+      }
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
@@ -203,6 +219,8 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
         '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
         '  /sessions        daftar sesi tersimpan',
         '  /resume [no|id]  lanjutkan sesi sebelumnya',
+        '  /checkpoints     daftar checkpoint file yang bisa di-undo',
+        '  /undo [no]       kembalikan file & percakapan ke sebelum checkpoint',
         '  /stats (/cost)   statistik token & estimasi biaya sesi',
         '  /compact [fokus] padatkan riwayat percakapan lama menjadi ringkasan',
         '  /clear           reset riwayat percakapan (mulai sesi baru)',
@@ -218,6 +236,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       messages.length = 0;
       messages.push({ role: 'system', content: buildSystem(cwd) });
       sessionId = createSessionId();
+      checkpoints.reset(sessionId);
       usage.reset();
       console.log(dim('konteks di-reset'));
       continue;
@@ -229,6 +248,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       return;
     }
 
+    checkpoints.beginTurn(input, messages.length);
     messages.push({ role: 'user', content: input });
 
     try {
@@ -271,7 +291,11 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
 
           let result;
           try {
-            result = await executeTool(name, args, { cwd, confirm });
+            result = await executeTool(name, args, {
+              cwd,
+              confirm,
+              onBeforeWrite: (p) => checkpoints.captureFile(p),
+            });
           } catch (err) {
             // Tool melempar error (file tidak ada dll) → pesan error dikembalikan
             // ke model sebagai hasil tool, biarkan dia bisa mengoreksi diri sendiri
@@ -292,6 +316,8 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       console.log(red(`error: ${err.message}`));
       while (messages.length && messages.at(-1).role !== 'user') messages.pop();
       if (messages.at(-1)?.role === 'user') messages.pop();
+    } finally {
+      checkpoints.commitTurn();
     }
   }
   rl.close();

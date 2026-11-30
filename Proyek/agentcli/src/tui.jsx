@@ -37,6 +37,7 @@ import {
   messagesToBlocks,
 } from './session.js';
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
+import { CheckpointStore, formatUndoResult } from './checkpoint.js';
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
@@ -117,6 +118,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const modeRef = useRef('auto');
   const sessionIdRef = useRef(initRef.current.sid);
   const usageRef = useRef(new UsageTracker());
+  const checkpointsRef = useRef(null);
+  if (!checkpointsRef.current) checkpointsRef.current = new CheckpointStore(initRef.current.sid);
   // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
   const convoRef = useRef(initRef.current.convo);
 
@@ -181,6 +184,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           '/skills [nama]   daftar skill / tampilkan isi',
           '/sessions        daftar sesi tersimpan',
           '/resume [no|id]  lanjutkan sesi sebelumnya',
+          '/checkpoints     daftar checkpoint file',
+          '/undo [no]       kembalikan file & giliran terakhir',
           '/stats (/cost)   statistik token & estimasi biaya',
           '/compact [fokus] padatkan riwayat percakapan lama',
           '/clear           reset riwayat percakapan',
@@ -278,12 +283,37 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       if (restored[0]?.role !== 'system') restored.unshift({ role: 'system', content: buildSystem(cwd) });
       convoRef.current = restored;
       sessionIdRef.current = loaded.id;
+      checkpointsRef.current.reset(loaded.id);
       const turns = restored.filter((m) => m.role === 'user').length;
       setMessages([
         ...messagesToBlocks(restored),
         { kind: 'assistant', text: `sesi dimuat: ${loaded.id} (${turns} turn)` },
       ]);
       setStaticEpoch((e) => e + 1);
+      setInput('');
+      return;
+    }
+    if (text === '/checkpoints') {
+      push({ kind: 'assistant', text: checkpointsRef.current.formatList(cwd) });
+      setInput('');
+      return;
+    }
+    if (text === '/undo' || text.startsWith('/undo ')) {
+      const ref = text.slice('/undo'.length).trim() || null;
+      const res = checkpointsRef.current.undo(ref, convoRef.current);
+      if (!res.ok) {
+        push({ kind: 'assistant', text: res.reason });
+      } else {
+        setMessages([
+          ...messagesToBlocks(convoRef.current),
+          { kind: 'assistant', text: formatUndoResult(res, cwd) },
+        ]);
+        setStaticEpoch((e) => e + 1);
+        setUsageTick((t) => t + 1);
+        if (convoRef.current.some((m) => m.role === 'user')) {
+          try { saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convoRef.current }); } catch { /* non-fatal */ }
+        }
+      }
       setInput('');
       return;
     }
@@ -325,6 +355,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       // Rebuild + ID sesi baru: sesi sebelumnya tetap aman di disk.
       convoRef.current = [{ role: 'system', content: buildSystem(cwd) }];
       sessionIdRef.current = createSessionId();
+      checkpointsRef.current.reset(sessionIdRef.current);
       usageRef.current.reset();
       setUsageTick((t) => t + 1);
       setInput('');
@@ -336,6 +367,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
     push({ kind: 'user', text });
 
     const convo = convoRef.current;
+    checkpointsRef.current.beginTurn(text, convo.length);
     convo.push({ role: 'user', content: text });
 
     // Dialog konfirmasi: promise yang di-resolve oleh useInput y/n di App.
@@ -372,7 +404,11 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           try { args = JSON.parse(call.function.arguments || '{}'); } catch {}
           let result, error = false;
           try {
-            result = await executeTool(call.function.name, args, { cwd, confirm });
+            result = await executeTool(call.function.name, args, {
+              cwd,
+              confirm,
+              onBeforeWrite: (p) => checkpointsRef.current.captureFile(p),
+            });
           } catch (err) {
             result = err.message; error = true;
           }
@@ -393,6 +429,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       if (convo.at(-1)?.role === 'user') convo.pop();
       resetLive(); // buang teks parsial: blok error di bawah menggantikannya
       push({ kind: 'assistant', text: `error: ${err.message}` });
+    } finally {
+      checkpointsRef.current.commitTurn();
     }
     setBusy(false); busyRef.current = false;
   }, [input, cwd, push, stream, scheduleLive, resetLive, onUsage, client]);

@@ -2,7 +2,7 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, Static, useInput } from "ink";
 import Spinner from "ink-spinner";
-import { readFileSync as readFileSync5 } from "node:fs";
+import { readFileSync as readFileSync6 } from "node:fs";
 
 // src/tools.js
 import { execSync } from "node:child_process";
@@ -270,7 +270,7 @@ function diffText(oldText, newText, maxLines = 40) {
   return shown.join("\n") + (ops.length > shown.length ? `
 ... (${ops.length - shown.length} more changed lines)` : "");
 }
-async function executeTool(name, args, { cwd, confirm }) {
+async function executeTool(name, args, { cwd, confirm, onBeforeWrite }) {
   switch (name) {
     case "read_file": {
       const p = path3.resolve(cwd, args.path);
@@ -291,6 +291,7 @@ async function executeTool(name, args, { cwd, confirm }) {
         if (!await confirm(`Overwrite ${args.path}?
 ${diff}`)) return "CANCELLED by user";
       }
+      onBeforeWrite?.(p);
       writeFileSync(p, args.content);
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
@@ -313,6 +314,7 @@ ${diff}`)) return "CANCELLED by user";
       const diff = diffText(src, next) ?? `(${src.split("\n").length} \u2192 ${next.split("\n").length} lines, too large for diff preview)`;
       if (!await confirm(`Edit ${args.path}?
 ${diff}`)) return "CANCELLED by user";
+      onBeforeWrite?.(p);
       writeFileSync(p, next);
       return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
@@ -627,19 +629,19 @@ function createSessionId() {
   return `${ts}-${rand}`;
 }
 function saveSession({ id, cwd, model, messages }) {
-  const safeId = safeSessionId(id);
+  const safeId2 = safeSessionId(id);
   const dir = sessionsDir();
   mkdirSync(dir, { recursive: true });
   const payload = {
-    id: safeId,
+    id: safeId2,
     cwd,
     model,
     updatedAt: Date.now(),
     messages
   };
-  writeFileSync2(path5.join(dir, `${safeId}.json`), JSON.stringify(payload));
+  writeFileSync2(path5.join(dir, `${safeId2}.json`), JSON.stringify(payload));
   pruneSessions();
-  return safeId;
+  return safeId2;
 }
 function pruneSessions() {
   try {
@@ -705,8 +707,8 @@ function loadSession(ref) {
 }
 function readSession(id) {
   try {
-    const safeId = safeSessionId(id);
-    return JSON.parse(readFileSync4(path5.join(sessionsDir(), `${safeId}.json`), "utf8"));
+    const safeId2 = safeSessionId(id);
+    return JSON.parse(readFileSync4(path5.join(sessionsDir(), `${safeId2}.json`), "utf8"));
   } catch {
     return null;
   }
@@ -753,6 +755,205 @@ function messagesToBlocks(messages) {
   return blocks;
 }
 
+// src/checkpoint.js
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync5, writeFileSync as writeFileSync3, statSync as statSync3, unlinkSync as unlinkSync2, existsSync } from "node:fs";
+import path6 from "node:path";
+var MAX_CHECKPOINTS = 30;
+var MAX_SNAPSHOT_BYTES = 512 * 1024;
+function checkpointsDir() {
+  return path6.join(configDir(), "checkpoints");
+}
+function safeId(id) {
+  const clean = String(id ?? "").trim();
+  if (!clean || clean === "." || clean === ".." || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+    throw new Error(`Invalid checkpoint session id: ${id}`);
+  }
+  return clean;
+}
+var CheckpointStore = class {
+  /**
+   * @param {string} sessionId
+   */
+  constructor(sessionId) {
+    this.items = [];
+    this.draft = null;
+    this.sessionId = null;
+    this.reset(sessionId);
+  }
+  /**
+   * Pindah ke sessionId baru (mis. saat `/clear` atau `/resume`) dan muat
+   * checkpoint milik sesi tersebut bila ada di disk.
+   *
+   * @param {string} sessionId
+   */
+  reset(sessionId) {
+    this.sessionId = safeId(sessionId);
+    this.draft = null;
+    this.items = this.#load();
+  }
+  #filePath() {
+    return path6.join(checkpointsDir(), `${this.sessionId}.json`);
+  }
+  #load() {
+    try {
+      const data = JSON.parse(readFileSync5(this.#filePath(), "utf8"));
+      return Array.isArray(data) ? data : [];
+    } catch {
+      return [];
+    }
+  }
+  #save() {
+    try {
+      mkdirSync2(checkpointsDir(), { recursive: true });
+      writeFileSync3(this.#filePath(), JSON.stringify(this.items));
+    } catch {
+    }
+  }
+  /**
+   * Mulai rekaman turn baru sebelum pesan user dikirim ke model.
+   *
+   * @param {string} label       - teks permintaan user
+   * @param {number} convoLength - panjang array messages sebelum turn ini dimulai
+   */
+  beginTurn(label, convoLength) {
+    this.draft = {
+      id: Date.now(),
+      createdAt: Date.now(),
+      label: String(label ?? "").replace(/\s+/g, " ").trim().slice(0, 60),
+      convoLength,
+      files: {}
+    };
+  }
+  /**
+   * Snapshot satu file sebelum dimodifikasi.
+   * Hanya merekam kondisi PERTAMA dalam satu turn agar beberapa edit beruntun
+   * tetap kembali ke kondisi awal sebelum turn.
+   *
+   * @param {string} absPath - path absolut file target
+   */
+  captureFile(absPath) {
+    if (!this.draft) return;
+    const p = path6.resolve(absPath);
+    if (Object.prototype.hasOwnProperty.call(this.draft.files, p)) return;
+    try {
+      const st = statSync3(p);
+      if (st.size > MAX_SNAPSHOT_BYTES) {
+        this.draft.files[p] = { existed: true, skipped: true, content: null };
+      } else {
+        this.draft.files[p] = { existed: true, skipped: false, content: readFileSync5(p, "utf8") };
+      }
+    } catch {
+      this.draft.files[p] = { existed: false, skipped: false, content: null };
+    }
+  }
+  /**
+   * Simpan draft turn ke daftar checkpoint bila ada minimal satu file yang berubah.
+   *
+   * @returns {object|null} checkpoint tersimpan, atau null bila turn tidak mengubah file
+   */
+  commitTurn() {
+    const d = this.draft;
+    this.draft = null;
+    if (!d || !Object.keys(d.files).length) return null;
+    this.items.push(d);
+    if (this.items.length > MAX_CHECKPOINTS) {
+      this.items.splice(0, this.items.length - MAX_CHECKPOINTS);
+    }
+    this.#save();
+    return d;
+  }
+  /** @returns {Array<object>} */
+  list() {
+    return this.items;
+  }
+  /**
+   * Kembalikan perubahan file dari checkpoint terakhir atau dari checkpoint bernomor `ref`
+   * (1-based) secara berurutan mundur (cascade), sekaligus mundurkan `messages` jika diberikan.
+   *
+   * @param {string|number|null} [ref]  - nomor 1-based (null = checkpoint terakhir)
+   * @param {Array<object>|null} [messages] - array percakapan yang ikut dimundurkan
+   * @returns {{ok: boolean, reason?: string, undoneCount?: number, restored?: string[], deleted?: string[], skipped?: string[], label?: string}}
+   */
+  undo(ref = null, messages = null) {
+    if (!this.items.length) {
+      return { ok: false, reason: "belum ada checkpoint untuk di-undo" };
+    }
+    let targetIdx = this.items.length - 1;
+    if (ref !== null && ref !== void 0 && String(ref).trim() !== "") {
+      const n = Number.parseInt(String(ref).trim(), 10);
+      if (!Number.isInteger(n) || String(n) !== String(ref).trim() || n < 1 || n > this.items.length) {
+        return { ok: false, reason: `checkpoint "${ref}" tidak valid (tersedia: 1..${this.items.length})` };
+      }
+      targetIdx = n - 1;
+    }
+    const toUndo = this.items.slice(targetIdx);
+    const restored = /* @__PURE__ */ new Set();
+    const deleted = /* @__PURE__ */ new Set();
+    const skipped = /* @__PURE__ */ new Set();
+    for (let i = toUndo.length - 1; i >= 0; i--) {
+      const cp = toUndo[i];
+      for (const [filePath, snap] of Object.entries(cp.files)) {
+        if (snap.skipped) {
+          skipped.add(filePath);
+          continue;
+        }
+        if (snap.existed) {
+          mkdirSync2(path6.dirname(filePath), { recursive: true });
+          writeFileSync3(filePath, snap.content);
+          deleted.delete(filePath);
+          restored.add(filePath);
+        } else {
+          if (existsSync(filePath)) {
+            try {
+              unlinkSync2(filePath);
+            } catch {
+            }
+          }
+          restored.delete(filePath);
+          deleted.add(filePath);
+        }
+      }
+    }
+    const target = this.items[targetIdx];
+    this.items.splice(targetIdx);
+    this.#save();
+    if (Array.isArray(messages) && typeof target.convoLength === "number" && target.convoLength >= 1 && target.convoLength <= messages.length) {
+      messages.splice(target.convoLength);
+    }
+    return {
+      ok: true,
+      undoneCount: toUndo.length,
+      label: target.label,
+      restored: [...restored],
+      deleted: [...deleted],
+      skipped: [...skipped]
+    };
+  }
+  /**
+   * Format daftar checkpoint untuk perintah `/checkpoints`.
+   *
+   * @param {string} cwd
+   * @returns {string}
+   */
+  formatList(cwd) {
+    if (!this.items.length) return "belum ada checkpoint pada sesi ini";
+    return this.items.map((cp, i) => {
+      const when = new Date(cp.createdAt).toISOString().slice(0, 16).replace("T", " ");
+      const files = Object.keys(cp.files).map((f) => path6.relative(cwd, f) || f);
+      return `${String(i + 1).padStart(2)}. [${when}] "${cp.label}" (${files.length} file: ${files.join(", ")})`;
+    }).join("\n");
+  }
+};
+function formatUndoResult(res, cwd) {
+  if (!res.ok) return res.reason;
+  const rel = (p) => path6.relative(cwd, p) || p;
+  const lines = [`undo berhasil (${res.undoneCount} checkpoint dikembalikan \u2014 "${res.label}")`];
+  for (const f of res.restored) lines.push(`  dipulihkan: ${rel(f)}`);
+  for (const f of res.deleted) lines.push(`  dihapus   : ${rel(f)}`);
+  for (const f of res.skipped) lines.push(`  dilewati  : ${rel(f)} (>512KB)`);
+  return lines.join("\n");
+}
+
 // src/repl.js
 var MAX_MODEL_LIST = 30;
 async function fetchModels(client, filter) {
@@ -780,7 +981,7 @@ function switchModel(client, model) {
 var MAX_TOOL_ROUNDS = 25;
 var VERSION = (() => {
   try {
-    return JSON.parse(readFileSync5(new URL("../package.json", import.meta.url), "utf8")).version;
+    return JSON.parse(readFileSync6(new URL("../package.json", import.meta.url), "utf8")).version;
   } catch {
     return "dev";
   }
@@ -834,6 +1035,8 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const modeRef = useRef("auto");
   const sessionIdRef = useRef(initRef.current.sid);
   const usageRef = useRef(new UsageTracker());
+  const checkpointsRef = useRef(null);
+  if (!checkpointsRef.current) checkpointsRef.current = new CheckpointStore(initRef.current.sid);
   const convoRef = useRef(initRef.current.convo);
   const onUsage = useCallback((u) => {
     usageRef.current.record(u, client.model);
@@ -876,6 +1079,8 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
           "/skills [nama]   daftar skill / tampilkan isi",
           "/sessions        daftar sesi tersimpan",
           "/resume [no|id]  lanjutkan sesi sebelumnya",
+          "/checkpoints     daftar checkpoint file",
+          "/undo [no]       kembalikan file & giliran terakhir",
           "/stats (/cost)   statistik token & estimasi biaya",
           "/compact [fokus] padatkan riwayat percakapan lama",
           "/clear           reset riwayat percakapan",
@@ -972,12 +1177,40 @@ lanjutkan: /resume <nomor|id>` : body
       if (restored[0]?.role !== "system") restored.unshift({ role: "system", content: buildSystem(cwd) });
       convoRef.current = restored;
       sessionIdRef.current = loaded.id;
+      checkpointsRef.current.reset(loaded.id);
       const turns = restored.filter((m) => m.role === "user").length;
       setMessages([
         ...messagesToBlocks(restored),
         { kind: "assistant", text: `sesi dimuat: ${loaded.id} (${turns} turn)` }
       ]);
       setStaticEpoch((e) => e + 1);
+      setInput("");
+      return;
+    }
+    if (text === "/checkpoints") {
+      push({ kind: "assistant", text: checkpointsRef.current.formatList(cwd) });
+      setInput("");
+      return;
+    }
+    if (text === "/undo" || text.startsWith("/undo ")) {
+      const ref = text.slice("/undo".length).trim() || null;
+      const res = checkpointsRef.current.undo(ref, convoRef.current);
+      if (!res.ok) {
+        push({ kind: "assistant", text: res.reason });
+      } else {
+        setMessages([
+          ...messagesToBlocks(convoRef.current),
+          { kind: "assistant", text: formatUndoResult(res, cwd) }
+        ]);
+        setStaticEpoch((e) => e + 1);
+        setUsageTick((t) => t + 1);
+        if (convoRef.current.some((m) => m.role === "user")) {
+          try {
+            saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convoRef.current });
+          } catch {
+          }
+        }
+      }
       setInput("");
       return;
     }
@@ -1021,6 +1254,7 @@ lanjutkan: /resume <nomor|id>` : body
       setStaticEpoch((e) => e + 1);
       convoRef.current = [{ role: "system", content: buildSystem(cwd) }];
       sessionIdRef.current = createSessionId();
+      checkpointsRef.current.reset(sessionIdRef.current);
       usageRef.current.reset();
       setUsageTick((t) => t + 1);
       setInput("");
@@ -1031,6 +1265,7 @@ lanjutkan: /resume <nomor|id>` : body
     busyRef.current = true;
     push({ kind: "user", text });
     const convo = convoRef.current;
+    checkpointsRef.current.beginTurn(text, convo.length);
     convo.push({ role: "user", content: text });
     const confirm = (q) => {
       if (modeRef.current === "auto") {
@@ -1061,7 +1296,11 @@ lanjutkan: /resume <nomor|id>` : body
           }
           let result, error = false;
           try {
-            result = await executeTool(call.function.name, args, { cwd, confirm });
+            result = await executeTool(call.function.name, args, {
+              cwd,
+              confirm,
+              onBeforeWrite: (p) => checkpointsRef.current.captureFile(p)
+            });
           } catch (err) {
             result = err.message;
             error = true;
@@ -1081,6 +1320,8 @@ lanjutkan: /resume <nomor|id>` : body
       if (convo.at(-1)?.role === "user") convo.pop();
       resetLive();
       push({ kind: "assistant", text: `error: ${err.message}` });
+    } finally {
+      checkpointsRef.current.commitTurn();
     }
     setBusy(false);
     busyRef.current = false;
