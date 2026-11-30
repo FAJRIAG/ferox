@@ -430,6 +430,183 @@ ${catalog}`;
 // src/repl.js
 import readline from "node:readline/promises";
 
+// src/usage.js
+var MODEL_RATES = [
+  ["-free", 0, 0],
+  [":free", 0, 0],
+  ["gpt-4o-mini", 0.15, 0.6],
+  ["gpt-4o", 2.5, 10],
+  ["gpt-4.1-mini", 0.4, 1.6],
+  ["gpt-4.1-nano", 0.1, 0.4],
+  ["gpt-4.1", 2, 8],
+  ["claude-opus", 15, 75],
+  ["claude-sonnet", 3, 15],
+  ["claude-haiku", 0.8, 4],
+  ["gemini-2.5-pro", 1.25, 10],
+  ["gemini-2.5-flash", 0.15, 0.6],
+  ["deepseek-reasoner", 0.55, 2.19],
+  ["deepseek-chat", 0.27, 1.1],
+  ["llama-3.3-70b", 0.59, 0.79]
+];
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  return Math.ceil(String(text).length / 4);
+}
+function estimateMessagesTokens(messages) {
+  let total = 0;
+  for (const m of messages ?? []) {
+    total += 4;
+    if (m.content) total += estimateTextTokens(m.content);
+    if (m.tool_calls?.length) total += estimateTextTokens(JSON.stringify(m.tool_calls));
+  }
+  return total;
+}
+function estimateCost(model, promptTokens, completionTokens) {
+  const m = String(model ?? "").toLowerCase();
+  for (const [pat, inp, out] of MODEL_RATES) {
+    if (m.includes(pat)) {
+      return (promptTokens * inp + completionTokens * out) / 1e6;
+    }
+  }
+  return null;
+}
+function formatTokenCount(n) {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+function formatUsd(usd) {
+  if (usd === 0) return "$0.00";
+  if (usd < 1e-4) return "<$0.0001";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+var UsageTracker = class {
+  constructor() {
+    this.reset();
+  }
+  reset() {
+    this.requests = 0;
+    this.promptTokens = 0;
+    this.completionTokens = 0;
+    this.totalTokens = 0;
+    this.costUsd = 0;
+    this.hasCost = false;
+    this.hasEstimated = false;
+  }
+  /**
+   * Catat penggunaan dari satu panggilan chat().
+   *
+   * @param {{promptTokens: number, completionTokens: number, totalTokens?: number, estimated?: boolean}} usage
+   * @param {string} model
+   */
+  record(usage, model) {
+    if (!usage) return;
+    const p = Number(usage.promptTokens) || 0;
+    const c = Number(usage.completionTokens) || 0;
+    const t = Number(usage.totalTokens) || p + c;
+    this.requests += 1;
+    this.promptTokens += p;
+    this.completionTokens += c;
+    this.totalTokens += t;
+    if (usage.estimated) this.hasEstimated = true;
+    const cost = estimateCost(model, p, c);
+    if (cost !== null) {
+      this.costUsd += cost;
+      this.hasCost = true;
+    }
+  }
+  /**
+   * Ringkasan teks multi-baris untuk perintah `/stats` dan `/cost`.
+   *
+   * @param {Array<object>} messages
+   * @param {string} model
+   * @returns {string}
+   */
+  formatSummary(messages, model) {
+    const ctxTokens = estimateMessagesTokens(messages);
+    const estMark = this.hasEstimated ? " (estimasi)" : "";
+    const costStr = this.hasCost ? formatUsd(this.costUsd) : this.requests === 0 ? "$0.00" : "tidak diketahui (model kustom)";
+    return [
+      `model        : ${model}`,
+      `request      : ${this.requests}`,
+      `token masuk  : ${formatTokenCount(this.promptTokens)} (${this.promptTokens})${estMark}`,
+      `token keluar : ${formatTokenCount(this.completionTokens)} (${this.completionTokens})${estMark}`,
+      `total token  : ${formatTokenCount(this.totalTokens)} (${this.totalTokens})${estMark}`,
+      `konteks aktif: ~${formatTokenCount(ctxTokens)} tok (${messages.length} pesan)`,
+      `estimasi $   : ${costStr}`
+    ].join("\n");
+  }
+  /**
+   * Ringkasan satu baris untuk footer TUI.
+   *
+   * @param {Array<object>} messages
+   * @returns {string}
+   */
+  formatFooter(messages) {
+    const tok = this.totalTokens > 0 ? `${this.hasEstimated ? "~" : ""}${formatTokenCount(this.totalTokens)} tok` : `~${formatTokenCount(estimateMessagesTokens(messages))} ctx`;
+    return this.hasCost ? `${tok} \xB7 ${formatUsd(this.costUsd)}` : tok;
+  }
+};
+async function compactMessages(client, messages, { instruction = "", keepTurns = 2, onUsage } = {}) {
+  const userIndices = [];
+  for (let i = 1; i < messages.length; i++) {
+    if (messages[i].role === "user") userIndices.push(i);
+  }
+  if (userIndices.length <= keepTurns || messages.length <= 4) {
+    return { compacted: false, reason: "riwayat masih pendek, belum perlu dipadatkan" };
+  }
+  const splitIdx = userIndices[userIndices.length - keepTurns];
+  const head = messages[0];
+  const oldMsgs = messages.slice(1, splitIdx);
+  const tail = messages.slice(splitIdx);
+  if (!oldMsgs.length) {
+    return { compacted: false, reason: "tidak ada giliran lama untuk dipadatkan" };
+  }
+  const transcript = oldMsgs.map((m) => {
+    if (m.role === "tool") return `[tool]: ${String(m.content ?? "").slice(0, 500)}`;
+    const tools = m.tool_calls?.length ? ` [calls: ${m.tool_calls.map((t) => t.function?.name).join(", ")}]` : "";
+    return `[${m.role}]${tools}: ${String(m.content ?? "").slice(0, 1500)}`;
+  }).join("\n");
+  const focus = instruction ? `
+Special focus requested by user: ${instruction}` : "";
+  const summaryPrompt = [
+    {
+      role: "system",
+      content: "You summarize coding agent conversations concisely so work can continue seamlessly. Preserve: key goals, decisions, modified file paths, errors found, and pending tasks. Use terse bullet points. Never invent details."
+    },
+    {
+      role: "user",
+      content: `Summarize this earlier conversation:${focus}
+
+${transcript}`
+    }
+  ];
+  const beforeCount = messages.length;
+  const beforeTokens = estimateMessagesTokens(messages);
+  const msg = await client.chat(summaryPrompt, void 0, { onUsage });
+  const summary = String(msg?.content ?? "").trim();
+  if (!summary) {
+    return { compacted: false, reason: "model mengembalikan ringkasan kosong" };
+  }
+  const compactedArr = [
+    head,
+    { role: "user", content: `[Ringkasan percakapan sebelumnya]
+${summary}` },
+    { role: "assistant", content: "Dipahami. Konteks sebelumnya sudah diringkas, saya lanjutkan." },
+    ...tail
+  ];
+  messages.splice(0, messages.length, ...compactedArr);
+  return {
+    compacted: true,
+    beforeCount,
+    afterCount: messages.length,
+    beforeTokens,
+    afterTokens: estimateMessagesTokens(messages),
+    summary
+  };
+}
+
 // src/session.js
 import { mkdirSync, readdirSync as readdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2, unlinkSync } from "node:fs";
 import path5 from "node:path";
@@ -648,6 +825,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const [pending, setPending] = useState(null);
   const [modelPicker, setModelPicker] = useState(null);
   const [modelName, setModelName] = useState(client.model);
+  const [usageTick, setUsageTick] = useState(0);
   const [notice, setNotice] = useState(true);
   const [live, setLive] = useState("");
   const liveRef = useRef("");
@@ -655,7 +833,12 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const busyRef = useRef(false);
   const modeRef = useRef("auto");
   const sessionIdRef = useRef(initRef.current.sid);
+  const usageRef = useRef(new UsageTracker());
   const convoRef = useRef(initRef.current.convo);
+  const onUsage = useCallback((u) => {
+    usageRef.current.record(u, client.model);
+    setUsageTick((t) => t + 1);
+  }, [client]);
   const scheduleLive = useCallback(() => {
     if (liveTimerRef.current) return;
     liveTimerRef.current = setTimeout(() => {
@@ -693,6 +876,8 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
           "/skills [nama]   daftar skill / tampilkan isi",
           "/sessions        daftar sesi tersimpan",
           "/resume [no|id]  lanjutkan sesi sebelumnya",
+          "/stats (/cost)   statistik token & estimasi biaya",
+          "/compact [fokus] padatkan riwayat percakapan lama",
           "/clear           reset riwayat percakapan",
           "/exit            keluar",
           "shift+tab        ganti mode auto/confirm",
@@ -796,11 +981,48 @@ lanjutkan: /resume <nomor|id>` : body
       setInput("");
       return;
     }
+    if (text === "/stats" || text === "/cost") {
+      push({ kind: "assistant", text: usageRef.current.formatSummary(convoRef.current, client.model) });
+      setInput("");
+      return;
+    }
+    if (text === "/compact" || text.startsWith("/compact ")) {
+      const instruction = text.slice("/compact".length).trim();
+      setInput("");
+      setBusy(true);
+      busyRef.current = true;
+      try {
+        const res = await compactMessages(client, convoRef.current, { instruction, onUsage });
+        if (!res.compacted) {
+          push({ kind: "assistant", text: res.reason });
+        } else {
+          const info = `konteks dipadatkan: ${res.beforeCount} \u2192 ${res.afterCount} pesan (~${formatTokenCount(res.beforeTokens)} \u2192 ~${formatTokenCount(res.afterTokens)} tok)`;
+          setMessages([
+            ...messagesToBlocks(convoRef.current),
+            { kind: "assistant", text: info }
+          ]);
+          setStaticEpoch((e) => e + 1);
+          setUsageTick((t) => t + 1);
+          try {
+            saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convoRef.current });
+          } catch {
+          }
+        }
+      } catch (err) {
+        push({ kind: "assistant", text: `gagal memadatkan: ${err.message}` });
+      } finally {
+        setBusy(false);
+        busyRef.current = false;
+      }
+      return;
+    }
     if (text === "/clear") {
       setMessages([]);
       setStaticEpoch((e) => e + 1);
       convoRef.current = [{ role: "system", content: buildSystem(cwd) }];
       sessionIdRef.current = createSessionId();
+      usageRef.current.reset();
+      setUsageTick((t) => t + 1);
       setInput("");
       return;
     }
@@ -824,7 +1046,7 @@ lanjutkan: /resume <nomor|id>` : body
           liveRef.current += t;
           scheduleLive();
         } : void 0;
-        const msg = await client.chat(convo, TOOL_DEFS, { onDelta });
+        const msg = await client.chat(convo, TOOL_DEFS, { onDelta, onUsage });
         convo.push(msg);
         const streamedText = liveRef.current;
         resetLive();
@@ -862,7 +1084,7 @@ lanjutkan: /resume <nomor|id>` : body
     }
     setBusy(false);
     busyRef.current = false;
-  }, [input, cwd, push, stream, scheduleLive, resetLive]);
+  }, [input, cwd, push, stream, scheduleLive, resetLive, onUsage, client]);
   useInput((chars, key) => {
     if (!pending) return;
     if (/^y$/i.test(chars) || key.return) {
@@ -937,7 +1159,7 @@ lanjutkan: /resume <nomor|id>` : body
       onCycleMode: cycleMode,
       disabled: !!pending || !!modelPicker
     }
-  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(modelName), " \xB7 temp 0.4")))));
+  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(modelName), " \xB7 ", usageRef.current.formatFooter(convoRef.current), usageTick < 0 ? "" : "")))));
 }
 function Header({ client, cwd }) {
   return /* @__PURE__ */ React.createElement(Box, { marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { color: "#61afef" }, "  \u2588\u2588\u2588\u2588\u2588\u2588  "), /* @__PURE__ */ React.createElement(Text, { color: "#c678dd" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#98c379" }, " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#e5c07b" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#56b6c2" }, " \u2588\u2588    \u2588\u2588 ")), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { bold: true, color: "white" }, "agentcli ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "v", VERSION)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, providerHost(client.baseURL), " \xB7 ", shortModel(client.model)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, cwd)));

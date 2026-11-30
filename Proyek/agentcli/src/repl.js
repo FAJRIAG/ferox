@@ -38,6 +38,7 @@ import {
   loadSession,
   formatSessions,
 } from './session.js';
+import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 
 /**
  * Batas maksimum ronde tool loop.
@@ -66,24 +67,30 @@ const red = (s) => `\x1b[31m${s}\x1b[0m`;
  * @param {string|boolean|null} [opts.resume] - true = sesi terbaru, string = ref sesi untuk dilanjutkan
  */
 export async function runRepl(client, cwd, { noStream = false, resume = null } = {}) {
-  // Versi readline/promises: rl.question() langsung mengembalikan Promise,
-  // enak di-await di dalam async loop.
+  // Pakai async iterator readline (bukan rl.question + race close): saat stdin
+  // berupa pipe multi-baris dan EOF datang ketika client.chat() masih berjalan,
+  // baris-baris yang sudah masuk buffer tetap terdrain berurutan, lalu selesai bersih.
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  // stdin habis (Ctrl+D atau pipe tanpa /exit): question() yang masih pending
-  // tidak pernah settle. Balapan dengan event 'close' → loop berhenti bersih.
-  // Jangan process.exit() di sini: output yang masih ter-buffer (pipe/tee) bisa
-  // terpotong sebelum sempat di-flush.
-  const closed = new Promise((resolve) => rl.once('close', () => resolve(null)));
-  /** Tanya satu baris; null berarti stdin ditutup (termasuk error use-after-close). */
+  let rlClosed = false;
+  rl.once('close', () => { rlClosed = true; });
+  const lines = rl[Symbol.asyncIterator]();
+  /** Tanya satu baris; null berarti stdin habis setelah semua buffer terbaca. */
   const ask = async (q) => {
+    if (!rlClosed) {
+      rl.setPrompt(q);
+      rl.prompt(true);
+    }
     try {
-      return await Promise.race([rl.question(q), closed]);
+      const { value, done } = await lines.next();
+      return done ? null : value;
     } catch {
       return null;
     }
   };
   let sessionId = createSessionId();
   const messages = [{ role: 'system', content: buildSystem(cwd) }];
+  const usage = new UsageTracker();
+  const onUsage = (u) => usage.record(u, client.model);
 
   const applySession = (loaded) => {
     const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
@@ -166,6 +173,28 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       else console.log(red(`sesi "${ref}" tidak ditemukan`));
       continue;
     }
+    if (input === '/stats' || input === '/cost') {
+      console.log(usage.formatSummary(messages, client.model));
+      continue;
+    }
+    if (input === '/compact' || input.startsWith('/compact ')) {
+      const instruction = input.slice('/compact'.length).trim();
+      try {
+        const res = await compactMessages(client, messages, { instruction, onUsage });
+        if (!res.compacted) {
+          console.log(dim(res.reason));
+        } else {
+          console.log(green(
+            `konteks dipadatkan: ${res.beforeCount} → ${res.afterCount} pesan ` +
+            `(~${formatTokenCount(res.beforeTokens)} → ~${formatTokenCount(res.afterTokens)} tok)`,
+          ));
+          try { saveSession({ id: sessionId, cwd, model: client.model, messages }); } catch { /* non-fatal */ }
+        }
+      } catch (err) {
+        console.log(red(`gagal memadatkan: ${err.message}`));
+      }
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
@@ -174,6 +203,8 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
         '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
         '  /sessions        daftar sesi tersimpan',
         '  /resume [no|id]  lanjutkan sesi sebelumnya',
+        '  /stats (/cost)   statistik token & estimasi biaya sesi',
+        '  /compact [fokus] padatkan riwayat percakapan lama menjadi ringkasan',
         '  /clear           reset riwayat percakapan (mulai sesi baru)',
         '  /exit            keluar',
         'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill',
@@ -187,6 +218,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       messages.length = 0;
       messages.push({ role: 'system', content: buildSystem(cwd) });
       sessionId = createSessionId();
+      usage.reset();
       console.log(dim('konteks di-reset'));
       continue;
     }
@@ -211,7 +243,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
           if (!streamed) { process.stdout.write(green('agent> ')); streamed = true; }
           process.stdout.write(t);
         };
-        const msg = await client.chat(messages, TOOL_DEFS, { onDelta });
+        const msg = await client.chat(messages, TOOL_DEFS, { onDelta, onUsage });
         messages.push(msg);
 
         if (streamed) process.stdout.write('\n');

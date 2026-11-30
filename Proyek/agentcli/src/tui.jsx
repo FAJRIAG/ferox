@@ -36,6 +36,7 @@ import {
   formatSessions,
   messagesToBlocks,
 } from './session.js';
+import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
@@ -104,6 +105,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const [pending, setPending] = useState(null);   // dialog konfirmasi aktif
   const [modelPicker, setModelPicker] = useState(null); // picker /model { models, filter, index }
   const [modelName, setModelName] = useState(client.model);
+  const [usageTick, setUsageTick] = useState(0);  // picu re-render footer saat token bertambah
   const [notice, setNotice] = useState(true);     // notice box, esc untuk tutup
   // Teks yang sedang mengalir (streaming) dirender di area dinamis, bukan Static:
   // Static append-only dan tidak bisa di-update per token. Setelah ronde selesai,
@@ -114,8 +116,14 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const busyRef = useRef(false);
   const modeRef = useRef('auto');
   const sessionIdRef = useRef(initRef.current.sid);
+  const usageRef = useRef(new UsageTracker());
   // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
   const convoRef = useRef(initRef.current.convo);
+
+  const onUsage = useCallback((u) => {
+    usageRef.current.record(u, client.model);
+    setUsageTick((t) => t + 1);
+  }, [client]);
 
   /**
    * Throttle render streaming (~60ms). Satu setState per token membuat Ink
@@ -173,6 +181,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           '/skills [nama]   daftar skill / tampilkan isi',
           '/sessions        daftar sesi tersimpan',
           '/resume [no|id]  lanjutkan sesi sebelumnya',
+          '/stats (/cost)   statistik token & estimasi biaya',
+          '/compact [fokus] padatkan riwayat percakapan lama',
           '/clear           reset riwayat percakapan',
           '/exit            keluar',
           'shift+tab        ganti mode auto/confirm',
@@ -277,12 +287,46 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       setInput('');
       return;
     }
+    if (text === '/stats' || text === '/cost') {
+      push({ kind: 'assistant', text: usageRef.current.formatSummary(convoRef.current, client.model) });
+      setInput('');
+      return;
+    }
+    if (text === '/compact' || text.startsWith('/compact ')) {
+      const instruction = text.slice('/compact'.length).trim();
+      setInput('');
+      setBusy(true); busyRef.current = true;
+      try {
+        const res = await compactMessages(client, convoRef.current, { instruction, onUsage });
+        if (!res.compacted) {
+          push({ kind: 'assistant', text: res.reason });
+        } else {
+          const info =
+            `konteks dipadatkan: ${res.beforeCount} → ${res.afterCount} pesan ` +
+            `(~${formatTokenCount(res.beforeTokens)} → ~${formatTokenCount(res.afterTokens)} tok)`;
+          setMessages([
+            ...messagesToBlocks(convoRef.current),
+            { kind: 'assistant', text: info },
+          ]);
+          setStaticEpoch((e) => e + 1);
+          setUsageTick((t) => t + 1);
+          try { saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convoRef.current }); } catch { /* non-fatal */ }
+        }
+      } catch (err) {
+        push({ kind: 'assistant', text: `gagal memadatkan: ${err.message}` });
+      } finally {
+        setBusy(false); busyRef.current = false;
+      }
+      return;
+    }
     if (text === '/clear') {
       setMessages([]);
       setStaticEpoch((e) => e + 1);
       // Rebuild + ID sesi baru: sesi sebelumnya tetap aman di disk.
       convoRef.current = [{ role: 'system', content: buildSystem(cwd) }];
       sessionIdRef.current = createSessionId();
+      usageRef.current.reset();
+      setUsageTick((t) => t + 1);
       setInput('');
       return;
     }
@@ -311,7 +355,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
         const onDelta = stream
           ? (t) => { liveRef.current += t; scheduleLive(); }
           : undefined;
-        const msg = await client.chat(convo, TOOL_DEFS, { onDelta });
+        const msg = await client.chat(convo, TOOL_DEFS, { onDelta, onUsage });
         convo.push(msg);
         // Finalisasi SEBELUM tool berikutnya dieksekusi: pindahkan teks streaming
         // ke Static dulu, supaya blok tool tampil di bawahnya (urutan kronologis).
@@ -351,7 +395,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       push({ kind: 'assistant', text: `error: ${err.message}` });
     }
     setBusy(false); busyRef.current = false;
-  }, [input, cwd, push, stream, scheduleLive, resetLive]);
+  }, [input, cwd, push, stream, scheduleLive, resetLive, onUsage, client]);
 
   // Handler global: y/n saat dialog konfirmasi aktif.
   useInput((chars, key) => {
@@ -470,7 +514,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
             <Text dimColor>? /help untuk shortcut</Text>
             <Text dimColor>
               <Text color={mode === 'auto' ? 'green' : 'yellow'}>{mode}</Text>
-              {' · '}{shortModel(modelName)}{' · temp 0.4'}
+              {' · '}{shortModel(modelName)}{' · '}{usageRef.current.formatFooter(convoRef.current)}
+              {usageTick < 0 ? '' : ''}
             </Text>
           </Box>
         </Box>

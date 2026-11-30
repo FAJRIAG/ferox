@@ -12,6 +12,8 @@
  * Konsekuensi: tidak mendukung fitur privat masing-masing provider.
  * Untuk skenario CLI agent, kemampuan chat + tools sudah cukup.
  */
+import { estimateMessagesTokens } from './usage.js';
+
 export class LLMClient {
   /**
    * @param {object} opts
@@ -27,6 +29,7 @@ export class LLMClient {
     this.baseURL = baseURL.replace(/\/$/, '');
     this.apiKey = apiKey;
     this.model = model;
+    this.lastUsage = null;
   }
 
   /**
@@ -67,7 +70,7 @@ export class LLMClient {
    * @returns {Promise<object>} objek message assistant { role, content, tool_calls? }
    * @throws {Error} HTTP bukan 2xx, respons bukan JSON, atau respons tanpa choices
    */
-  async chat(messages, tools, { onDelta } = {}) {
+  async chat(messages, tools, { onDelta, onUsage } = {}) {
     const body = { model: this.model, messages, temperature: 0.4 };
     // Jangan kirim array tools kosong: sebagian lapisan kompatibel justru error
     // atau berubah perilaku saat melihat "tools": [].
@@ -88,7 +91,26 @@ export class LLMClient {
       throw new Error(`LLM API ${res.status}: ${text.slice(0, 500)}`);
     }
 
-    if (!onDelta) return this.parseChatResponse(await res.text());
+    const emitUsage = (rawUsage, msg) => {
+      let usage;
+      if (rawUsage && (rawUsage.prompt_tokens != null || rawUsage.completion_tokens != null)) {
+        const p = rawUsage.prompt_tokens ?? 0;
+        const c = rawUsage.completion_tokens ?? 0;
+        usage = { promptTokens: p, completionTokens: c, totalTokens: rawUsage.total_tokens ?? (p + c), estimated: false };
+      } else {
+        const p = estimateMessagesTokens(messages);
+        const c = estimateMessagesTokens([msg]);
+        usage = { promptTokens: p, completionTokens: c, totalTokens: p + c, estimated: true };
+      }
+      this.lastUsage = usage;
+      onUsage?.(usage);
+    };
+
+    if (!onDelta) {
+      const { message, usage } = this.parseChatPayload(await res.text());
+      emitUsage(usage, message);
+      return message;
+    }
 
     // ── Jalur streaming SSE ────────────────────────────────────────────────
     // Format: baris "data: {json}" dipisah newline, diakhiri "data: [DONE]".
@@ -98,6 +120,7 @@ export class LLMClient {
     let buf = '';
     const contentParts = [];
     const tcalls = [];
+    let streamUsage = null;
     for await (const chunk of res.body) {
       buf += decoder.decode(chunk, { stream: true });
       let nl;
@@ -109,6 +132,7 @@ export class LLMClient {
         if (!payload || payload === '[DONE]') continue;
         let evt;
         try { evt = JSON.parse(payload); } catch { continue; } // baris noise router: abaikan
+        if (evt.usage) streamUsage = evt.usage;
         const delta = evt.choices?.[0]?.delta ?? {};
         if (delta.content) {
           contentParts.push(delta.content);
@@ -124,15 +148,14 @@ export class LLMClient {
     }
     const msg = { role: 'assistant', content: contentParts.join('') || null };
     if (tcalls.length) msg.tool_calls = tcalls;
+    emitUsage(streamUsage, msg);
     return msg;
   }
 
   /**
-   * Parse body respons non-streaming menjadi message assistant.
-   * Dipisah dari chat() agar jalur streaming dan non-streaming berbagi
-   * strategi parsing "universal" yang sama.
+   * Parse body respons non-streaming menjadi `{ message, usage }`.
    */
-  parseChatResponse(text) {
+  parseChatPayload(text) {
     // Sebagian router menambahkan noise SSE ("data: [DONE]") setelah JSON.
     // Strategi parsing: cari '{' pertama sebagai titik awal dokumen JSON,
     // abaikan apa pun di depannya.
@@ -161,6 +184,13 @@ export class LLMClient {
       if (end < 0) throw new Error(`LLM API unparseable response: ${text.slice(0, 300)}`);
       data = JSON.parse(text.slice(start, end));
     }
-    return data.choices[0].message;
+    return { message: data.choices[0].message, usage: data.usage ?? null };
+  }
+
+  /**
+   * Parse body respons non-streaming menjadi message assistant (kompatibilitas lama).
+   */
+  parseChatResponse(text) {
+    return this.parseChatPayload(text).message;
   }
 }
