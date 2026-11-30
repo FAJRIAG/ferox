@@ -243,13 +243,14 @@ fn pick_model_interactive(
                     .min(total.saturating_sub(visible_rows));
                 let end = (start + visible_rows).min(total);
                 let inner_w = chunks[1].width.saturating_sub(4) as usize;
+                let num_w = total.to_string().len().max(2);
 
                 for (offset, m) in filtered[start..end].iter().enumerate() {
                     let real_idx = start + offset;
                     let selected = real_idx == index;
                     let row_bg = if selected { surface_sel } else { Color::Reset };
                     let marker = if selected { "▸ " } else { "  " };
-                    let num = format!("{marker}{:>3}. ", real_idx + 1);
+                    let num = format!("{marker}{:>width$}. ", real_idx + 1, width = num_w);
                     let used = num.chars().count() + m.chars().count();
                     let pad = inner_w.saturating_sub(used);
 
