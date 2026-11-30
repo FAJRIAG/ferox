@@ -1,14 +1,16 @@
-//! Infrastructure Skills Repository — pemindaian `SKILL.md`.
+//! Infrastructure Skills Repository — pemindaian `SKILL.md` (100% kompatibel dengan ekosistem `skills.sh`).
 //!
 //! Urutan prioritas (nama sama di level lebih tinggi meng-override level di bawahnya):
 //!   1. `<cwd>/skills/<nama>/SKILL.md` (proyek)
-//!   2. `<cwd>/.agentcli/skills/<nama>/SKILL.md` (proyek tersembunyi)
-//!   3. `~/.config/agentcli/skills/<nama>/SKILL.md` (global pengguna)
-//!   4. Built-in default skills yang tertanam langsung di dalam binary (`include_str!`).
+//!   2. `<cwd>/.agents/skills/<nama>/SKILL.md` (standar proyek `skills.sh`)
+//!   3. `<cwd>/.agentcli/skills/<nama>/SKILL.md` (proyek tersembunyi)
+//!   4. `~/.agents/skills/<nama>/SKILL.md` (standar global `skills.sh`)
+//!   5. `~/.config/agentcli/skills/<nama>/SKILL.md` (global agentcli)
+//!   6. 16 Built-in default skills yang tertanam langsung di dalam binary (`include_str!`).
 
 use crate::domain::ports::SkillRepoPort;
 use crate::domain::skill::{parse_frontmatter, SkillInfo};
-use crate::infrastructure::config::paths::config_dir;
+use crate::infrastructure::config::paths::{config_dir, config_home};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,7 +88,9 @@ impl SkillRepoPort for FileSkillRepo {
     fn discover(&self, cwd: &Path) -> Vec<SkillInfo> {
         let roots: Vec<PathBuf> = vec![
             cwd.join("skills"),
+            cwd.join(".agents").join("skills"),
             cwd.join(".agentcli").join("skills"),
+            config_home().join(".agents").join("skills"),
             config_dir().join("skills"),
         ];
 

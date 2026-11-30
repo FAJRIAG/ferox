@@ -48,6 +48,7 @@ pub enum PickerKind {
     Resume,
     Undo,
     Skill,
+    SkillInstall,
 }
 
 #[derive(Debug, Clone)]
@@ -1575,7 +1576,7 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
         PickerKind::Model => ACCENT_CYAN,
         PickerKind::Resume => ACCENT_BLUE,
         PickerKind::Undo => ACCENT_AMBER,
-        PickerKind::Skill => ACCENT_PURPLE,
+        PickerKind::Skill | PickerKind::SkillInstall => ACCENT_PURPLE,
     };
 
     let outer_block = Block::default()

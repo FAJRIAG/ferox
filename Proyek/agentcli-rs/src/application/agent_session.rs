@@ -11,8 +11,8 @@ use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
     CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort, LlmPort, McpGatewayPort,
-    ProjectContextPort, SessionRepoPort, ShellRunnerPort, SkillRepoPort, UndoOutcome,
-    WebClientPort,
+    ProjectContextPort, SessionRepoPort, ShellRunnerPort, SkillRegistryPort, SkillRepoPort,
+    UndoOutcome, WebClientPort,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -23,6 +23,7 @@ use std::sync::Arc;
 pub struct SessionPorts {
     pub sessions: Arc<dyn SessionRepoPort>,
     pub skills: Arc<dyn SkillRepoPort>,
+    pub skill_registry: Arc<dyn SkillRegistryPort>,
     pub project_context: Arc<dyn ProjectContextPort>,
     pub fs_tools: Arc<dyn FsToolsPort>,
     pub shell: Arc<dyn ShellRunnerPort>,
@@ -125,6 +126,18 @@ impl AgentSession {
             self.ports.project_context.as_ref(),
             self.ports.skills.as_ref(),
         )
+    }
+
+    /// Segarkan pesan system pertama agar skill baru yang di-install langsung aktif di sesi berjalan.
+    pub fn refresh_system_prompt(&mut self) {
+        let sys = self.build_system_prompt();
+        if let Some(first) = self.messages.first_mut() {
+            if first.role == "system" {
+                first.content = Some(sys);
+                return;
+            }
+        }
+        self.messages.insert(0, ChatMessage::system(sys));
     }
 
     pub fn all_tools(&self) -> Vec<Value> {

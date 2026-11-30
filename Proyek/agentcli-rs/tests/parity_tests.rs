@@ -19,7 +19,8 @@ use agentcli::domain::policy::security::{
 };
 use agentcli::domain::ports::{
     CheckpointPort, ConfigStorePort, EventCallback, FsToolsPort, LlmPort, ProjectContextPort,
-    SessionRepoPort, ShellRunnerPort, SkillRepoPort, TurnEvent, UserPreferences, WebClientPort,
+    RemoteSkillEntry, SessionRepoPort, ShellRunnerPort, SkillInstallOutcome, SkillRegistryPort,
+    SkillRepoPort, TurnEvent, UserPreferences, WebClientPort,
 };
 use agentcli::domain::skill::parse_frontmatter;
 use agentcli::infrastructure::llm::openai_client::OpenAiClient;
@@ -372,6 +373,28 @@ impl SkillRepoPort for StubSkills {
     fn discover(&self, _cwd: &Path) -> Vec<agentcli::domain::skill::SkillInfo> { vec![] }
     fn load(&self, _cwd: &Path, _name: &str) -> Option<String> { None }
 }
+struct StubSkillRegistry;
+#[async_trait]
+impl SkillRegistryPort for StubSkillRegistry {
+    async fn search(&self, query: &str, _limit: usize) -> Result<Vec<RemoteSkillEntry>> {
+        Ok(vec![RemoteSkillEntry {
+            id: format!("vercel-labs/agent-skills/{query}-best-practices"),
+            source: "vercel-labs/agent-skills".into(),
+            skill_id: format!("{query}-best-practices"),
+            name: format!("{query}-best-practices"),
+            installs: 120_000,
+        }])
+    }
+    async fn install(&self, spec: &str, _cwd: &Path, _global: bool) -> Result<SkillInstallOutcome> {
+        Ok(SkillInstallOutcome {
+            installed: vec![spec.to_string()],
+            target_dir: ".agents/skills".into(),
+        })
+    }
+    fn remove(&self, _name: &str, _cwd: &Path, _global: bool) -> Result<bool> {
+        Ok(true)
+    }
+}
 struct StubCtx;
 impl ProjectContextPort for StubCtx {
     fn load_context(&self, _cwd: &Path) -> String { "Aturan virtual".into() }
@@ -429,6 +452,7 @@ async fn application_in_memory_di_turn_and_slash_commands() {
         SessionPorts {
             sessions: sessions.clone(),
             skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
             project_context: Arc::new(StubCtx),
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
@@ -610,6 +634,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         SessionPorts {
             sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
             skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
             project_context: Arc::new(StubCtx),
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
@@ -669,6 +694,38 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     .unwrap();
     let overridden = skill_repo.load(&empty_dir, "debugging").unwrap();
     assert!(overridden.contains("Body lokal"));
+
+    // 6. Integrasi skills.sh: parse_skill_spec + auto-discover `.agents/skills/` + `/skills find` & `/skills add`
+    use agentcli::infrastructure::skills::skills_sh_registry::parse_skill_spec;
+    let (u1, f1) = parse_skill_spec("vercel-labs/agent-skills/vercel-react-best-practices").unwrap();
+    assert_eq!(u1, "https://github.com/vercel-labs/agent-skills.git");
+    assert_eq!(f1.as_deref(), Some("vercel-react-best-practices"));
+    let (u2, f2) = parse_skill_spec("https://www.skills.sh/owner/repo/my-skill").unwrap();
+    assert_eq!(u2, "https://github.com/owner/repo.git");
+    assert_eq!(f2.as_deref(), Some("my-skill"));
+    assert!(parse_skill_spec("../evil/repo").is_err());
+
+    fs::create_dir_all(empty_dir.join(".agents/skills/community-react")).unwrap();
+    fs::write(
+        empty_dir.join(".agents/skills/community-react/SKILL.md"),
+        "---\nname: community-react\ndescription: From skills.sh\n---\nReact rules\n",
+    )
+    .unwrap();
+    assert!(skill_repo
+        .discover(&empty_dir)
+        .iter()
+        .any(|s| s.name == "community-react"));
+
+    match dispatch_slash_command(&mut par_session, "/skills find react", Surface::Tui).await {
+        SlashAction::SkillSearchPrompt { results, .. } => {
+            assert_eq!(results[0].name, "react-best-practices");
+        }
+        other => panic!("expected SkillSearchPrompt, got {other:?}"),
+    }
+    match dispatch_slash_command(&mut par_session, "/skills add vercel-labs/agent-skills", Surface::Repl).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("terpasang")),
+        other => panic!("expected install success message, got {other:?}"),
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

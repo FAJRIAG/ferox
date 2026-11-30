@@ -10,6 +10,7 @@ use crate::infrastructure::persistence::file_checkpoint_repo::FileCheckpointStor
 use crate::infrastructure::persistence::file_session_repo::FileSessionRepo;
 use crate::infrastructure::skills::file_skill_repo::FileSkillRepo;
 use crate::infrastructure::skills::project_context::FileProjectContext;
+use crate::infrastructure::skills::skills_sh_registry::SkillsShRegistry;
 use crate::infrastructure::tools::fs_tools::StdFsTools;
 use crate::infrastructure::tools::os_sandbox::OsShellRunner;
 use crate::infrastructure::tools::web_client::ReqwestWebClient;
@@ -22,6 +23,7 @@ pub fn create_default_ports() -> SessionPorts {
     SessionPorts {
         sessions: Arc::new(FileSessionRepo),
         skills: Arc::new(FileSkillRepo),
+        skill_registry: Arc::new(SkillsShRegistry::new()),
         project_context: Arc::new(FileProjectContext),
         fs_tools: Arc::new(StdFsTools),
         shell: Arc::new(OsShellRunner),

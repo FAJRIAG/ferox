@@ -206,7 +206,9 @@ pub async fn run_repl(
                 did_reset = true;
                 break;
             }
-            SlashAction::UndoPrompt { output, .. } | SlashAction::SkillsPrompt { output, .. } => {
+            SlashAction::UndoPrompt { output, .. }
+            | SlashAction::SkillsPrompt { output, .. }
+            | SlashAction::SkillSearchPrompt { output, .. } => {
                 println!("{output}");
                 continue;
             }

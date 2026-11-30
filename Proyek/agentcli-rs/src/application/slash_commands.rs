@@ -3,7 +3,7 @@
 use crate::application::agent_session::AgentSession;
 use crate::domain::conversation::session::{format_sessions, SessionSummary};
 use crate::domain::conversation::usage::format_token_count;
-use crate::domain::ports::CheckpointSummary;
+use crate::domain::ports::{CheckpointSummary, RemoteSkillEntry};
 use crate::domain::skill::SkillInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,11 @@ pub enum SlashAction {
     ResumePrompt { sessions: Vec<SessionSummary>, output: String },
     UndoPrompt { checkpoints: Vec<CheckpointSummary>, output: String },
     SkillsPrompt { skills: Vec<SkillInfo>, output: String },
+    SkillSearchPrompt {
+        query: String,
+        results: Vec<RemoteSkillEntry>,
+        output: String,
+    },
     Copy { text: String },
     ResetAll,
     SandboxChanged { output: String },
@@ -62,8 +67,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/skills",
-        args: "[nama]",
-        description: "Daftar skill atau tampilkan isi skill",
+        args: "[find|add|rm]",
+        description: "Lihat skill, cari & install dari skills.sh",
         category: "Tools",
         takes_arg: true,
     },
@@ -206,7 +211,7 @@ pub fn format_help(surface: Surface) -> String {
     let common = [
         "/help             tampilkan bantuan ini",
         "/model [f|id]     daftar/pilih/ganti model",
-        "/skills [nama]    daftar skill / tampilkan isi",
+        "/skills [find|add|rm] daftar skill / cari & install dari skills.sh",
         "/mcp [reload]     status server MCP & daftar tool eksternal",
         "/sandbox [on|off] status/toggle sandbox run_bash",
         "/sessions         daftar sesi tersimpan",
@@ -273,11 +278,146 @@ pub async fn dispatch_slash_command(
 
     if text == "/skills" || text.starts_with("/skills ") {
         let arg = text["/skills".len()..].trim();
+        let parts: Vec<&str> = arg.split_whitespace().collect();
+
+        // Subcommand `find` / `search` → cari live di https://skills.sh/
+        if let Some(&sub) = parts.first() {
+            if matches!(sub, "find" | "search") {
+                let query = parts[1..].join(" ");
+                if query.is_empty() {
+                    return SlashAction::Message {
+                        output: "gunakan: /skills find <kata-kunci>  (contoh: /skills find react)"
+                            .to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+                return match session.ports.skill_registry.search(&query, 25).await {
+                    Ok(results) if results.is_empty() => SlashAction::Message {
+                        output: format!("tidak ada skill cocok di skills.sh untuk \"{query}\""),
+                        tone: Tone::Info,
+                    },
+                    Ok(results) => {
+                        let list = results
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                format!(
+                                    "{:>2}. {} ({} · {} installs)\n    /skills add {}",
+                                    i + 1,
+                                    r.name,
+                                    r.source,
+                                    format_token_count(r.installs),
+                                    r.id
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let output = format!("Hasil pencarian skills.sh untuk \"{query}\":\n{list}");
+                        if surface == Surface::Tui {
+                            SlashAction::SkillSearchPrompt {
+                                query,
+                                results,
+                                output,
+                            }
+                        } else {
+                            SlashAction::Message {
+                                output,
+                                tone: Tone::Info,
+                            }
+                        }
+                    }
+                    Err(e) => SlashAction::Message {
+                        output: format!("gagal mencari di skills.sh: {e}"),
+                        tone: Tone::Error,
+                    },
+                };
+            }
+
+            // Subcommand `add` / `install` → install skill langsung dari skills.sh / GitHub
+            if matches!(sub, "add" | "install") {
+                let global = parts[1..].iter().any(|p| matches!(*p, "-g" | "--global"));
+                let spec = parts[1..]
+                    .iter()
+                    .find(|p| !p.starts_with('-'))
+                    .copied()
+                    .unwrap_or("");
+                if spec.is_empty() {
+                    return SlashAction::Message {
+                        output: "gunakan: /skills add <owner/repo[/skill]> [-g]  (contoh: /skills add vercel-labs/agent-skills)".to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+                return match session
+                    .ports
+                    .skill_registry
+                    .install(spec, &session.cwd, global)
+                    .await
+                {
+                    Ok(out) => {
+                        session.refresh_system_prompt();
+                        let scope = if global { "global" } else { "proyek" };
+                        SlashAction::Message {
+                            output: format!(
+                                "✓ {} skill terpasang ({scope} → {}):\n  - {}",
+                                out.installed.len(),
+                                out.target_dir,
+                                out.installed.join("\n  - ")
+                            ),
+                            tone: Tone::Success,
+                        }
+                    }
+                    Err(e) => SlashAction::Message {
+                        output: format!("gagal menginstall skill \"{spec}\": {e}"),
+                        tone: Tone::Error,
+                    },
+                };
+            }
+
+            // Subcommand `remove` / `rm` / `uninstall`
+            if matches!(sub, "remove" | "rm" | "uninstall") {
+                let global = parts[1..].iter().any(|p| matches!(*p, "-g" | "--global"));
+                let target = parts[1..]
+                    .iter()
+                    .find(|p| !p.starts_with('-'))
+                    .copied()
+                    .unwrap_or("");
+                if target.is_empty() {
+                    return SlashAction::Message {
+                        output: "gunakan: /skills remove <nama-skill> [-g]".to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+                return match session
+                    .ports
+                    .skill_registry
+                    .remove(target, &session.cwd, global)
+                {
+                    Ok(true) => {
+                        session.refresh_system_prompt();
+                        SlashAction::Message {
+                            output: format!("✓ skill \"{target}\" dihapus"),
+                            tone: Tone::Success,
+                        }
+                    }
+                    Ok(false) => SlashAction::Message {
+                        output: format!(
+                            "skill \"{target}\" tidak ditemukan di direktori lokal (catatan: skill built-in tidak bisa dihapus)"
+                        ),
+                        tone: Tone::Warn,
+                    },
+                    Err(e) => SlashAction::Message {
+                        output: format!("gagal menghapus skill \"{target}\": {e}"),
+                        tone: Tone::Error,
+                    },
+                };
+            }
+        }
+
         let skills = session.ports.skills.discover(&session.cwd);
         if arg.is_empty() {
             if skills.is_empty() {
                 return SlashAction::Message {
-                    output: "belum ada skill — buat skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/<nama>/SKILL.md (global)".to_string(),
+                    output: "belum ada skill — cari di skills.sh lewat `/skills find <kata>`".to_string(),
                     tone: Tone::Info,
                 };
             }
@@ -286,7 +426,7 @@ pub async fn dispatch_slash_command(
                 .map(|s| format!("{} — {}\n  {}", s.name, s.description, s.source))
                 .collect::<Vec<_>>()
                 .join("\n\n")
-                + "\n\nmuat isi penuh: /skills <nama>";
+                + "\n\nmuat isi penuh: /skills <nama> | cari baru: /skills find <kata> | install: /skills add <owner/repo>";
             if surface == Surface::Tui {
                 return SlashAction::SkillsPrompt {
                     skills,
@@ -310,7 +450,7 @@ pub async fn dispatch_slash_command(
             skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
         };
         return SlashAction::Message {
-            output: format!("skill \"{arg}\" tidak ditemukan (tersedia: {avail})"),
+            output: format!("skill \"{arg}\" tidak ditemukan (tersedia: {avail})\ncari di skills.sh: /skills find {arg}"),
             tone: Tone::Error,
         };
     }

@@ -546,6 +546,40 @@ pub async fn run_tui(
                                     }
                                     scroll_from_bottom = 0;
                                 }
+                                SlashAction::SkillSearchPrompt {
+                                    query,
+                                    results,
+                                    output,
+                                } => {
+                                    session_slot = Some(session);
+                                    if results.is_empty() {
+                                        blocks.push(RenderBlock::Assistant { text: output });
+                                    } else {
+                                        let items = results
+                                            .into_iter()
+                                            .map(|r| PickerItem {
+                                                id: r.id,
+                                                primary: r.name,
+                                                secondary: r.source,
+                                                badge: format!(
+                                                    "{} installs",
+                                                    format_token_count(r.installs)
+                                                ),
+                                            })
+                                            .collect();
+                                        list_picker = Some(ListPickerState {
+                                            kind: PickerKind::SkillInstall,
+                                            title: format!(
+                                                "skills.sh: \"{query}\" — Enter untuk install"
+                                            ),
+                                            allow_literal: false,
+                                            items,
+                                            filter: String::new(),
+                                            index: 0,
+                                        });
+                                    }
+                                    scroll_from_bottom = 0;
+                                }
                                 SlashAction::Copy { text } => {
                                     session_slot = Some(session);
                                     let msg = match copy_to_clipboard(&text) {
@@ -752,16 +786,45 @@ pub async fn run_tui(
                                     });
                                 }
                                 PickerAction::Selected(chosen_id) => {
-                                    apply_picker_selection(
-                                        picker.kind,
-                                        &chosen_id,
-                                        client.as_ref(),
-                                        session_slot.as_deref_mut(),
-                                        &mut blocks,
-                                        &mut meta,
-                                        &mut exit_summary,
-                                        &mut footer_usage,
-                                    );
+                                    if picker.kind == PickerKind::SkillInstall {
+                                        if let Some(mut sess) = session_slot.take() {
+                                            let cmd = format!("/skills add {chosen_id}");
+                                            busy = true;
+                                            busy_started = Some(Instant::now());
+                                            activity = ActivityState {
+                                                phase: format!("Menginstall skill {chosen_id} dari skills.sh…"),
+                                                ..Default::default()
+                                            };
+                                            let tx = bg_tx.clone();
+                                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                                            active_cancel = Some(cancel_tx);
+                                            active_task = Some(tokio::spawn(async move {
+                                                let action = tokio::select! {
+                                                    biased;
+                                                    _ = cancel_rx => SlashAction::Message {
+                                                        output: "⏹ Instalasi skill dibatalkan (Esc)".to_string(),
+                                                        tone: Tone::Warn,
+                                                    },
+                                                    act = dispatch_slash_command(&mut sess, &cmd, Surface::Tui) => act,
+                                                };
+                                                let _ = tx.send(BgMessage::SlashDone {
+                                                    session: sess,
+                                                    action,
+                                                });
+                                            }));
+                                        }
+                                    } else {
+                                        apply_picker_selection(
+                                            picker.kind,
+                                            &chosen_id,
+                                            client.as_ref(),
+                                            session_slot.as_deref_mut(),
+                                            &mut blocks,
+                                            &mut meta,
+                                            &mut exit_summary,
+                                            &mut footer_usage,
+                                        );
+                                    }
                                     scroll_from_bottom = 0;
                                 }
                             }
@@ -1351,6 +1414,7 @@ fn apply_picker_selection(
                 }
             }
         }
+        PickerKind::SkillInstall => {}
     }
 }
 

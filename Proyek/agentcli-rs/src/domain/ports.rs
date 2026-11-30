@@ -161,9 +161,32 @@ pub trait ConfigStorePort: Send + Sync {
     }
 }
 
+/// Hasil pencarian skill publik dari direktori `https://skills.sh/`.
+#[derive(Debug, Clone)]
+pub struct RemoteSkillEntry {
+    pub id: String,
+    pub source: String,
+    pub skill_id: String,
+    pub name: String,
+    pub installs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillInstallOutcome {
+    pub installed: Vec<String>,
+    pub target_dir: String,
+}
+
 pub trait SkillRepoPort: Send + Sync {
     fn discover(&self, cwd: &Path) -> Vec<SkillInfo>;
     fn load(&self, cwd: &Path, name: &str) -> Option<String>;
+}
+
+#[async_trait]
+pub trait SkillRegistryPort: Send + Sync {
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<RemoteSkillEntry>>;
+    async fn install(&self, spec: &str, cwd: &Path, global: bool) -> Result<SkillInstallOutcome>;
+    fn remove(&self, name: &str, cwd: &Path, global: bool) -> Result<bool>;
 }
 
 pub trait ProjectContextPort: Send + Sync {
