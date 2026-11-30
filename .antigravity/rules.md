@@ -1,1 +1,1 @@
-Baca dan ikuti AGENTS.md di root repositori. Partisi: Proyek/ (kode), Tester/ (sandbox), second_brain/ (dokumen). Migration hanya di Proyek/backend/migrations/.
+Baca dan ikuti AGENTS.md di root repositori. Proyek: agentcli (Node.js ESM, Clean Architecture + DDD 4 lapisan). Partisi: Proyek/agentcli/ (kode), Tester/ (sandbox test_agentcli_*.mjs), second_brain/ (dokumen). Blueprint: second_brain/4_Resources/agentcli_architecture_ddd.md.
