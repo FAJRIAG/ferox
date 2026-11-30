@@ -20,6 +20,7 @@ import path from 'node:path';
 // isi penuh baru masuk konteks lewat tool `skill` — pola Agent Skills pi/free-pi-cli.
 import { discoverSkills, loadSkill } from './skills.js';
 import { webFetch, webSearch } from './web.js';
+import { execSandboxed } from './sandbox.js';
 
 /**
  * Definisi tool yang diekspos ke model (format function-calling OpenAI).
@@ -256,7 +257,7 @@ function walkFiles(root, maxFiles = 5000) {
  * Cakupan: delete rekursif / format / tulis disk langsung / shutdown /
  * fork bomb / chmod 777 seluruh disk / force push / pipe langsung eksekusi script remote
  */
-const RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|curl[^|]*\|\s*(ba)?sh/;
+const RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|\bsudo\b|curl[^|]*\|\s*(ba)?sh/;
 
 /**
  * Diff tingkat baris untuk preview konfirmasi (ala Gemini CLI).
@@ -308,7 +309,14 @@ export function diffText(oldText, newText, maxLines = 40) {
  * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
  *                 untuk menentukan cara menyajikannya ke model
  */
-export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false, mcp = null }) {
+export async function executeTool(name, args, {
+  cwd,
+  confirm,
+  onBeforeWrite,
+  allowPrivateWeb = false,
+  mcp = null,
+  sandbox = false,
+}) {
   switch (name) {
     case 'read_file': {
       const p = path.resolve(cwd, args.path);
@@ -407,6 +415,9 @@ export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, all
       // "user menolak perintah ini" dan bisa menyesuaikan strategi.
       if (RISKY.test(args.command) && !(await confirm(`Run risky command?\n  $ ${args.command}`))) {
         return 'CANCELLED by user';
+      }
+      if (sandbox) {
+        return execSandboxed(args.command, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 });
       }
       try {
         const out = execSync(args.command, {

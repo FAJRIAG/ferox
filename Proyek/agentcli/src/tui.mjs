@@ -7,7 +7,7 @@ import { readFileSync as readFileSync7 } from "node:fs";
 // src/tools.js
 import { execSync } from "node:child_process";
 import { readFileSync as readFileSync2, writeFileSync, statSync, readdirSync as readdirSync2 } from "node:fs";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/skills.js
 import { readdirSync, readFileSync } from "node:fs";
@@ -280,6 +280,147 @@ async function webSearch(query, {
   }).join("\n\n");
 }
 
+// src/sandbox.js
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import os2 from "node:os";
+import path3 from "node:path";
+var SECRET_ENV_RE = /(API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_KEY|SESSION_KEY|^AWS_|^GH_|^GITHUB_|^NPM_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GROQ_|^DEEPSEEK_|^OPENROUTER_)/i;
+var SANDBOX_DENY_RE = /(^|[;&|\s])sudo\b|(~|\$HOME|\/Users\/[^/\s]+|\/home\/[^/\s]+)\/\.(ssh|aws|gnupg|netrc)\b|\/etc\/(shadow|sudoers)\b|\bid_(rsa|ed25519)\b/;
+var cachedBackend = null;
+function detectSandboxBackend() {
+  if (cachedBackend) return cachedBackend;
+  if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+    const probe = spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"], {
+      stdio: "ignore"
+    });
+    if (probe.status === 0) {
+      cachedBackend = "macos-seatbelt";
+      return cachedBackend;
+    }
+  }
+  if (process.platform === "linux") {
+    const probe = spawnSync("which", ["bwrap"], { stdio: "ignore" });
+    if (probe.status === 0) {
+      cachedBackend = "linux-bwrap";
+      return cachedBackend;
+    }
+  }
+  cachedBackend = "policy-only";
+  return cachedBackend;
+}
+function sanitizedEnv(baseEnv = process.env) {
+  const clean = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === void 0) continue;
+    if (SECRET_ENV_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+function sbStr(s) {
+  return `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path3.resolve(p);
+  }
+}
+function sandboxTmpDir() {
+  const dir = path3.join(safeRealpath(os2.tmpdir()), "agentcli-sandbox-tmp");
+  mkdirSync(dir, { recursive: true });
+  return safeRealpath(dir);
+}
+function buildSeatbeltProfile(cwd, tmpDir) {
+  const realCwd = safeRealpath(cwd);
+  const realHome = safeRealpath(os2.homedir());
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-read*",
+    `  (subpath ${sbStr(path3.join(realHome, ".ssh"))})`,
+    `  (subpath ${sbStr(path3.join(realHome, ".aws"))})`,
+    `  (subpath ${sbStr(path3.join(realHome, ".gnupg"))})`,
+    `  (literal ${sbStr(path3.join(realHome, ".netrc"))}))`,
+    "(deny file-write*)",
+    "(allow file-write*",
+    `  (subpath ${sbStr(realCwd)})`,
+    `  (subpath ${sbStr(tmpDir)})`,
+    '  (literal "/dev/null")',
+    '  (literal "/dev/zero")',
+    '  (literal "/dev/tty")',
+    '  (literal "/dev/stdout")',
+    '  (literal "/dev/stderr"))'
+  ].join("\n");
+}
+function checkSandboxPolicy(command) {
+  const cmd = String(command ?? "");
+  if (SANDBOX_DENY_RE.test(cmd)) {
+    return "SANDBOX BLOCKED: access to sensitive credential paths or sudo is not allowed in sandbox mode";
+  }
+  return null;
+}
+function execSandboxed(command, { cwd, timeout = 6e4, maxBuffer = 1024 * 1024 } = {}) {
+  const blocked = checkSandboxPolicy(command);
+  if (blocked) return blocked;
+  const backend = detectSandboxBackend();
+  const tmpDir = sandboxTmpDir();
+  const env = { ...sanitizedEnv(process.env), TMPDIR: tmpDir };
+  const execOpts = {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout,
+    maxBuffer,
+    stdio: ["ignore", "pipe", "pipe"]
+  };
+  try {
+    let out;
+    if (backend === "macos-seatbelt") {
+      const profile = buildSeatbeltProfile(cwd, tmpDir);
+      out = execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", command], execOpts);
+    } else if (backend === "linux-bwrap") {
+      const realCwd = safeRealpath(cwd);
+      out = execFileSync("bwrap", [
+        "--ro-bind",
+        "/",
+        "/",
+        "--bind",
+        realCwd,
+        realCwd,
+        "--bind",
+        tmpDir,
+        tmpDir,
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "/bin/sh",
+        "-c",
+        command
+      ], execOpts);
+    } else {
+      out = execFileSync("/bin/sh", ["-c", command], execOpts);
+    }
+    return out || "(no output)";
+  } catch (err) {
+    const o = err.stdout || "";
+    const e = err.stderr || "";
+    return `exit ${err.status ?? "?"}
+${o}${e}`.trim() || String(err.message);
+  }
+}
+function formatSandboxStatus(enabled) {
+  const backend = detectSandboxBackend();
+  return [
+    `sandbox run_bash: ${enabled ? "AKTIF" : "nonaktif"} (backend: ${backend})`,
+    "perlindungan saat aktif: tulis file hanya di cwd, baca ~/.ssh|~/.aws|~/.gnupg ditolak, env rahasia dibersihkan",
+    "ubah: /sandbox on | /sandbox off"
+  ].join("\n");
+}
+
 // src/tools.js
 var TOOL_DEFS = [
   {
@@ -460,7 +601,7 @@ function walkFiles(root, maxFiles = 5e3) {
       if (out.length >= maxFiles) return;
       const child = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path3.join(dir, e.name), child);
+        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path4.join(dir, e.name), child);
       } else if (e.isFile()) {
         out.push(child);
       }
@@ -469,7 +610,7 @@ function walkFiles(root, maxFiles = 5e3) {
   visit(root, "");
   return out;
 }
-var RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|curl[^|]*\|\s*(ba)?sh/;
+var RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|\bsudo\b|curl[^|]*\|\s*(ba)?sh/;
 function diffText(oldText, newText, maxLines = 40) {
   const a = oldText.split("\n");
   const b = newText.split("\n");
@@ -498,16 +639,23 @@ function diffText(oldText, newText, maxLines = 40) {
   return shown.join("\n") + (ops.length > shown.length ? `
 ... (${ops.length - shown.length} more changed lines)` : "");
 }
-async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false, mcp = null }) {
+async function executeTool(name, args, {
+  cwd,
+  confirm,
+  onBeforeWrite,
+  allowPrivateWeb = false,
+  mcp = null,
+  sandbox = false
+}) {
   switch (name) {
     case "read_file": {
-      const p = path3.resolve(cwd, args.path);
+      const p = path4.resolve(cwd, args.path);
       const stat = statSync(p);
       if (stat.size > 256 * 1024) return `[file too large: ${stat.size} bytes]`;
       return readFileSync2(p, "utf8");
     }
     case "write_file": {
-      const p = path3.resolve(cwd, args.path);
+      const p = path4.resolve(cwd, args.path);
       let old = null;
       try {
         old = readFileSync2(p, "utf8");
@@ -524,12 +672,12 @@ ${diff}`)) return "CANCELLED by user";
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
     case "list_dir": {
-      const p = path3.resolve(cwd, args.path);
+      const p = path4.resolve(cwd, args.path);
       const entries = readdirSync2(p, { withFileTypes: true });
       return entries.slice(0, 200).map((e) => `${e.isDirectory() ? "d" : "-"} ${e.name}`).join("\n") || "(empty)";
     }
     case "edit_file": {
-      const p = path3.resolve(cwd, args.path);
+      const p = path4.resolve(cwd, args.path);
       const src = readFileSync2(p, "utf8");
       const count = src.split(args.old_string).length - 1;
       if (count === 0) {
@@ -547,7 +695,7 @@ ${diff}`)) return "CANCELLED by user";
       return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
     case "glob": {
-      const base = path3.resolve(cwd, args.path ?? ".");
+      const base = path4.resolve(cwd, args.path ?? ".");
       const re = globToRegex(args.pattern);
       const files = walkFiles(base);
       const hits = files.filter((f) => re.test(f));
@@ -557,17 +705,17 @@ ${diff}`)) return "CANCELLED by user";
 (...${hits.length - shown.length} more)` : "");
     }
     case "grep": {
-      const target = path3.resolve(cwd, args.path ?? ".");
+      const target = path4.resolve(cwd, args.path ?? ".");
       const re = new RegExp(args.pattern);
       const stat = statSync(target);
       const files = stat.isFile() ? [target] : walkFiles(target);
       const nameRe = args.include ? globToRegex(args.include) : null;
       const lines = [];
       for (const f of files) {
-        if (nameRe && !nameRe.test(path3.basename(f))) continue;
+        if (nameRe && !nameRe.test(path4.basename(f))) continue;
         let content;
         try {
-          content = readFileSync2(path3.resolve(target, f), "utf8");
+          content = readFileSync2(path4.resolve(target, f), "utf8");
         } catch {
           continue;
         }
@@ -583,6 +731,9 @@ ${diff}`)) return "CANCELLED by user";
       if (RISKY.test(args.command) && !await confirm(`Run risky command?
   $ ${args.command}`)) {
         return "CANCELLED by user";
+      }
+      if (sandbox) {
+        return execSandboxed(args.command, { cwd, timeout: 6e4, maxBuffer: 1024 * 1024 });
       }
       try {
         const out = execSync(args.command, {
@@ -634,7 +785,7 @@ ${o}${e}`.trim() || String(err.message);
 
 // src/prompt.js
 import { readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 var MAX_CONTEXT_BYTES = 12 * 1024;
 var CONTEXT_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 var SYSTEM = `You are a CLI coding agent working in the user's project directory.
@@ -643,7 +794,7 @@ instead of guessing. Prefer the smallest correct change. After edits, summarize 
 you changed and why. Never invent file contents \u2014 read before editing.`;
 function loadProjectContext(cwd) {
   for (const name of CONTEXT_FILES) {
-    const p = path4.join(cwd, name);
+    const p = path5.join(cwd, name);
     try {
       if (statSync2(p).size > MAX_CONTEXT_BYTES) {
         return readFileSync3(p, "utf8").slice(0, MAX_CONTEXT_BYTES) + "\n[... truncated]";
@@ -853,8 +1004,8 @@ ${summary}` },
 }
 
 // src/session.js
-import { mkdirSync, readdirSync as readdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2, unlinkSync } from "node:fs";
-import path5 from "node:path";
+import { mkdirSync as mkdirSync2, readdirSync as readdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2, unlinkSync } from "node:fs";
+import path6 from "node:path";
 var MAX_SESSIONS = 50;
 function safeSessionId(id) {
   const clean = String(id ?? "").trim();
@@ -864,7 +1015,7 @@ function safeSessionId(id) {
   return clean;
 }
 function sessionsDir() {
-  return path5.join(configDir(), "sessions");
+  return path6.join(configDir(), "sessions");
 }
 function createSessionId() {
   const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
@@ -874,7 +1025,7 @@ function createSessionId() {
 function saveSession({ id, cwd, model, messages }) {
   const safeId2 = safeSessionId(id);
   const dir = sessionsDir();
-  mkdirSync(dir, { recursive: true });
+  mkdirSync2(dir, { recursive: true });
   const payload = {
     id: safeId2,
     cwd,
@@ -882,14 +1033,14 @@ function saveSession({ id, cwd, model, messages }) {
     updatedAt: Date.now(),
     messages
   };
-  writeFileSync2(path5.join(dir, `${safeId2}.json`), JSON.stringify(payload));
+  writeFileSync2(path6.join(dir, `${safeId2}.json`), JSON.stringify(payload));
   pruneSessions();
   return safeId2;
 }
 function pruneSessions() {
   try {
     const files = readdirSync3(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => {
-      const p = path5.join(sessionsDir(), f);
+      const p = path6.join(sessionsDir(), f);
       try {
         return { file: p, updatedAt: JSON.parse(readFileSync4(p, "utf8")).updatedAt ?? 0 };
       } catch {
@@ -915,7 +1066,7 @@ function listSessions({ cwd, limit = 20 } = {}) {
   const out = [];
   for (const f of files) {
     try {
-      const data = JSON.parse(readFileSync4(path5.join(sessionsDir(), f), "utf8"));
+      const data = JSON.parse(readFileSync4(path6.join(sessionsDir(), f), "utf8"));
       if (cwd && data.cwd !== cwd) continue;
       const msgs = Array.isArray(data.messages) ? data.messages : [];
       const firstUser = msgs.find((m) => m.role === "user")?.content;
@@ -951,7 +1102,7 @@ function loadSession(ref) {
 function readSession(id) {
   try {
     const safeId2 = safeSessionId(id);
-    return JSON.parse(readFileSync4(path5.join(sessionsDir(), `${safeId2}.json`), "utf8"));
+    return JSON.parse(readFileSync4(path6.join(sessionsDir(), `${safeId2}.json`), "utf8"));
   } catch {
     return null;
   }
@@ -999,12 +1150,12 @@ function messagesToBlocks(messages) {
 }
 
 // src/checkpoint.js
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync5, writeFileSync as writeFileSync3, statSync as statSync3, unlinkSync as unlinkSync2, existsSync } from "node:fs";
-import path6 from "node:path";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync3, statSync as statSync3, unlinkSync as unlinkSync2, existsSync as existsSync2 } from "node:fs";
+import path7 from "node:path";
 var MAX_CHECKPOINTS = 30;
 var MAX_SNAPSHOT_BYTES = 512 * 1024;
 function checkpointsDir() {
-  return path6.join(configDir(), "checkpoints");
+  return path7.join(configDir(), "checkpoints");
 }
 function safeId(id) {
   const clean = String(id ?? "").trim();
@@ -1035,7 +1186,7 @@ var CheckpointStore = class {
     this.items = this.#load();
   }
   #filePath() {
-    return path6.join(checkpointsDir(), `${this.sessionId}.json`);
+    return path7.join(checkpointsDir(), `${this.sessionId}.json`);
   }
   #load() {
     try {
@@ -1047,7 +1198,7 @@ var CheckpointStore = class {
   }
   #save() {
     try {
-      mkdirSync2(checkpointsDir(), { recursive: true });
+      mkdirSync3(checkpointsDir(), { recursive: true });
       writeFileSync3(this.#filePath(), JSON.stringify(this.items));
     } catch {
     }
@@ -1076,7 +1227,7 @@ var CheckpointStore = class {
    */
   captureFile(absPath) {
     if (!this.draft) return;
-    const p = path6.resolve(absPath);
+    const p = path7.resolve(absPath);
     if (Object.prototype.hasOwnProperty.call(this.draft.files, p)) return;
     try {
       const st = statSync3(p);
@@ -1141,12 +1292,12 @@ var CheckpointStore = class {
           continue;
         }
         if (snap.existed) {
-          mkdirSync2(path6.dirname(filePath), { recursive: true });
+          mkdirSync3(path7.dirname(filePath), { recursive: true });
           writeFileSync3(filePath, snap.content);
           deleted.delete(filePath);
           restored.add(filePath);
         } else {
-          if (existsSync(filePath)) {
+          if (existsSync2(filePath)) {
             try {
               unlinkSync2(filePath);
             } catch {
@@ -1182,14 +1333,14 @@ var CheckpointStore = class {
     if (!this.items.length) return "belum ada checkpoint pada sesi ini";
     return this.items.map((cp, i) => {
       const when = new Date(cp.createdAt).toISOString().slice(0, 16).replace("T", " ");
-      const files = Object.keys(cp.files).map((f) => path6.relative(cwd, f) || f);
+      const files = Object.keys(cp.files).map((f) => path7.relative(cwd, f) || f);
       return `${String(i + 1).padStart(2)}. [${when}] "${cp.label}" (${files.length} file: ${files.join(", ")})`;
     }).join("\n");
   }
 };
 function formatUndoResult(res, cwd) {
   if (!res.ok) return res.reason;
-  const rel = (p) => path6.relative(cwd, p) || p;
+  const rel = (p) => path7.relative(cwd, p) || p;
   const lines = [`undo berhasil (${res.undoneCount} checkpoint dikembalikan \u2014 "${res.label}")`];
   for (const f of res.restored) lines.push(`  dipulihkan: ${rel(f)}`);
   for (const f of res.deleted) lines.push(`  dihapus   : ${rel(f)}`);
@@ -1199,7 +1350,7 @@ function formatUndoResult(res, cwd) {
 
 // src/mcp.js
 import { readFileSync as readFileSync6 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 import { spawn } from "node:child_process";
 var REQUEST_TIMEOUT_MS = 2e4;
 function sanitizeName(s) {
@@ -1207,8 +1358,8 @@ function sanitizeName(s) {
 }
 function loadMcpConfig(cwd) {
   const candidates = [
-    path7.join(configDir(), "mcp.json"),
-    path7.join(cwd, ".agentcli", "mcp.json")
+    path8.join(configDir(), "mcp.json"),
+    path8.join(cwd, ".agentcli", "mcp.json")
   ];
   const servers = {};
   const sources = [];
@@ -1228,7 +1379,7 @@ function loadMcpConfig(cwd) {
         command: cfg.command,
         args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
         env: cfg.env && typeof cfg.env === "object" ? cfg.env : {},
-        cwd: typeof cfg.cwd === "string" ? path7.resolve(path7.dirname(file), cfg.cwd) : cwd,
+        cwd: typeof cfg.cwd === "string" ? path8.resolve(path8.dirname(file), cfg.cwd) : cwd,
         source: file
       };
     }
@@ -1448,7 +1599,7 @@ var McpManager = class _McpManager {
     if (!this.serverStates.length) {
       return [
         "belum ada server MCP terkonfigurasi",
-        `tambahkan mcpServers di ${path7.join(configDir(), "mcp.json")} atau .agentcli/mcp.json`
+        `tambahkan mcpServers di ${path8.join(configDir(), "mcp.json")} atau .agentcli/mcp.json`
       ].join("\n");
     }
     const lines = [];
@@ -1512,7 +1663,7 @@ function providerHost(url) {
     return url;
   }
 }
-function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
+function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox: initialSandbox = false }) {
   const initRef = useRef(null);
   if (!initRef.current) {
     let sid = createSessionId();
@@ -1541,6 +1692,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState(initialPrompt ?? "");
   const [mode, setMode] = useState("auto");
+  const [sandbox, setSandbox] = useState(Boolean(initialSandbox));
   const [pending, setPending] = useState(null);
   const [modelPicker, setModelPicker] = useState(null);
   const [modelName, setModelName] = useState(client.model);
@@ -1551,6 +1703,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef("auto");
+  const sandboxRef = useRef(Boolean(initialSandbox));
   const sessionIdRef = useRef(initRef.current.sid);
   const usageRef = useRef(new UsageTracker());
   const checkpointsRef = useRef(null);
@@ -1610,6 +1763,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
           "/model [f|id]    daftar/pilih/ganti model",
           "/skills [nama]   daftar skill / tampilkan isi",
           "/mcp [reload]    status server MCP & daftar tool",
+          "/sandbox [on|off] status/toggle sandbox run_bash",
           "/sessions        daftar sesi tersimpan",
           "/resume [no|id]  lanjutkan sesi sebelumnya",
           "/checkpoints     daftar checkpoint file",
@@ -1694,6 +1848,17 @@ ketik manual: /model <model-id>`
         setBusy(false);
         busyRef.current = false;
       }
+      return;
+    }
+    if (text === "/sandbox" || text.startsWith("/sandbox ")) {
+      const arg = text.slice("/sandbox".length).trim().toLowerCase();
+      let next = sandboxRef.current;
+      if (arg === "on" || arg === "1" || arg === "true") next = true;
+      else if (arg === "off" || arg === "0" || arg === "false") next = false;
+      sandboxRef.current = next;
+      setSandbox(next);
+      push({ kind: "assistant", text: formatSandboxStatus(next) });
+      setInput("");
       return;
     }
     if (text === "/sessions") {
@@ -1851,7 +2016,8 @@ lanjutkan: /resume <nomor|id>` : body
               cwd,
               confirm,
               onBeforeWrite: (p) => checkpointsRef.current.captureFile(p),
-              mcp
+              mcp,
+              sandbox: sandboxRef.current
             });
           } catch (err) {
             result = err.message;
@@ -1952,7 +2118,7 @@ lanjutkan: /resume <nomor|id>` : body
       onCycleMode: cycleMode,
       disabled: !!pending || !!modelPicker
     }
-  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(modelName), " \xB7 ", usageRef.current.formatFooter(convoRef.current), usageTick < 0 ? "" : "")))));
+  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), sandbox ? /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, " \xB7 sandbox") : null, " \xB7 ", shortModel(modelName), " \xB7 ", usageRef.current.formatFooter(convoRef.current), usageTick < 0 ? "" : "")))));
 }
 function Header({ client, cwd }) {
   return /* @__PURE__ */ React.createElement(Box, { marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { color: "#61afef" }, "  \u2588\u2588\u2588\u2588\u2588\u2588  "), /* @__PURE__ */ React.createElement(Text, { color: "#c678dd" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#98c379" }, " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#e5c07b" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#56b6c2" }, " \u2588\u2588    \u2588\u2588 ")), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { bold: true, color: "white" }, "agentcli ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "v", VERSION)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, providerHost(client.baseURL), " \xB7 ", shortModel(client.model)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, cwd)));

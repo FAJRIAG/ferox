@@ -53,6 +53,7 @@ const baseURL = flag('base-url');
 // cek / tambah dulu sebelum enter sendiri
 const initialPrompt = flag('p') ?? flag('prompt');
 const resume = optionalFlag('resume') ?? optionalFlag('r');
+const sandbox = args.includes('--sandbox') || process.env.AGENTCLI_SANDBOX === '1';
 
 try {
   const { resolveProvider } = await import('../src/providers.js');
@@ -68,11 +69,12 @@ try {
       // Provider tanpa dukungan SSE: matikan streaming (--no-stream).
       stream: !args.includes('--no-stream'),
       resume,
+      sandbox,
     }), { exitOnCtrlC: true });
     await waitUntilExit;
   } else {
     // Non-TTY (pipe/CI/sandbox): fallback ke REPL teks murni, fungsi setara tanpa UI.
-    await runRepl(client, process.cwd(), { noStream: args.includes('--no-stream'), resume });
+    await runRepl(client, process.cwd(), { noStream: args.includes('--no-stream'), resume, sandbox });
   }
 } catch (err) {
   console.error(`\x1b[31m${err.message}\x1b[0m`);

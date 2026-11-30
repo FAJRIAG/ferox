@@ -39,6 +39,7 @@ import {
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 import { CheckpointStore, formatUndoResult } from './checkpoint.js';
 import { McpManager } from './mcp.js';
+import { formatSandboxStatus } from './sandbox.js';
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
@@ -72,7 +73,7 @@ function providerHost(url) {
  *   - pending: dialog konfirmasi aktif { question, resolve } — submit menunggu
  *     promise-nya; useInput global menangkap y/n
  */
-export function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
+export function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox: initialSandbox = false }) {
   // Inisialisasi sesi sekali di render pertama (dukung --resume sebelum pesan pertama).
   const initRef = useRef(null);
   if (!initRef.current) {
@@ -104,6 +105,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const [busy, setBusy] = useState(false);        // sedang memproses?
   const [input, setInput] = useState(initialPrompt ?? '');
   const [mode, setMode] = useState('auto');       // 'auto' | 'confirm'
+  const [sandbox, setSandbox] = useState(Boolean(initialSandbox));
   const [pending, setPending] = useState(null);   // dialog konfirmasi aktif
   const [modelPicker, setModelPicker] = useState(null); // picker /model { models, filter, index }
   const [modelName, setModelName] = useState(client.model);
@@ -117,6 +119,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef('auto');
+  const sandboxRef = useRef(Boolean(initialSandbox));
   const sessionIdRef = useRef(initRef.current.sid);
   const usageRef = useRef(new UsageTracker());
   const checkpointsRef = useRef(null);
@@ -196,6 +199,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           '/model [f|id]    daftar/pilih/ganti model',
           '/skills [nama]   daftar skill / tampilkan isi',
           '/mcp [reload]    status server MCP & daftar tool',
+          '/sandbox [on|off] status/toggle sandbox run_bash',
           '/sessions        daftar sesi tersimpan',
           '/resume [no|id]  lanjutkan sesi sebelumnya',
           '/checkpoints     daftar checkpoint file',
@@ -281,6 +285,17 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
       } finally {
         setBusy(false); busyRef.current = false;
       }
+      return;
+    }
+    if (text === '/sandbox' || text.startsWith('/sandbox ')) {
+      const arg = text.slice('/sandbox'.length).trim().toLowerCase();
+      let next = sandboxRef.current;
+      if (arg === 'on' || arg === '1' || arg === 'true') next = true;
+      else if (arg === 'off' || arg === '0' || arg === 'false') next = false;
+      sandboxRef.current = next;
+      setSandbox(next);
+      push({ kind: 'assistant', text: formatSandboxStatus(next) });
+      setInput('');
       return;
     }
     if (text === '/sessions') {
@@ -439,6 +454,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
               confirm,
               onBeforeWrite: (p) => checkpointsRef.current.captureFile(p),
               mcp,
+              sandbox: sandboxRef.current,
             });
           } catch (err) {
             result = err.message; error = true;
@@ -583,6 +599,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
             <Text dimColor>? /help untuk shortcut</Text>
             <Text dimColor>
               <Text color={mode === 'auto' ? 'green' : 'yellow'}>{mode}</Text>
+              {sandbox ? <Text color="cyan">{' · sandbox'}</Text> : null}
               {' · '}{shortModel(modelName)}{' · '}{usageRef.current.formatFooter(convoRef.current)}
               {usageTick < 0 ? '' : ''}
             </Text>

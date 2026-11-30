@@ -41,6 +41,7 @@ import {
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 import { CheckpointStore, formatUndoResult } from './checkpoint.js';
 import { McpManager } from './mcp.js';
+import { formatSandboxStatus } from './sandbox.js';
 
 /**
  * Batas maksimum ronde tool loop.
@@ -68,7 +69,7 @@ const red = (s) => `\x1b[31m${s}\x1b[0m`;
  *                                    (untuk provider yang belum mendukung stream)
  * @param {string|boolean|null} [opts.resume] - true = sesi terbaru, string = ref sesi untuk dilanjutkan
  */
-export async function runRepl(client, cwd, { noStream = false, resume = null } = {}) {
+export async function runRepl(client, cwd, { noStream = false, resume = null, sandbox: initialSandbox = false } = {}) {
   // Pakai async iterator readline (bukan rl.question + race close): saat stdin
   // berupa pipe multi-baris dan EOF datang ketika client.chat() masih berjalan,
   // baris-baris yang sudah masuk buffer tetap terdrain berurutan, lalu selesai bersih.
@@ -96,6 +97,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
   const checkpoints = new CheckpointStore(sessionId);
   const mcp = await McpManager.create(cwd);
   const allTools = () => [...TOOL_DEFS, ...mcp.toolDefs()];
+  let sandbox = Boolean(initialSandbox);
 
   const applySession = (loaded) => {
     const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
@@ -227,6 +229,13 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       console.log(mcp.formatStatus());
       continue;
     }
+    if (input === '/sandbox' || input.startsWith('/sandbox ')) {
+      const arg = input.slice('/sandbox'.length).trim().toLowerCase();
+      if (arg === 'on' || arg === '1' || arg === 'true') sandbox = true;
+      else if (arg === 'off' || arg === '0' || arg === 'false') sandbox = false;
+      console.log(formatSandboxStatus(sandbox));
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
@@ -234,6 +243,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
         '  /model [f|ID]    daftar/pilih/ganti model (mis. /model gpt)',
         '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
         '  /mcp [reload]    status server MCP & daftar tool eksternal',
+        '  /sandbox [on|off] status/toggle mode sandbox untuk run_bash',
         '  /sessions        daftar sesi tersimpan',
         '  /resume [no|id]  lanjutkan sesi sebelumnya',
         '  /checkpoints     daftar checkpoint file yang bisa di-undo',
@@ -315,6 +325,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
               confirm,
               onBeforeWrite: (p) => checkpoints.captureFile(p),
               mcp,
+              sandbox,
             });
           } catch (err) {
             // Tool melempar error (file tidak ada dll) → pesan error dikembalikan
@@ -432,7 +443,7 @@ async function handleModelCommand(client, ask, arg) {
  * @param {boolean} [opts.yes]    - true = izinkan semua perintah berisiko otomatis (skenario CI)
  * @param {boolean} [opts.noStream] - true = jangan pakai SSE, tunggu jawaban penuh
  */
-export async function runHeadless(client, cwd, prompt, { yes = false, noStream = false } = {}) {
+export async function runHeadless(client, cwd, prompt, { yes = false, noStream = false, sandbox = false } = {}) {
   const messages = [{ role: 'system', content: buildSystem(cwd) }, { role: 'user', content: prompt }];
   const mcp = await McpManager.create(cwd);
   const tools = [...TOOL_DEFS, ...mcp.toolDefs()];
@@ -487,7 +498,7 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
 
       let result;
       try {
-        result = await executeTool(name, args, { cwd, confirm, mcp });
+        result = await executeTool(name, args, { cwd, confirm, mcp, sandbox });
       } catch (err) {
         result = `ERROR: ${err.message}`;
       }
