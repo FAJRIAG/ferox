@@ -20,7 +20,7 @@
  *               muncul dialog konfirmasi
  *   - confirm : semua overwrite/edit/perintah berisiko memunculkan dialog y/n
  */
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { render, Box, Text, Static, useInput } from 'ink';
 import Spinner from 'ink-spinner';
 import { readFileSync } from 'node:fs';
@@ -64,17 +64,48 @@ function providerHost(url) {
  *   - pending: dialog konfirmasi aktif { question, resolve } — submit menunggu
  *     promise-nya; useInput global menangkap y/n
  */
-export function App({ client, cwd, initialPrompt }) {
+export function App({ client, cwd, initialPrompt, stream = true }) {
   const [messages, setMessages] = useState([]);   // daftar blok render
   const [busy, setBusy] = useState(false);        // sedang memproses?
   const [input, setInput] = useState(initialPrompt ?? '');
   const [mode, setMode] = useState('auto');       // 'auto' | 'confirm'
   const [pending, setPending] = useState(null);   // dialog konfirmasi aktif
   const [notice, setNotice] = useState(true);     // notice box, esc untuk tutup
+  // Teks yang sedang mengalir (streaming) dirender di area dinamis, bukan Static:
+  // Static append-only dan tidak bisa di-update per token. Setelah ronde selesai,
+  // teks dipindah ke Static sebagai blok permanen agar urutan tetap kronologis.
+  const [live, setLive] = useState('');
+  const liveRef = useRef('');
+  const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef('auto');
   // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
   const convoRef = useRef([{ role: 'system', content: SYSTEM_PROMPT }]);
+
+  /**
+   * Throttle render streaming (~60ms). Satu setState per token membuat Ink
+   * me-render puluhan kali per detik — boros dan bikin layar berkedip.
+   */
+  const scheduleLive = useCallback(() => {
+    if (liveTimerRef.current) return;
+    liveTimerRef.current = setTimeout(() => {
+      liveTimerRef.current = null;
+      setLive(liveRef.current);
+    }, 60);
+  }, []);
+
+  /** Kosongkan buffer streaming + batalkan flush tertunda (dipanggil tiap akhir ronde). */
+  const resetLive = useCallback(() => {
+    liveRef.current = '';
+    if (liveTimerRef.current) {
+      clearTimeout(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+    setLive('');
+  }, []);
+
+  // Bersihkan timer saat komponen unmount (proses keluar di tengah streaming).
+  useEffect(() => () => clearTimeout(liveTimerRef.current), []);
 
   const cycleMode = useCallback(() => {
     setMode((m) => {
@@ -176,9 +207,20 @@ export function App({ client, cwd, initialPrompt }) {
 
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const msg = await client.chat(convo, TOOL_DEFS);
+        resetLive();
+        // stream=false → perilaku lama (tunggu jawaban penuh). Dipakai untuk
+        // provider yang belum mendukung SSE (flag --no-stream).
+        const onDelta = stream
+          ? (t) => { liveRef.current += t; scheduleLive(); }
+          : undefined;
+        const msg = await client.chat(convo, TOOL_DEFS, { onDelta });
         convo.push(msg);
+        // Finalisasi SEBELUM tool berikutnya dieksekusi: pindahkan teks streaming
+        // ke Static dulu, supaya blok tool tampil di bawahnya (urutan kronologis).
+        const streamedText = liveRef.current;
+        resetLive();
         if (msg.content) push({ kind: 'assistant', text: msg.content });
+        else if (streamedText) push({ kind: 'assistant', text: streamedText });
         if (!msg.tool_calls?.length) break;
 
         for (const call of msg.tool_calls) {
@@ -203,10 +245,11 @@ export function App({ client, cwd, initialPrompt }) {
       // ditolak provider pada request berikutnya.
       while (convo.length && convo.at(-1).role !== 'user') convo.pop();
       if (convo.at(-1)?.role === 'user') convo.pop();
+      resetLive(); // buang teks parsial: blok error di bawah menggantikannya
       push({ kind: 'assistant', text: `error: ${err.message}` });
     }
     setBusy(false); busyRef.current = false;
-  }, [input, cwd, push]);
+  }, [input, cwd, push, stream, scheduleLive, resetLive]);
 
   // Handler global: y/n saat dialog konfirmasi aktif.
   useInput((chars, key) => {
@@ -235,7 +278,9 @@ export function App({ client, cwd, initialPrompt }) {
 
       <Box flexDirection="column">
         {notice && <Notice onClose={() => setNotice(false)} />}
-        {busy && <Spinner label="thinking" />}
+        {/* Ada teks streaming → tampilkan teksnya; spinner hanya saat menunggu
+            token pertama atau saat tool sedang dieksekusi. */}
+        {busy && (live ? <StreamingBlock text={live} /> : <Spinner label="thinking" />)}
         {pending && <ConfirmDialog question={pending.question} />}
 
         <Box marginTop={1} flexDirection="column">
@@ -331,6 +376,17 @@ function AssistantBlock({ text }) {
     <Box flexDirection="column" marginBottom={1}>
       <Box borderStyle="round" borderColor="green" paddingX={1}>
         <Text>{text}</Text>
+      </Box>
+    </Box>
+  );
+}
+
+/** Blok balasan yang sedang streaming: border hijau + kursor statis. */
+function StreamingBlock({ text }) {
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      <Box borderStyle="round" borderColor="green" paddingX={1}>
+        <Text>{text}<Text color="cyan">▋</Text></Text>
       </Box>
     </Box>
   );

@@ -53,11 +53,13 @@ try {
     // Ctrl+C atau /exit.
     const { waitUntilExit } = render(React.createElement(App, {
       client, cwd: process.cwd(), initialPrompt,
+      // Provider tanpa dukungan SSE: matikan streaming (--no-stream).
+      stream: !args.includes('--no-stream'),
     }), { exitOnCtrlC: true });
     await waitUntilExit;
   } else {
     // Non-TTY (pipe/CI/sandbox): fallback ke REPL teks murni, fungsi setara tanpa UI.
-    await runRepl(client, process.cwd());
+    await runRepl(client, process.cwd(), { noStream: args.includes('--no-stream') });
   }
 } catch (err) {
   console.error(`\x1b[31m${err.message}\x1b[0m`);

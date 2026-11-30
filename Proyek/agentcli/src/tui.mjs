@@ -1,5 +1,5 @@
 // src/tui.jsx
-import React, { useState, useCallback, useRef } from "react";
+import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, Static, useInput } from "ink";
 import Spinner from "ink-spinner";
 import { readFileSync as readFileSync4 } from "node:fs";
@@ -434,16 +434,35 @@ function providerHost(url) {
     return url;
   }
 }
-function App({ client, cwd, initialPrompt }) {
+function App({ client, cwd, initialPrompt, stream = true }) {
   const [messages, setMessages] = useState([]);
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState(initialPrompt ?? "");
   const [mode, setMode] = useState("auto");
   const [pending, setPending] = useState(null);
   const [notice, setNotice] = useState(true);
+  const [live, setLive] = useState("");
+  const liveRef = useRef("");
+  const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef("auto");
   const convoRef = useRef([{ role: "system", content: SYSTEM_PROMPT }]);
+  const scheduleLive = useCallback(() => {
+    if (liveTimerRef.current) return;
+    liveTimerRef.current = setTimeout(() => {
+      liveTimerRef.current = null;
+      setLive(liveRef.current);
+    }, 60);
+  }, []);
+  const resetLive = useCallback(() => {
+    liveRef.current = "";
+    if (liveTimerRef.current) {
+      clearTimeout(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+    setLive("");
+  }, []);
+  useEffect(() => () => clearTimeout(liveTimerRef.current), []);
   const cycleMode = useCallback(() => {
     setMode((m) => {
       const next = m === "auto" ? "confirm" : "auto";
@@ -524,9 +543,17 @@ ganti: /model <model-id>`
     };
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const msg = await client.chat(convo, TOOL_DEFS);
+        resetLive();
+        const onDelta = stream ? (t) => {
+          liveRef.current += t;
+          scheduleLive();
+        } : void 0;
+        const msg = await client.chat(convo, TOOL_DEFS, { onDelta });
         convo.push(msg);
+        const streamedText = liveRef.current;
+        resetLive();
         if (msg.content) push({ kind: "assistant", text: msg.content });
+        else if (streamedText) push({ kind: "assistant", text: streamedText });
         if (!msg.tool_calls?.length) break;
         for (const call of msg.tool_calls) {
           let args = {};
@@ -548,11 +575,12 @@ ganti: /model <model-id>`
     } catch (err) {
       while (convo.length && convo.at(-1).role !== "user") convo.pop();
       if (convo.at(-1)?.role === "user") convo.pop();
+      resetLive();
       push({ kind: "assistant", text: `error: ${err.message}` });
     }
     setBusy(false);
     busyRef.current = false;
-  }, [input, cwd, push]);
+  }, [input, cwd, push, stream, scheduleLive, resetLive]);
   useInput((chars, key) => {
     if (!pending) return;
     if (/^y$/i.test(chars) || key.return) {
@@ -566,7 +594,7 @@ ganti: /model <model-id>`
   useInput((chars, key) => {
     if (key.escape) setNotice(false);
   }, { isActive: notice && !pending });
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" }), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && (live ? /* @__PURE__ */ React.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
     TextInput,
     {
       value: input,
@@ -607,6 +635,9 @@ function UserBlock({ text }) {
 function AssistantBlock({ text }) {
   if (!text) return null;
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "green", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, null, text)));
+}
+function StreamingBlock({ text }) {
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "green", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, null, text, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "\u258B"))));
 }
 function ToolBlock({ name, args, result, error }) {
   const summary = name === "run_bash" ? args.command : name === "write_file" || name === "edit_file" ? args.path : name === "skill" ? args.name : args.path ?? args.pattern ?? "";

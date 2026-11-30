@@ -83,7 +83,7 @@ try {
       import('./tui.mjs'),
     ]);
     const { waitUntilExit } = render(
-      React.createElement(App, { client, cwd: process.cwd() }),
+      React.createElement(App, { client, cwd: process.cwd(), stream: !noStream }),
       { exitOnCtrlC: true },
     );
     await waitUntilExit;

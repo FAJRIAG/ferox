@@ -26,13 +26,20 @@ Referensi: [free-pi-cli](https://github.com/dennisonbertram/free-pi-cli) — age
 ### Slice 5 — Bug TUI ditemukan & diperbaiki
 - **Input mati total**: komponen `TextInput` didefinisikan tapi tidak pernah di-mount. TUI tampil normal, ketikan tidak masuk. Fix: mount di dalam kotak input.
 - **Enter tidak submit di PTY/pipe**: Ink menerima satu chunk `"abc\r"` sebagai *satu* event (`key.return=false`). Fix: pecah chunk pada `\r`/`\n` pertama, teks sebelum newline disubmit.
-- **REPL EOF menggantung**: readline/promises membiarkan `question()` pending saat stdin habis → `unsettled top-level await` + exit 1. Fix: `rl.on('close')` → `process.exit(0)`.
+- **REPL EOF menggantung**: readline/promises membiarkan `question()` pending saat stdin habis → `unsettled top-level await` + exit 1. Fix: `question()` di-race dengan event `close` (resolve `null` → loop berhenti), tanpa `process.exit`, supaya output yang masih ter-buffer di pipe tidak terpotong.
+
+### Slice 6 — Streaming di TUI
+- `App` menerima prop `stream` (default true); `main.js` dan `bin/agentcli-tui.js` meneruskan `--no-stream` agar provider tanpa SSE tetap bisa dipakai.
+- Teks delta dirender di area dinamis (`StreamingBlock`, border hijau + kursor `▋`), bukan `Static` yang append-only. Flush di-throttle ~60ms agar Ink tidak render puluhan kali/detik.
+- Tiap akhir ronde: teks streaming difinalisasi ke `Static` **sebelum** blok tool push, supaya urutan kronologis; timer flush dibatalkan saat reset/unmount.
+- Jalur error membuang teks parsial lalu menampilkan blok error.
 
 ### Verifikasi
 - Unit: discover (proyek+global), override proyek menang, `loadSkill`, tool `skill` (sukses + nama salah), katalog muncul di system prompt.
 - E2E headless dengan server LLM stub: ronde 1 model memanggil `skill(long-jobs)`, ronde 2 menerima body lengkap sebagai message `role:"tool"`.
 - REPL via pipe: `/skills`, `/skills long-jobs`, `/help`, `/exit` — output benar, exit 0.
 - TUI komponen: stdin TTY palsu (`read()` + event `readable`) — `/help`, `/skills`, `/skills long-jobs`, `/model`, `/clear` semua ter-render.
+- TUI streaming: delta `par` tampil live + kursor saat gate belum dibuka (spinner tersembunyi), delta `tial` menyusul, blok final masuk `Static`, kursor hilang, input aktif lagi; `stream:false` → `onDelta` tidak dikirim dan jawaban penuh dirender.
 - TUI PTY nyata (`Tester/test_tui_render.mjs` lewat `script`): `hello` → `echo: hello`; `use-skill` → tool `skill` jalan dan body ter-render; `/skills`, `/help`, `/exit` exit 0.
 
 ### File
@@ -40,6 +47,7 @@ Referensi: [free-pi-cli](https://github.com/dennisonbertram/free-pi-cli) — age
 - Diubah: `src/tools.js`, `src/prompt.js`, `src/repl.js`, `src/tui.jsx` (+ `src/tui.mjs` hasil build), `src/main.js`.
 
 ### Gap lanjutan
-- Streaming di TUI (masih non-streaming).
-- Persistensi sesi (/resume).
-- `web_fetch`/`web_search`, MCP, checkpointing.
+- Persistensi sesi (/resume) — riwayat masih di memori.
+- `web_fetch`/`web_search`, MCP, checkpointing/undo.
+- `/model` di TUI masih set ID langsung (belum ada picker/filter seperti REPL).
+- Sandbox `run_bash`, statistik token/biaya, `/compact`.
