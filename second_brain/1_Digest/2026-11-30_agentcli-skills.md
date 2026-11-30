@@ -46,8 +46,8 @@ Referensi: [free-pi-cli](https://github.com/dennisonbertram/free-pi-cli) — age
 - Baru: `src/skills.js`, `skills/long-jobs/SKILL.md`, `Tester/test_tui_render.mjs`.
 - Diubah: `src/tools.js`, `src/prompt.js`, `src/repl.js`, `src/tui.jsx` (+ `src/tui.mjs` hasil build), `src/main.js`.
 
-### Gap lanjutan
-- Persistensi sesi (/resume) — riwayat masih di memori.
-- `web_fetch`/`web_search`, MCP, checkpointing/undo.
-- `/model` di TUI masih set ID langsung (belum ada picker/filter seperti REPL).
-- Sandbox `run_bash`, statistik token/biaya, `/compact`.
+### Gap lanjutan (tuntas di sesi 5 → `2026-11-30_agentcli-parity.md`)
+- [x] Persistensi sesi (`/resume`, `/sessions`, `--resume`).
+- [x] `web_fetch`/`web_search`, MCP stdio (`/mcp`), checkpointing/undo (`/checkpoints`, `/undo`).
+- [x] `/model` picker & filter interaktif di TUI.
+- [x] Sandbox `run_bash` (`--sandbox`, `/sandbox`), statistik token/biaya (`/stats`, `/cost`), `/compact`.
