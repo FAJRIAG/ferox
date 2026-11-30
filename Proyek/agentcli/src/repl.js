@@ -225,7 +225,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
         '  /compact [fokus] padatkan riwayat percakapan lama menjadi ringkasan',
         '  /clear           reset riwayat percakapan (mulai sesi baru)',
         '  /exit            keluar',
-        'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill',
+        'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill, web_fetch, web_search',
         'project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis',
         'skills: skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/ (global)',
       ].join('\n'));
@@ -286,6 +286,8 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
           const showArgs = name === 'run_bash' ? args.command
             : name === 'write_file' ? args.path
             : name === 'skill' ? args.name
+            : name === 'web_fetch' ? args.url
+            : name === 'web_search' ? args.query
             : args.path ?? '';
           console.log(dim(`  ⚙ ${name} ${showArgs}`));
 

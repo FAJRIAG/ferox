@@ -677,6 +677,8 @@ function ToolBlock({ name, args, result, error }) {
   const summary = name === 'run_bash' ? args.command
     : name === 'write_file' || name === 'edit_file' ? args.path
     : name === 'skill' ? args.name
+    : name === 'web_fetch' ? args.url
+    : name === 'web_search' ? args.query
     : args.path ?? args.pattern ?? '';
   const label = error ? `✗ ${name}` : `⚙ ${name}`;
   const color = error ? 'red' : 'yellow';

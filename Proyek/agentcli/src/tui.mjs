@@ -82,6 +82,204 @@ function loadSkill(cwd, name) {
   return discoverSkills(cwd).find((s) => s.name === name)?.body ?? null;
 }
 
+// src/web.js
+var USER_AGENT = "agentcli/0.1 (+https://github.com/agentcli)";
+var MAX_REDIRECTS = 5;
+var NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " "
+};
+function decodeHtmlEntities(s) {
+  return String(s ?? "").replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, code) => {
+    const lc = code.toLowerCase();
+    if (lc in NAMED_ENTITIES) return NAMED_ENTITIES[lc];
+    if (lc.startsWith("#x")) {
+      const cp = Number.parseInt(lc.slice(2), 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    if (lc.startsWith("#")) {
+      const cp = Number.parseInt(lc.slice(1), 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    return m;
+  });
+}
+function isPrivateHost(hostname) {
+  const h = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h === "0.0.0.0") return true;
+  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+    return true;
+  }
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(h)) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+function validateUrl(rawUrl, { allowPrivate = false } = {}) {
+  let u;
+  try {
+    u = new URL(String(rawUrl ?? "").trim());
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol: ${u.protocol} (only http/https allowed)`);
+  }
+  if (!allowPrivate && isPrivateHost(u.hostname)) {
+    throw new Error(`Blocked private/loopback host: ${u.hostname}`);
+  }
+  return u;
+}
+function htmlToText(html) {
+  const src = String(html ?? "");
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(src);
+  const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/\s+/g, " ").trim()) : "";
+  const stripped = src.replace(/<!--[\s\S]*?-->/g, " ").replace(/<(script|style|noscript|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "\n").replace(/<(br|hr)\s*\/?>/gi, "\n").replace(/<\/(p|div|section|article|header|footer|nav|main|h[1-6]|li|tr|blockquote|pre)>/gi, "\n").replace(/<li\b[^>]*>/gi, "- ").replace(/<[^>]+>/g, " ");
+  const text = decodeHtmlEntities(stripped).replace(/[ \t\f\v]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return { title, text };
+}
+async function safeFetch(rawUrl, { timeoutMs = 15e3, allowPrivate = false, headers = {} } = {}) {
+  let current = validateUrl(rawUrl, { allowPrivate });
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetch(current.href, {
+      redirect: "manual",
+      headers: { "user-agent": USER_AGENT, ...headers },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return { res, finalUrl: current.href };
+      current = validateUrl(new URL(loc, current).href, { allowPrivate });
+      continue;
+    }
+    return { res, finalUrl: current.href };
+  }
+  throw new Error(`Too many redirects (>${MAX_REDIRECTS})`);
+}
+async function webFetch(url, { maxChars = 2e4, timeoutMs = 15e3, allowPrivate = false } = {}) {
+  const { res, finalUrl } = await safeFetch(url, {
+    timeoutMs,
+    allowPrivate,
+    headers: { accept: "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1" }
+  });
+  if (!res.ok) {
+    return `ERROR: HTTP ${res.status} ${res.statusText} (${finalUrl})`;
+  }
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isText = !ct || ct.startsWith("text/") || ct.includes("json") || ct.includes("xml") || ct.includes("javascript");
+  if (!isText) {
+    return `ERROR: Unsupported binary content-type "${ct}" at ${finalUrl}`;
+  }
+  const raw = await res.text();
+  let title = "";
+  let body = raw;
+  if (ct.includes("html") || /^\s*<!doctype\s+html/i.test(raw) || /^\s*<html\b/i.test(raw)) {
+    ({ title, text: body } = htmlToText(raw));
+  }
+  const clipped = body.length > maxChars ? body.slice(0, maxChars) + `
+[... truncated, ${body.length} total chars]` : body;
+  const header = title ? `URL: ${finalUrl}
+Title: ${title}
+
+` : `URL: ${finalUrl}
+
+`;
+  return header + (clipped || "(empty body)");
+}
+function parseDuckDuckGoHtml(html, maxResults = 5) {
+  const results = [];
+  const linkRe = /<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const snippetRe = /<(?:a|div)\b[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
+  const links = [];
+  let m;
+  while ((m = linkRe.exec(html)) !== null) {
+    let href = decodeHtmlEntities(m[1]);
+    try {
+      const parsed = new URL(href, "https://html.duckduckgo.com");
+      const uddg = parsed.searchParams.get("uddg");
+      if (uddg) href = uddg;
+    } catch {
+    }
+    const title = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim());
+    if (title && href) links.push({ title, url: href, pos: m.index });
+  }
+  const snippets = [];
+  while ((m = snippetRe.exec(html)) !== null) {
+    const snippet = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim());
+    snippets.push({ snippet, pos: m.index });
+  }
+  for (let i = 0; i < links.length && results.length < maxResults; i++) {
+    const nextPos = links[i + 1]?.pos ?? Number.POSITIVE_INFINITY;
+    const matchSnip = snippets.find((s) => s.pos > links[i].pos && s.pos < nextPos);
+    results.push({
+      title: links[i].title,
+      url: links[i].url,
+      snippet: matchSnip?.snippet ?? ""
+    });
+  }
+  return results;
+}
+async function webSearch(query, {
+  maxResults = 5,
+  timeoutMs = 15e3,
+  searchURL = process.env.AGENTCLI_SEARCH_URL,
+  allowPrivate = false
+} = {}) {
+  const q = String(query ?? "").trim();
+  if (!q) return "ERROR: query must not be empty";
+  const cap = Math.max(1, Math.min(20, Number(maxResults) || 5));
+  let target;
+  if (searchURL) {
+    target = searchURL.includes("{query}") ? searchURL.replace("{query}", encodeURIComponent(q)) : `${searchURL}${searchURL.includes("?") ? "&" : "?"}q=${encodeURIComponent(q)}`;
+  } else {
+    target = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+  }
+  const { res } = await safeFetch(target, {
+    timeoutMs,
+    allowPrivate: allowPrivate || Boolean(searchURL && process.env.AGENTCLI_SEARCH_URL),
+    headers: { accept: "application/json, text/html;q=0.9" }
+  });
+  if (!res.ok) {
+    return `ERROR: search HTTP ${res.status} ${res.statusText}`;
+  }
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  const body = await res.text();
+  let items = [];
+  if (ct.includes("json") || body.trim().startsWith("{") || body.trim().startsWith("[")) {
+    try {
+      const data = JSON.parse(body);
+      const arr = Array.isArray(data) ? data : data.results ?? data.items ?? [];
+      items = arr.slice(0, cap).map((r) => ({
+        title: String(r.title ?? r.name ?? "(tanpa judul)").trim(),
+        url: String(r.url ?? r.link ?? "").trim(),
+        snippet: String(r.content ?? r.snippet ?? r.description ?? "").trim()
+      })).filter((r) => r.url);
+    } catch {
+      items = parseDuckDuckGoHtml(body, cap);
+    }
+  } else {
+    items = parseDuckDuckGoHtml(body, cap);
+  }
+  if (!items.length) return `(no search results for "${q}")`;
+  return items.map((r, i) => {
+    const lines = [`${i + 1}. ${r.title}`, `   ${r.url}`];
+    if (r.snippet) lines.push(`   ${r.snippet}`);
+    return lines.join("\n");
+  }).join("\n\n");
+}
+
 // src/tools.js
 var TOOL_DEFS = [
   {
@@ -196,6 +394,36 @@ var TOOL_DEFS = [
         required: ["name"]
       }
     }
+  },
+  {
+    type: "function",
+    function: {
+      name: "web_fetch",
+      description: "Fetch a public HTTP/HTTPS URL and return readable text (HTML stripped) or raw JSON/text. Max 20,000 chars.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "Public http:// or https:// URL" },
+          max_chars: { type: "integer", description: "Optional max characters to return (default 20000)" }
+        },
+        required: ["url"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "Search the web and return top results (title, URL, snippet). Use web_fetch afterward if you need the full content of a result.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query" },
+          max_results: { type: "integer", description: "Number of results (default 5, max 20)" }
+        },
+        required: ["query"]
+      }
+    }
   }
 ];
 function globToRegex(glob) {
@@ -270,7 +498,7 @@ function diffText(oldText, newText, maxLines = 40) {
   return shown.join("\n") + (ops.length > shown.length ? `
 ... (${ops.length - shown.length} more changed lines)` : "");
 }
-async function executeTool(name, args, { cwd, confirm, onBeforeWrite }) {
+async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false }) {
   switch (name) {
     case "read_file": {
       const p = path3.resolve(cwd, args.path);
@@ -383,6 +611,18 @@ ${o}${e}`.trim() || String(err.message);
         return names.length ? `ERROR: unknown skill "${args.name}". Available: ${names.join(", ")}` : "ERROR: no skills found. Create skills/<name>/SKILL.md or ~/.config/agentcli/skills/<name>/SKILL.md.";
       }
       return body.trim() || `(skill "${args.name}" is empty)`;
+    }
+    case "web_fetch": {
+      return await webFetch(args.url, {
+        maxChars: args.max_chars ?? 2e4,
+        allowPrivate: allowPrivateWeb
+      });
+    }
+    case "web_search": {
+      return await webSearch(args.query, {
+        maxResults: args.max_results ?? 5,
+        allowPrivate: allowPrivateWeb
+      });
     }
     default:
       return `unknown tool: ${name}`;
@@ -1449,7 +1689,7 @@ function StreamingBlock({ text }) {
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "green", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, null, text, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "\u258B"))));
 }
 function ToolBlock({ name, args, result, error }) {
-  const summary = name === "run_bash" ? args.command : name === "write_file" || name === "edit_file" ? args.path : name === "skill" ? args.name : args.path ?? args.pattern ?? "";
+  const summary = name === "run_bash" ? args.command : name === "write_file" || name === "edit_file" ? args.path : name === "skill" ? args.name : name === "web_fetch" ? args.url : name === "web_search" ? args.query : args.path ?? args.pattern ?? "";
   const label = error ? `\u2717 ${name}` : `\u2699 ${name}`;
   const color = error ? "red" : "yellow";
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));

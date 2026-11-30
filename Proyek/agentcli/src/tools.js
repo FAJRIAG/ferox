@@ -19,6 +19,7 @@ import path from 'node:path';
 // Skill dimuat on-demand: system prompt hanya memuat katalog (nama + deskripsi),
 // isi penuh baru masuk konteks lewat tool `skill` — pola Agent Skills pi/free-pi-cli.
 import { discoverSkills, loadSkill } from './skills.js';
+import { webFetch, webSearch } from './web.js';
 
 /**
  * Definisi tool yang diekspos ke model (format function-calling OpenAI).
@@ -145,6 +146,38 @@ export const TOOL_DEFS = [
           name: { type: 'string', description: 'Skill name exactly as listed in the system prompt' },
         },
         required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description:
+        'Fetch a public HTTP/HTTPS URL and return readable text (HTML stripped) or raw JSON/text. Max 20,000 chars.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Public http:// or https:// URL' },
+          max_chars: { type: 'integer', description: 'Optional max characters to return (default 20000)' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description:
+        'Search the web and return top results (title, URL, snippet). Use web_fetch afterward if you need the full content of a result.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query' },
+          max_results: { type: 'integer', description: 'Number of results (default 5, max 20)' },
+        },
+        required: ['query'],
       },
     },
   },
@@ -275,7 +308,7 @@ export function diffText(oldText, newText, maxLines = 40) {
  * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
  *                 untuk menentukan cara menyajikannya ke model
  */
-export async function executeTool(name, args, { cwd, confirm, onBeforeWrite }) {
+export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false }) {
   switch (name) {
     case 'read_file': {
       const p = path.resolve(cwd, args.path);
@@ -404,6 +437,18 @@ export async function executeTool(name, args, { cwd, confirm, onBeforeWrite }) {
           : 'ERROR: no skills found. Create skills/<name>/SKILL.md or ~/.config/agentcli/skills/<name>/SKILL.md.';
       }
       return body.trim() || `(skill "${args.name}" is empty)`;
+    }
+    case 'web_fetch': {
+      return await webFetch(args.url, {
+        maxChars: args.max_chars ?? 20_000,
+        allowPrivate: allowPrivateWeb,
+      });
+    }
+    case 'web_search': {
+      return await webSearch(args.query, {
+        maxResults: args.max_results ?? 5,
+        allowPrivate: allowPrivateWeb,
+      });
     }
     default:
       // Nama tool halusinasi model: kembalikan secara eksplisit, jangan gagal diam-diam,
