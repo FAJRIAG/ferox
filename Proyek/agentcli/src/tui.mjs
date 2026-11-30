@@ -2,7 +2,7 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, Static, useInput } from "ink";
 import Spinner from "ink-spinner";
-import { readFileSync as readFileSync6 } from "node:fs";
+import { readFileSync as readFileSync7 } from "node:fs";
 
 // src/tools.js
 import { execSync } from "node:child_process";
@@ -498,7 +498,7 @@ function diffText(oldText, newText, maxLines = 40) {
   return shown.join("\n") + (ops.length > shown.length ? `
 ... (${ops.length - shown.length} more changed lines)` : "");
 }
-async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false }) {
+async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false, mcp = null }) {
   switch (name) {
     case "read_file": {
       const p = path3.resolve(cwd, args.path);
@@ -625,6 +625,9 @@ ${o}${e}`.trim() || String(err.message);
       });
     }
     default:
+      if (mcp?.isMcpTool(name)) {
+        return await mcp.callTool(name, args);
+      }
       return `unknown tool: ${name}`;
   }
 }
@@ -1194,6 +1197,281 @@ function formatUndoResult(res, cwd) {
   return lines.join("\n");
 }
 
+// src/mcp.js
+import { readFileSync as readFileSync6 } from "node:fs";
+import path7 from "node:path";
+import { spawn } from "node:child_process";
+var REQUEST_TIMEOUT_MS = 2e4;
+function sanitizeName(s) {
+  return String(s ?? "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+function loadMcpConfig(cwd) {
+  const candidates = [
+    path7.join(configDir(), "mcp.json"),
+    path7.join(cwd, ".agentcli", "mcp.json")
+  ];
+  const servers = {};
+  const sources = [];
+  for (const file of candidates) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync6(file, "utf8"));
+    } catch {
+      continue;
+    }
+    const map = parsed?.mcpServers;
+    if (!map || typeof map !== "object") continue;
+    sources.push(file);
+    for (const [name, cfg] of Object.entries(map)) {
+      if (!cfg || typeof cfg.command !== "string" || !cfg.command.trim()) continue;
+      servers[name] = {
+        command: cfg.command,
+        args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+        env: cfg.env && typeof cfg.env === "object" ? cfg.env : {},
+        cwd: typeof cfg.cwd === "string" ? path7.resolve(path7.dirname(file), cfg.cwd) : cwd,
+        source: file
+      };
+    }
+  }
+  return { servers, sources };
+}
+var McpServerClient = class {
+  constructor(name, cfg) {
+    this.name = name;
+    this.cfg = cfg;
+    this.proc = null;
+    this.nextId = 1;
+    this.pending = /* @__PURE__ */ new Map();
+    this.buf = "";
+    this.stderr = "";
+    this.tools = [];
+    this.closed = false;
+  }
+  /** Mulai child process, handshake initialize, dan ambil daftar tool. */
+  async connect() {
+    this.proc = spawn(this.cfg.command, this.cfg.args, {
+      cwd: this.cfg.cwd,
+      env: { ...process.env, ...this.cfg.env },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk) => this.#onData(chunk));
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (chunk) => {
+      if (this.stderr.length < 4e3) this.stderr += chunk;
+    });
+    const failAll = (err) => {
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      this.pending.clear();
+    };
+    this.proc.on("error", (err) => failAll(err));
+    this.proc.on("exit", (code, sig) => {
+      if (!this.closed) {
+        const detail = this.stderr.trim() ? `: ${this.stderr.trim().slice(0, 200)}` : "";
+        failAll(new Error(`MCP server "${this.name}" exited (${code ?? sig})${detail}`));
+      }
+    });
+    await this.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "agentcli", version: "0.1.0" }
+    });
+    this.notify("notifications/initialized", {});
+    const res = await this.request("tools/list", {});
+    this.tools = Array.isArray(res?.tools) ? res.tools : [];
+    return this.tools;
+  }
+  #onData(chunk) {
+    this.buf += chunk;
+    let nl;
+    while ((nl = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.id == null) continue;
+      const entry = this.pending.get(msg.id);
+      if (!entry) continue;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(`MCP ${this.name}: ${msg.error.message || JSON.stringify(msg.error)}`));
+      } else {
+        entry.resolve(msg.result);
+      }
+    }
+  }
+  /** Kirim JSON-RPC request dan tunggu balasannya. */
+  request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
+    if (!this.proc || this.closed) {
+      return Promise.reject(new Error(`MCP server "${this.name}" is not connected`));
+    }
+    const id = this.nextId++;
+    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP ${this.name} timeout on ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.proc.stdin.write(line);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+  /** Kirim JSON-RPC notification (tanpa id & tanpa menunggu respons). */
+  notify(method, params) {
+    if (!this.proc || this.closed) return;
+    try {
+      this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    } catch {
+    }
+  }
+  /** Panggil satu tool MCP dan konversi blok content menjadi string. */
+  async callTool(toolName, args) {
+    const res = await this.request("tools/call", { name: toolName, arguments: args ?? {} });
+    const parts = [];
+    for (const block of res?.content ?? []) {
+      if (block.type === "text" && block.text != null) parts.push(String(block.text));
+      else if (block.type === "resource" && block.resource?.text != null) parts.push(String(block.resource.text));
+      else parts.push(JSON.stringify(block));
+    }
+    const text = parts.join("\n") || (res ? JSON.stringify(res) : "(no output)");
+    return res?.isError ? `ERROR: ${text}` : text;
+  }
+  /** Tutup child process secara bersih. */
+  close() {
+    this.closed = true;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error("MCP client closed"));
+    }
+    this.pending.clear();
+    if (this.proc) {
+      try {
+        this.proc.stdin.end();
+      } catch {
+      }
+      try {
+        this.proc.kill("SIGTERM");
+      } catch {
+      }
+      this.proc = null;
+    }
+  }
+};
+var McpManager = class _McpManager {
+  constructor(cwd) {
+    this.cwd = cwd;
+    this.clients = /* @__PURE__ */ new Map();
+    this.toolMap = /* @__PURE__ */ new Map();
+    this.serverStates = [];
+    this.sources = [];
+  }
+  /**
+   * Buat manager dan langsung hubungkan semua server dari mcp.json (jika ada).
+   * Bila tidak ada mcp.json, tidak ada proses apa pun yang di-spawn.
+   *
+   * @param {string} cwd
+   * @returns {Promise<McpManager>}
+   */
+  static async create(cwd) {
+    const mgr = new _McpManager(cwd);
+    await mgr.reload();
+    return mgr;
+  }
+  /** Muat ulang konfigurasi dan hubungkan ulang seluruh server MCP. */
+  async reload() {
+    this.closeAll();
+    const { servers, sources } = loadMcpConfig(this.cwd);
+    this.sources = sources;
+    const entries = Object.entries(servers);
+    if (!entries.length) return;
+    await Promise.all(entries.map(async ([name, cfg]) => {
+      const client = new McpServerClient(name, cfg);
+      try {
+        const tools = await client.connect();
+        this.clients.set(name, client);
+        const toolNames = [];
+        for (const t of tools) {
+          const qualified = `mcp__${sanitizeName(name)}__${sanitizeName(t.name)}`;
+          this.toolMap.set(qualified, { serverName: name, toolName: t.name, client, schema: t });
+          toolNames.push(qualified);
+        }
+        this.serverStates.push({ name, status: "connected", tools: toolNames, source: cfg.source });
+      } catch (err) {
+        client.close();
+        this.serverStates.push({ name, status: "error", error: err.message, tools: [], source: cfg.source });
+      }
+    }));
+  }
+  /** Definisi tool format OpenAI siap digabung dengan TOOL_DEFS. */
+  toolDefs() {
+    const defs = [];
+    for (const [qualified, entry] of this.toolMap) {
+      const schema = entry.schema?.inputSchema;
+      defs.push({
+        type: "function",
+        function: {
+          name: qualified,
+          description: `[MCP ${entry.serverName}] ${entry.schema?.description || entry.toolName}`,
+          parameters: schema && typeof schema === "object" ? schema : { type: "object", properties: {} }
+        }
+      });
+    }
+    return defs;
+  }
+  /** @param {string} name */
+  isMcpTool(name) {
+    return this.toolMap.has(name);
+  }
+  /** Eksekusi satu MCP tool berdasarkan nama ter-kualifikasi `mcp__<server>__<tool>`. */
+  async callTool(name, args) {
+    const entry = this.toolMap.get(name);
+    if (!entry) return `ERROR: unknown MCP tool "${name}"`;
+    return await entry.client.callTool(entry.toolName, args);
+  }
+  /** Format status untuk perintah `/mcp`. */
+  formatStatus() {
+    if (!this.serverStates.length) {
+      return [
+        "belum ada server MCP terkonfigurasi",
+        `tambahkan mcpServers di ${path7.join(configDir(), "mcp.json")} atau .agentcli/mcp.json`
+      ].join("\n");
+    }
+    const lines = [];
+    for (const s of this.serverStates) {
+      if (s.status === "connected") {
+        lines.push(`\u25CF ${s.name} (terhubung, ${s.tools.length} tool) \u2014 ${s.source}`);
+        if (s.tools.length) lines.push(`  tools: ${s.tools.join(", ")}`);
+      } else {
+        lines.push(`\u2717 ${s.name} (gagal: ${s.error}) \u2014 ${s.source}`);
+      }
+    }
+    lines.push("muat ulang: /mcp reload");
+    return lines.join("\n");
+  }
+  /** Matikan semua child process server MCP. */
+  closeAll() {
+    for (const client of this.clients.values()) client.close();
+    this.clients.clear();
+    this.toolMap.clear();
+    this.serverStates = [];
+  }
+};
+
 // src/repl.js
 var MAX_MODEL_LIST = 30;
 async function fetchModels(client, filter) {
@@ -1221,7 +1499,7 @@ function switchModel(client, model) {
 var MAX_TOOL_ROUNDS = 25;
 var VERSION = (() => {
   try {
-    return JSON.parse(readFileSync6(new URL("../package.json", import.meta.url), "utf8")).version;
+    return JSON.parse(readFileSync7(new URL("../package.json", import.meta.url), "utf8")).version;
   } catch {
     return "dev";
   }
@@ -1277,7 +1555,18 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const usageRef = useRef(new UsageTracker());
   const checkpointsRef = useRef(null);
   if (!checkpointsRef.current) checkpointsRef.current = new CheckpointStore(initRef.current.sid);
+  const mcpRef = useRef(null);
+  const mcpReadyRef = useRef(null);
   const convoRef = useRef(initRef.current.convo);
+  useEffect(() => {
+    const mgr = new McpManager(cwd);
+    mcpRef.current = mgr;
+    mcpReadyRef.current = mgr.reload().catch(() => {
+    });
+    return () => {
+      mgr.closeAll();
+    };
+  }, [cwd]);
   const onUsage = useCallback((u) => {
     usageRef.current.record(u, client.model);
     setUsageTick((t) => t + 1);
@@ -1309,7 +1598,10 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const submit = useCallback(async (override) => {
     const text = String(override ?? input).trim();
     if (!text || busyRef.current) return;
-    if (text === "/exit" || text === "/quit") process.exit(0);
+    if (text === "/exit" || text === "/quit") {
+      mcpRef.current?.closeAll();
+      process.exit(0);
+    }
     if (text === "/help") {
       push({
         kind: "assistant",
@@ -1317,6 +1609,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
           "/help            bantuan ini",
           "/model [f|id]    daftar/pilih/ganti model",
           "/skills [nama]   daftar skill / tampilkan isi",
+          "/mcp [reload]    status server MCP & daftar tool",
           "/sessions        daftar sesi tersimpan",
           "/resume [no|id]  lanjutkan sesi sebelumnya",
           "/checkpoints     daftar checkpoint file",
@@ -1386,6 +1679,21 @@ ketik manual: /model <model-id>`
         });
       }
       setInput("");
+      return;
+    }
+    if (text === "/mcp" || text.startsWith("/mcp ")) {
+      const arg = text.slice("/mcp".length).trim();
+      setInput("");
+      setBusy(true);
+      busyRef.current = true;
+      try {
+        await mcpReadyRef.current;
+        if (arg === "reload") await mcpRef.current?.reload();
+        push({ kind: "assistant", text: mcpRef.current?.formatStatus() ?? "MCP belum siap" });
+      } finally {
+        setBusy(false);
+        busyRef.current = false;
+      }
       return;
     }
     if (text === "/sessions") {
@@ -1515,13 +1823,16 @@ lanjutkan: /resume <nomor|id>` : body
       return new Promise((resolve) => setPending({ question: q, resolve }));
     };
     try {
+      await mcpReadyRef.current;
+      const mcp = mcpRef.current;
+      const tools = [...TOOL_DEFS, ...mcp?.toolDefs() ?? []];
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         resetLive();
         const onDelta = stream ? (t) => {
           liveRef.current += t;
           scheduleLive();
         } : void 0;
-        const msg = await client.chat(convo, TOOL_DEFS, { onDelta, onUsage });
+        const msg = await client.chat(convo, tools, { onDelta, onUsage });
         convo.push(msg);
         const streamedText = liveRef.current;
         resetLive();
@@ -1539,7 +1850,8 @@ lanjutkan: /resume <nomor|id>` : body
             result = await executeTool(call.function.name, args, {
               cwd,
               confirm,
-              onBeforeWrite: (p) => checkpointsRef.current.captureFile(p)
+              onBeforeWrite: (p) => checkpointsRef.current.captureFile(p),
+              mcp
             });
           } catch (err) {
             result = err.message;

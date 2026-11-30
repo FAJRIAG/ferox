@@ -40,6 +40,7 @@ import {
 } from './session.js';
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 import { CheckpointStore, formatUndoResult } from './checkpoint.js';
+import { McpManager } from './mcp.js';
 
 /**
  * Batas maksimum ronde tool loop.
@@ -93,6 +94,8 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
   const usage = new UsageTracker();
   const onUsage = (u) => usage.record(u, client.model);
   const checkpoints = new CheckpointStore(sessionId);
+  const mcp = await McpManager.create(cwd);
+  const allTools = () => [...TOOL_DEFS, ...mcp.toolDefs()];
 
   const applySession = (loaded) => {
     const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
@@ -121,8 +124,12 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
   const confirm = (q) => ask(yellow(`\n? ${q} (y/N) `)).then((a) => /^y/i.test((a ?? '').trim()));
 
   console.log(dim(`agent ${client.model} @ ${client.baseURL} — cwd ${cwd}`));
+  if (mcp.toolDefs().length) {
+    console.log(dim(`mcp: ${mcp.clients.size} server aktif, ${mcp.toolDefs().length} tool`));
+  }
   console.log(dim('type your request; /clear reset context, /exit quit\n'));
 
+  try {
   for (;;) {
     let input = await ask(cyan('you> '));
     if (input === null) {
@@ -211,12 +218,22 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       }
       continue;
     }
+    if (input === '/mcp' || input.startsWith('/mcp ')) {
+      const arg = input.slice('/mcp'.length).trim();
+      if (arg === 'reload') {
+        await mcp.reload();
+        console.log(green('MCP dimuat ulang'));
+      }
+      console.log(mcp.formatStatus());
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
         '  /help            tampilkan bantuan ini',
         '  /model [f|ID]    daftar/pilih/ganti model (mis. /model gpt)',
         '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
+        '  /mcp [reload]    status server MCP & daftar tool eksternal',
         '  /sessions        daftar sesi tersimpan',
         '  /resume [no|id]  lanjutkan sesi sebelumnya',
         '  /checkpoints     daftar checkpoint file yang bisa di-undo',
@@ -263,7 +280,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
           if (!streamed) { process.stdout.write(green('agent> ')); streamed = true; }
           process.stdout.write(t);
         };
-        const msg = await client.chat(messages, TOOL_DEFS, { onDelta, onUsage });
+        const msg = await client.chat(messages, allTools(), { onDelta, onUsage });
         messages.push(msg);
 
         if (streamed) process.stdout.write('\n');
@@ -297,6 +314,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
               cwd,
               confirm,
               onBeforeWrite: (p) => checkpoints.captureFile(p),
+              mcp,
             });
           } catch (err) {
             // Tool melempar error (file tidak ada dll) → pesan error dikembalikan
@@ -322,7 +340,10 @@ export async function runRepl(client, cwd, { noStream = false, resume = null } =
       checkpoints.commitTurn();
     }
   }
-  rl.close();
+  } finally {
+    mcp.closeAll();
+    rl.close();
+  }
 }
 
 /**
@@ -413,6 +434,8 @@ async function handleModelCommand(client, ask, arg) {
  */
 export async function runHeadless(client, cwd, prompt, { yes = false, noStream = false } = {}) {
   const messages = [{ role: 'system', content: buildSystem(cwd) }, { role: 'user', content: prompt }];
+  const mcp = await McpManager.create(cwd);
+  const tools = [...TOOL_DEFS, ...mcp.toolDefs()];
 
   /**
    * Strategi konfirmasi di mode headless:
@@ -429,11 +452,12 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
     return Promise.resolve(true);
   };
 
+  try {
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     // Streaming ke stdout: jawaban final mengalir live, log tool tetap ke stderr.
     let streamed = false;
     const onDelta = noStream ? undefined : (t) => { streamed = true; process.stdout.write(t); };
-    const msg = await client.chat(messages, TOOL_DEFS, { onDelta });
+    const msg = await client.chat(messages, tools, { onDelta });
     messages.push(msg);
 
     // Tidak ada tool call = jawaban final. Di mode streaming teksnya sudah
@@ -456,12 +480,14 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
       const showArgs = name === 'run_bash' ? args.command
         : name === 'write_file' ? args.path
         : name === 'skill' ? args.name
+        : name === 'web_fetch' ? args.url
+        : name === 'web_search' ? args.query
         : args.path ?? '';
       console.error(dim(`  ⚙ ${name} ${showArgs}`));
 
       let result;
       try {
-        result = await executeTool(name, args, { cwd, confirm });
+        result = await executeTool(name, args, { cwd, confirm, mcp });
       } catch (err) {
         result = `ERROR: ${err.message}`;
       }
@@ -471,6 +497,9 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
   // Sudah mentok MAX_TOOL_ROUNDS tapi belum konvergen: beri tahu secara eksplisit,
   // jangan diam-diam terpotong — bisa jadi tugas terlalu rumit atau model berputar-putar.
   console.error(red(`stopped after ${MAX_TOOL_ROUNDS} tool rounds`));
+  } finally {
+    mcp.closeAll();
+  }
 }
 
 /**

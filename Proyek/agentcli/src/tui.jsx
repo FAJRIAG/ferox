@@ -38,6 +38,7 @@ import {
 } from './session.js';
 import { UsageTracker, compactMessages, formatTokenCount } from './usage.js';
 import { CheckpointStore, formatUndoResult } from './checkpoint.js';
+import { McpManager } from './mcp.js';
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
@@ -120,8 +121,17 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const usageRef = useRef(new UsageTracker());
   const checkpointsRef = useRef(null);
   if (!checkpointsRef.current) checkpointsRef.current = new CheckpointStore(initRef.current.sid);
+  const mcpRef = useRef(null);
+  const mcpReadyRef = useRef(null);
   // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
   const convoRef = useRef(initRef.current.convo);
+
+  useEffect(() => {
+    const mgr = new McpManager(cwd);
+    mcpRef.current = mgr;
+    mcpReadyRef.current = mgr.reload().catch(() => {});
+    return () => { mgr.closeAll(); };
+  }, [cwd]);
 
   const onUsage = useCallback((u) => {
     usageRef.current.record(u, client.model);
@@ -174,7 +184,10 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const submit = useCallback(async (override) => {
     const text = String(override ?? input).trim();
     if (!text || busyRef.current) return;
-    if (text === '/exit' || text === '/quit') process.exit(0);
+    if (text === '/exit' || text === '/quit') {
+      mcpRef.current?.closeAll();
+      process.exit(0);
+    }
     if (text === '/help') {
       push({
         kind: 'assistant',
@@ -182,6 +195,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           '/help            bantuan ini',
           '/model [f|id]    daftar/pilih/ganti model',
           '/skills [nama]   daftar skill / tampilkan isi',
+          '/mcp [reload]    status server MCP & daftar tool',
           '/sessions        daftar sesi tersimpan',
           '/resume [no|id]  lanjutkan sesi sebelumnya',
           '/checkpoints     daftar checkpoint file',
@@ -254,6 +268,19 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
         });
       }
       setInput('');
+      return;
+    }
+    if (text === '/mcp' || text.startsWith('/mcp ')) {
+      const arg = text.slice('/mcp'.length).trim();
+      setInput('');
+      setBusy(true); busyRef.current = true;
+      try {
+        await mcpReadyRef.current;
+        if (arg === 'reload') await mcpRef.current?.reload();
+        push({ kind: 'assistant', text: mcpRef.current?.formatStatus() ?? 'MCP belum siap' });
+      } finally {
+        setBusy(false); busyRef.current = false;
+      }
       return;
     }
     if (text === '/sessions') {
@@ -380,6 +407,9 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
     };
 
     try {
+      await mcpReadyRef.current;
+      const mcp = mcpRef.current;
+      const tools = [...TOOL_DEFS, ...(mcp?.toolDefs() ?? [])];
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         resetLive();
         // stream=false → perilaku lama (tunggu jawaban penuh). Dipakai untuk
@@ -387,7 +417,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
         const onDelta = stream
           ? (t) => { liveRef.current += t; scheduleLive(); }
           : undefined;
-        const msg = await client.chat(convo, TOOL_DEFS, { onDelta, onUsage });
+        const msg = await client.chat(convo, tools, { onDelta, onUsage });
         convo.push(msg);
         // Finalisasi SEBELUM tool berikutnya dieksekusi: pindahkan teks streaming
         // ke Static dulu, supaya blok tool tampil di bawahnya (urutan kronologis).
@@ -408,6 +438,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
               cwd,
               confirm,
               onBeforeWrite: (p) => checkpointsRef.current.captureFile(p),
+              mcp,
             });
           } catch (err) {
             result = err.message; error = true;

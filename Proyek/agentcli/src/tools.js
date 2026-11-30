@@ -308,7 +308,7 @@ export function diffText(oldText, newText, maxLines = 40) {
  * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
  *                 untuk menentukan cara menyajikannya ke model
  */
-export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false }) {
+export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, allowPrivateWeb = false, mcp = null }) {
   switch (name) {
     case 'read_file': {
       const p = path.resolve(cwd, args.path);
@@ -451,6 +451,9 @@ export async function executeTool(name, args, { cwd, confirm, onBeforeWrite, all
       });
     }
     default:
+      if (mcp?.isMcpTool(name)) {
+        return await mcp.callTool(name, args);
+      }
       // Nama tool halusinasi model: kembalikan secara eksplisit, jangan gagal diam-diam,
       // agar model bisa beralih ke tool yang benar-benar ada.
       return `unknown tool: ${name}`;
