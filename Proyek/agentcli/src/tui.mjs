@@ -2,11 +2,76 @@
 import React, { useState, useCallback, useRef } from "react";
 import { render, Box, Text, Static, useInput } from "ink";
 import Spinner from "ink-spinner";
+import { readFileSync as readFileSync4 } from "node:fs";
 
 // src/tools.js
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, statSync, readdirSync } from "node:fs";
+import { readFileSync as readFileSync2, writeFileSync, statSync, readdirSync as readdirSync2 } from "node:fs";
+import path2 from "node:path";
+
+// src/skills.js
+import { readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+var BUNDLED_SKILLS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
+function parseFrontmatter(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  if (!m) return { meta: {}, body: text };
+  const meta = {};
+  for (const line of m[1].split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i < 0) continue;
+    const k = line.slice(0, i).trim();
+    if (!k) continue;
+    meta[k] = line.slice(i + 1).trim().replace(/^["']|["']$/g, "");
+  }
+  return { meta, body: text.slice(m[0].length) };
+}
+function discoverSkills(cwd) {
+  const roots = [
+    path.join(cwd, "skills"),
+    path.join(cwd, ".agentcli", "skills"),
+    path.join(os.homedir(), ".config", "agentcli", "skills"),
+    BUNDLED_SKILLS
+  ];
+  const seen = /* @__PURE__ */ new Set();
+  const skills = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const file = path.join(root, e.name, "SKILL.md");
+      let text;
+      try {
+        text = readFileSync(file, "utf8");
+      } catch {
+        continue;
+      }
+      const { meta, body } = parseFrontmatter(text);
+      const name = meta.name || e.name;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      skills.push({
+        name,
+        description: meta.description || "(tanpa deskripsi)",
+        body,
+        source: path.dirname(file)
+      });
+    }
+  }
+  return skills;
+}
+function loadSkill(cwd, name) {
+  return discoverSkills(cwd).find((s) => s.name === name)?.body ?? null;
+}
+
+// src/tools.js
 var TOOL_DEFS = [
   {
     type: "function",
@@ -106,6 +171,20 @@ var TOOL_DEFS = [
         required: ["pattern"]
       }
     }
+  },
+  {
+    type: "function",
+    function: {
+      name: "skill",
+      description: 'Load the full instructions of a skill listed under "Available skills" in the system prompt. Call it once before starting work that matches a skill description.',
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Skill name exactly as listed in the system prompt" }
+        },
+        required: ["name"]
+      }
+    }
   }
 ];
 function globToRegex(glob) {
@@ -134,7 +213,7 @@ function walkFiles(root, maxFiles = 5e3) {
     if (out.length >= maxFiles) return;
     let entries;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = readdirSync2(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -142,7 +221,7 @@ function walkFiles(root, maxFiles = 5e3) {
       if (out.length >= maxFiles) return;
       const child = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path.join(dir, e.name), child);
+        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path2.join(dir, e.name), child);
       } else if (e.isFile()) {
         out.push(child);
       }
@@ -183,16 +262,16 @@ function diffText(oldText, newText, maxLines = 40) {
 async function executeTool(name, args, { cwd, confirm }) {
   switch (name) {
     case "read_file": {
-      const p = path.resolve(cwd, args.path);
+      const p = path2.resolve(cwd, args.path);
       const stat = statSync(p);
       if (stat.size > 256 * 1024) return `[file too large: ${stat.size} bytes]`;
-      return readFileSync(p, "utf8");
+      return readFileSync2(p, "utf8");
     }
     case "write_file": {
-      const p = path.resolve(cwd, args.path);
+      const p = path2.resolve(cwd, args.path);
       let old = null;
       try {
-        old = readFileSync(p, "utf8");
+        old = readFileSync2(p, "utf8");
       } catch {
       }
       if (old !== null && old === args.content) return `unchanged ${args.path} (content identical)`;
@@ -205,13 +284,13 @@ ${diff}`)) return "CANCELLED by user";
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
     case "list_dir": {
-      const p = path.resolve(cwd, args.path);
-      const entries = readdirSync(p, { withFileTypes: true });
+      const p = path2.resolve(cwd, args.path);
+      const entries = readdirSync2(p, { withFileTypes: true });
       return entries.slice(0, 200).map((e) => `${e.isDirectory() ? "d" : "-"} ${e.name}`).join("\n") || "(empty)";
     }
     case "edit_file": {
-      const p = path.resolve(cwd, args.path);
-      const src = readFileSync(p, "utf8");
+      const p = path2.resolve(cwd, args.path);
+      const src = readFileSync2(p, "utf8");
       const count = src.split(args.old_string).length - 1;
       if (count === 0) {
         return `ERROR: old_string not found in ${args.path}. Read the file again and copy the text exactly, including whitespace.`;
@@ -227,7 +306,7 @@ ${diff}`)) return "CANCELLED by user";
       return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
     case "glob": {
-      const base = path.resolve(cwd, args.path ?? ".");
+      const base = path2.resolve(cwd, args.path ?? ".");
       const re = globToRegex(args.pattern);
       const files = walkFiles(base);
       const hits = files.filter((f) => re.test(f));
@@ -237,17 +316,17 @@ ${diff}`)) return "CANCELLED by user";
 (...${hits.length - shown.length} more)` : "");
     }
     case "grep": {
-      const target = path.resolve(cwd, args.path ?? ".");
+      const target = path2.resolve(cwd, args.path ?? ".");
       const re = new RegExp(args.pattern);
       const stat = statSync(target);
       const files = stat.isFile() ? [target] : walkFiles(target);
       const nameRe = args.include ? globToRegex(args.include) : null;
       const lines = [];
       for (const f of files) {
-        if (nameRe && !nameRe.test(path.basename(f))) continue;
+        if (nameRe && !nameRe.test(path2.basename(f))) continue;
         let content;
         try {
-          content = readFileSync(path.resolve(target, f), "utf8");
+          content = readFileSync2(path2.resolve(target, f), "utf8");
         } catch {
           continue;
         }
@@ -284,14 +363,22 @@ ${diff}`)) return "CANCELLED by user";
 ${o}${e}`.trim() || String(err.message);
       }
     }
+    case "skill": {
+      const body = loadSkill(cwd, args.name);
+      if (body === null) {
+        const names = discoverSkills(cwd).map((s) => s.name);
+        return names.length ? `ERROR: unknown skill "${args.name}". Available: ${names.join(", ")}` : "ERROR: no skills found. Create skills/<name>/SKILL.md or ~/.config/agentcli/skills/<name>/SKILL.md.";
+      }
+      return body.trim() || `(skill "${args.name}" is empty)`;
+    }
     default:
       return `unknown tool: ${name}`;
   }
 }
 
 // src/prompt.js
-import { readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
-import path2 from "node:path";
+import { readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
+import path3 from "node:path";
 var MAX_CONTEXT_BYTES = 12 * 1024;
 var CONTEXT_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 var SYSTEM = `You are a CLI coding agent working in the user's project directory.
@@ -300,40 +387,125 @@ instead of guessing. Prefer the smallest correct change. After edits, summarize 
 you changed and why. Never invent file contents \u2014 read before editing.`;
 function loadProjectContext(cwd) {
   for (const name of CONTEXT_FILES) {
-    const p = path2.join(cwd, name);
+    const p = path3.join(cwd, name);
     try {
       if (statSync2(p).size > MAX_CONTEXT_BYTES) {
-        return readFileSync2(p, "utf8").slice(0, MAX_CONTEXT_BYTES) + "\n[... truncated]";
+        return readFileSync3(p, "utf8").slice(0, MAX_CONTEXT_BYTES) + "\n[... truncated]";
       }
-      return readFileSync2(p, "utf8");
+      return readFileSync3(p, "utf8");
     } catch {
     }
   }
   return "";
 }
 function buildSystem(cwd) {
+  let prompt = SYSTEM;
   const ctx = loadProjectContext(cwd);
-  return ctx ? `${SYSTEM}
+  if (ctx) prompt += `
 
 Project context (AGENTS.md/CLAUDE.md/GEMINI.md), follow it when relevant:
-${ctx}` : SYSTEM;
+${ctx}`;
+  const skills = discoverSkills(cwd);
+  if (skills.length) {
+    const catalog = skills.map((s) => `- ${s.name}: ${s.description.slice(0, 200)}`).join("\n");
+    prompt += `
+
+Available skills \u2014 load one with the skill tool before using it:
+${catalog}`;
+  }
+  return prompt;
 }
 
 // src/tui.jsx
 var SYSTEM_PROMPT = buildSystem(process.cwd());
 var MAX_TOOL_ROUNDS = 25;
+var VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync4(new URL("../package.json", import.meta.url), "utf8")).version;
+  } catch {
+    return "dev";
+  }
+})();
+var shortModel = (m) => m.split("/").pop();
+function providerHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 function App({ client, cwd, initialPrompt }) {
   const [messages, setMessages] = useState([]);
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState(initialPrompt ?? "");
+  const [mode, setMode] = useState("auto");
+  const [pending, setPending] = useState(null);
+  const [notice, setNotice] = useState(true);
   const busyRef = useRef(false);
+  const modeRef = useRef("auto");
+  const convoRef = useRef([{ role: "system", content: SYSTEM_PROMPT }]);
+  const cycleMode = useCallback(() => {
+    setMode((m) => {
+      const next = m === "auto" ? "confirm" : "auto";
+      modeRef.current = next;
+      return next;
+    });
+  }, []);
   const push = useCallback((block) => setMessages((m) => [...m, block]), []);
-  const submit = useCallback(async () => {
-    const text = input.trim();
+  const submit = useCallback(async (override) => {
+    const text = String(override ?? input).trim();
     if (!text || busyRef.current) return;
     if (text === "/exit" || text === "/quit") process.exit(0);
+    if (text === "/help") {
+      push({
+        kind: "assistant",
+        text: [
+          "/help            bantuan ini",
+          "/model           model aktif",
+          "/model <id>      ganti model",
+          "/skills [nama]   daftar skill / tampilkan isi",
+          "/clear           reset riwayat percakapan",
+          "/exit            keluar",
+          "shift+tab        ganti mode auto/confirm",
+          "esc              tutup notice"
+        ].join("\n")
+      });
+      setInput("");
+      return;
+    }
+    if (text === "/model" || text.startsWith("/model ")) {
+      const arg = text.slice("/model".length).trim();
+      if (arg) client.model = arg;
+      push({
+        kind: "assistant",
+        text: arg ? `model diganti \u2192 ${arg}` : `model aktif: ${client.model}
+ganti: /model <model-id>`
+      });
+      setInput("");
+      return;
+    }
+    if (text === "/skills" || text.startsWith("/skills ")) {
+      const arg = text.slice("/skills".length).trim();
+      const skills = discoverSkills(cwd);
+      if (!arg) {
+        push({
+          kind: "assistant",
+          text: skills.length ? skills.map((s) => `${s.name} \u2014 ${s.description}
+  ${s.source}`).join("\n\n") : "belum ada skill \u2014 buat skills/<nama>/SKILL.md atau ~/.config/agentcli/skills/<nama>/SKILL.md"
+        });
+      } else {
+        const body = loadSkill(cwd, arg);
+        push({
+          kind: "assistant",
+          text: body ? body.trim() : `skill "${arg}" tidak ditemukan (tersedia: ${skills.map((s) => s.name).join(", ") || "tidak ada"})`
+        });
+      }
+      setInput("");
+      return;
+    }
     if (text === "/clear") {
       setMessages([]);
+      convoRef.current = [{ role: "system", content: buildSystem(cwd) }];
       setInput("");
       return;
     }
@@ -341,10 +513,14 @@ function App({ client, cwd, initialPrompt }) {
     setBusy(true);
     busyRef.current = true;
     push({ kind: "user", text });
-    const convo = [{ role: "system", content: SYSTEM_PROMPT }, { role: "user", content: text }];
-    const confirm = async (q) => {
-      push({ kind: "tool", name: "confirm", args: { command: q }, result: "AUTO-APPROVED (TUI)" });
-      return true;
+    const convo = convoRef.current;
+    convo.push({ role: "user", content: text });
+    const confirm = (q) => {
+      if (modeRef.current === "auto") {
+        push({ kind: "tool", name: "confirm", args: { command: q }, result: "AUTO-APPROVED (auto mode)" });
+        return Promise.resolve(true);
+      }
+      return new Promise((resolve) => setPending({ question: q, resolve }));
     };
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
@@ -370,43 +546,103 @@ function App({ client, cwd, initialPrompt }) {
         }
       }
     } catch (err) {
+      while (convo.length && convo.at(-1).role !== "user") convo.pop();
+      if (convo.at(-1)?.role === "user") convo.pop();
       push({ kind: "assistant", text: `error: ${err.message}` });
     }
     setBusy(false);
     busyRef.current = false;
   }, [input, cwd, push]);
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { items: messages }, (m, i) => m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, busy && /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" }), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "\u276F "), /* @__PURE__ */ React.createElement(TextInput, { value: input, onChange: setInput, onSubmit: submit })), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, " ", client.model, " \xB7 ", cwd, " \xB7 /clear reset \xB7 /exit quit")));
+  useInput((chars, key) => {
+    if (!pending) return;
+    if (/^y$/i.test(chars) || key.return) {
+      pending.resolve(true);
+      setPending(null);
+    } else if (/^n$/i.test(chars) || key.escape) {
+      pending.resolve(false);
+      setPending(null);
+    }
+  }, { isActive: !!pending });
+  useInput((chars, key) => {
+    if (key.escape) setNotice(false);
+  }, { isActive: notice && !pending });
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" }), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
+    TextInput,
+    {
+      value: input,
+      onChange: setInput,
+      onSubmit: submit,
+      onCycleMode: cycleMode,
+      disabled: !!pending
+    }
+  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(client.model), " \xB7 temp 0.4")))));
+}
+function Header({ client, cwd }) {
+  return /* @__PURE__ */ React.createElement(Box, { marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { color: "#61afef" }, "  \u2588\u2588\u2588\u2588\u2588\u2588  "), /* @__PURE__ */ React.createElement(Text, { color: "#c678dd" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#98c379" }, " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#e5c07b" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#56b6c2" }, " \u2588\u2588    \u2588\u2588 ")), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { bold: true, color: "white" }, "agentcli ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "v", VERSION)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, providerHost(client.baseURL), " \xB7 ", shortModel(client.model)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, cwd)));
+}
+function Notice({ onClose }) {
+  return /* @__PURE__ */ React.createElement(
+    Box,
+    {
+      borderStyle: "single",
+      borderTop: false,
+      borderBottom: false,
+      borderRight: false,
+      borderColor: "yellow",
+      paddingLeft: 1,
+      flexDirection: "column",
+      marginBottom: 1
+    },
+    /* @__PURE__ */ React.createElement(Text, { bold: true }, "Tips"),
+    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "/help daftar perintah \xB7 /model ganti model \xB7 /skills daftar skill \xB7 /clear reset konteks"),
+    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "esc to dismiss")
+  );
+}
+function ConfirmDialog({ question }) {
+  return /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "yellow", paddingX: 1, flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Text, null, question), /* @__PURE__ */ React.createElement(Text, { color: "yellow" }, "y = lanjutkan \xB7 n / esc = batalkan"));
 }
 function UserBlock({ text }) {
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "\u276F ", text)));
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> ", text)));
 }
 function AssistantBlock({ text }) {
   if (!text) return null;
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "green", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, null, text)));
 }
 function ToolBlock({ name, args, result, error }) {
-  const summary = name === "run_bash" ? args.command : name === "write_file" ? args.path : args.path ?? "";
+  const summary = name === "run_bash" ? args.command : name === "write_file" || name === "edit_file" ? args.path : name === "skill" ? args.name : args.path ?? args.pattern ?? "";
   const label = error ? `\u2717 ${name}` : `\u2699 ${name}`;
   const color = error ? "red" : "yellow";
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1, marginTop: 0 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));
 }
-function TextInput({ value, onChange, onSubmit }) {
+function TextInput({ value, onChange, onSubmit, onCycleMode, disabled }) {
   useInput((data, key) => {
+    if (key.ctrl && data === "c") {
+      process.exit(0);
+    }
+    if (key.tab) {
+      onCycleMode();
+      return;
+    }
     if (key.return) {
-      onSubmit();
+      onSubmit(value);
       return;
     }
     if (key.backspace || key.delete) {
       onChange(value.slice(0, -1));
       return;
     }
-    if (key.upArrow || key.downArrow || key.tab || key.pageUp || key.pageDown || key.escape) return;
-    if (key.ctrl && data === "c") {
-      process.exit(0);
+    if (key.upArrow || key.downArrow || key.pageUp || key.pageDown || key.escape) return;
+    if (!data) return;
+    const nl = data.search(/[\r\n]/);
+    if (nl !== -1) {
+      const head = value + data.slice(0, nl);
+      onChange(head);
+      onSubmit(head);
+      return;
     }
-    if (data) onChange(value + data);
-  });
-  return /* @__PURE__ */ React.createElement(Text, null, value);
+    onChange(value + data);
+  }, { isActive: !disabled });
+  return null;
 }
 export {
   App

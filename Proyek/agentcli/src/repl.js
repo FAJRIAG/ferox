@@ -30,6 +30,7 @@ import readline from 'node:readline/promises';
 import { LLMClient } from './llm.js';
 import { TOOL_DEFS, executeTool } from './tools.js';
 import { buildSystem } from './prompt.js';
+import { discoverSkills, loadSkill } from './skills.js';
 
 /** System prompt: perilaku akar agent + project context (AGENTS.md dsb).
  *  Sumber tunggal ada di prompt.js — dipakai bersama TUI. */
@@ -64,6 +65,10 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
   // Versi readline/promises: rl.question() langsung mengembalikan Promise,
   // enak di-await di dalam async loop.
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  // stdin habis (Ctrl+D atau pipe tanpa /exit): readline/promises membiarkan
+  // question yang masih pending tidak pernah resolve, sehingga top-level await
+  // di main.js menggantung dan Node keluar dengan warning. Tutup = keluar bersih.
+  rl.on('close', () => process.exit(0));
   const messages = [{ role: 'system', content: SYSTEM }];
 
   /**
@@ -83,15 +88,40 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
       await handleModelCommand(client, rl, input.slice('/model'.length).trim());
       continue;
     }
+    if (input === '/skills' || input.startsWith('/skills ')) {
+      // Daftar ringkas selalu murah; isi penuh hanya dicetak saat diminta.
+      // Model sendiri memuat skill lewat tool `skill` (katalog ada di system prompt),
+      // perintah ini untuk user yang ingin melihat/mengaudit isinya.
+      const arg = input.slice('/skills'.length).trim();
+      const skills = discoverSkills(cwd);
+      if (!arg) {
+        if (!skills.length) {
+          console.log(dim('belum ada skill — buat skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/<nama>/SKILL.md (global)'));
+        } else {
+          for (const s of skills) {
+            console.log(`  ${cyan(s.name)} — ${s.description}`);
+            console.log(dim(`    ${s.source}`));
+          }
+          console.log(dim('muat isi penuh: /skills <nama>'));
+        }
+        continue;
+      }
+      const body = loadSkill(cwd, arg);
+      if (body) console.log(body.trim());
+      else console.log(red(`skill "${arg}" tidak ditemukan`) + dim(` (tersedia: ${skills.map((s) => s.name).join(', ') || 'tidak ada'})`));
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
         '  /help            tampilkan bantuan ini',
         '  /model [f|ID]    daftar/pilih/ganti model (mis. /model gpt)',
+        '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
         '  /clear           reset riwayat percakapan',
         '  /exit            keluar',
-        'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash',
+        'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill',
         'project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis',
+        'skills: skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/ (global)',
       ].join('\n'));
       continue;
     }
@@ -104,9 +134,10 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
       continue;
     }
     if (input === '/exit' || input === '/quit') {
-      // process.exit langsung: menghindari warning "unsettled top-level await"
-      // dari top-level await di main.js saat loop readline di-close manual.
-      process.exit(0);
+      // Tutup readline lalu return: process.exit() bisa memotong stdout yang
+      // masih ter-buffer saat output dipipe (mis. `agentcli | tee log`).
+      rl.close();
+      return;
     }
 
     messages.push({ role: 'user', content: input });
@@ -145,6 +176,7 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
           // tool file menampilkan path, sisanya dikosongkan.
           const showArgs = name === 'run_bash' ? args.command
             : name === 'write_file' ? args.path
+            : name === 'skill' ? args.name
             : args.path ?? '';
           console.log(dim(`  ⚙ ${name} ${showArgs}`));
 
@@ -302,6 +334,7 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
       // agar tidak mencemari output jawaban bersih di stdout.
       const showArgs = name === 'run_bash' ? args.command
         : name === 'write_file' ? args.path
+        : name === 'skill' ? args.name
         : args.path ?? '';
       console.error(dim(`  ⚙ ${name} ${showArgs}`));
 

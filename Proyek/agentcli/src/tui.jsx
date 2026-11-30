@@ -2,48 +2,87 @@
  * Kode sumber modul TUI (JSX).
  *
  * ⚠ File ini TIDAK langsung dieksekusi Node — Node native tidak mendukung JSX.
- * Rantai build: tui.jsx --esbuild--> tui.mjs --import--> bin/agentcli-tui.js
+ * Rantai build: tui.jsx --esbuild--> tui.mjs --import--> src/main.js (mode TTY)
  * Setelah mengubah file ini, WAJIB jalankan `npm run build` untuk regenerate tui.mjs.
  *
- * Struktur antarmuka (gaya OpenCode):
- *   ┌ Area Static (riwayat pesan, hanya append tidak redraw, ramah performa) ────┐
- *   │ ❯ input user           — blok border rounded cyan                         │
- *   │ balasan assistant      — blok border rounded hijau                         │
- *   │ ⚙ tool_name parameter  — baris tool call + kotak ringkasan hasil abu-abu   │
- *   └────────────────────────────────────────────────────────────────────────┘
- *   [spinner (hanya muncul saat memproses)]
- *   ❯ kotak input (border abu saat memproses, mencegah salah paham bisa submit paralel)
- *   Status bar: nama model · direktori kerja · petunjuk shortcut
+ * Struktur antarmuka (gaya Gemini CLI / Antigravity):
+ *   ┌ Header  : logo blok berwarna + nama/versi + provider/model + cwd       ┐
+ *   │ Notice  : kotak tip border kiri kuning, esc untuk tutup                 │
+ *   │ Static  : riwayat percakapan (append-only, ramah performa)              │
+ *   │ Busy    : spinner saat model bekerja                                    │
+ *   │ Dialog  : konfirmasi y/n (mode confirm)                                 │
+ *   │ Input   : baris mode + kotak "> "                                       │
+ *   │ Footer  : "? /help" kiri · "auto · model · temp" kanan                  │
+ *   └─────────────────────────────────────────────────────────────────────────┘
+ *
+ * Mode persetujuan (shift+tab untuk berganti):
+ *   - auto    : edit & perintah aman disetujui otomatis, perintah berisiko tetap
+ *               muncul dialog konfirmasi
+ *   - confirm : semua overwrite/edit/perintah berisiko memunculkan dialog y/n
  */
 import React, { useState, useCallback, useRef } from 'react';
 import { render, Box, Text, Static, useInput } from 'ink';
 import Spinner from 'ink-spinner';
+import { readFileSync } from 'node:fs';
 import { TOOL_DEFS, executeTool } from './tools.js';
 import { buildSystem } from './prompt.js';
+import { discoverSkills, loadSkill } from './skills.js';
 
 /** System prompt: perilaku akar + project context. Sumber tunggal di prompt.js,
- *  konsisten dengan repl.js. Di-enrich saat App dipanggil (cwd diteruskan). */
+ *  konsisten dengan repl.js. */
 const SYSTEM_PROMPT = buildSystem(process.cwd());
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
+
+/** Versi dibaca sekali dari package.json (dipakai header). */
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  } catch {
+    return 'dev';
+  }
+})();
+
+/** Nama pendek model untuk status bar (buang prefix routing panjang). */
+const shortModel = (m) => m.split('/').pop();
+
+/** Host penyedia, untuk header (mis. router.fajriag.ai.id). */
+function providerHost(url) {
+  try { return new URL(url).host; } catch { return url; }
+}
 
 /**
  * Komponen root.
  *
  * Desain state:
  *   - messages array blok render (append-only), convo adalah array message API LLM
- *     (dipegang closure submit). Keduanya sengaja dipisah: blok render berisi
- *     informasi UI (penanda kind/error), message API harus ketat sesuai protokol.
+ *     (persist lintas-turn lewat convoRef)
  *   - busy + busyRef dua lapis pengaman: state menggerakkan UI, ref untuk
- *     pengecekan sinkron di callback async (setState itu async, hanya andalkan
- *     state akan terjadi race condition double-submit).
+ *     pengecekan sinkron di callback async
+ *   - mode + modeRef: mode persetujuan, ref agar closure submit selalu membaca nilai terkini
+ *   - pending: dialog konfirmasi aktif { question, resolve } — submit menunggu
+ *     promise-nya; useInput global menangkap y/n
  */
 export function App({ client, cwd, initialPrompt }) {
   const [messages, setMessages] = useState([]);   // daftar blok render
-  const [busy, setBusy] = useState(false);        // sedang memproses? (kendalikan spinner & warna border input)
-  const [input, setInput] = useState(initialPrompt ?? ''); // isi kotak input
-  const busyRef = useRef(false);                  // mirror sinkron busy, untuk pengecekan di dalam submit
+  const [busy, setBusy] = useState(false);        // sedang memproses?
+  const [input, setInput] = useState(initialPrompt ?? '');
+  const [mode, setMode] = useState('auto');       // 'auto' | 'confirm'
+  const [pending, setPending] = useState(null);   // dialog konfirmasi aktif
+  const [notice, setNotice] = useState(true);     // notice box, esc untuk tutup
+  const busyRef = useRef(false);
+  const modeRef = useRef('auto');
+  // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
+  const convoRef = useRef([{ role: 'system', content: SYSTEM_PROMPT }]);
+
+  const cycleMode = useCallback(() => {
+    setMode((m) => {
+      const next = m === 'auto' ? 'confirm' : 'auto';
+      modeRef.current = next;
+      return next;
+    });
+  }, []);
 
   /** Tambah satu blok render. Pakai setState fungsional agar push beruntun tidak kehilangan blok. */
   const push = useCallback((block) => setMessages((m) => [...m, block]), []);
@@ -51,31 +90,88 @@ export function App({ client, cwd, initialPrompt }) {
   /**
    * Submit satu input user, jalankan agent loop lengkap.
    *
-   * Perbedaan dengan repl.js: di TUI tidak ada terminal untuk konfirmasi y/N
-   * (Ink monopoli stdin), jadi callback konfirmasi saat ini "catat + auto-allow".
-   * Ini trade-off yang diketahui: di mode TUI perintah berisiko tidak akan
-   * terinterupsi, ke depan bisa di-upgrade jadi dialog konfirmasi di dalam TUI.
+   * Konfirmasi di dalam TUI: callback confirm menampilkan dialog y/n di dalam
+   * layar (Ink memonopoli stdin, tidak bisa rl.question seperti REPL).
+   * Mode auto → setujui otomatis; mode confirm → user menjawab.
    */
-  const submit = useCallback(async () => {
-    const text = input.trim();
+  const submit = useCallback(async (override) => {
+    const text = String(override ?? input).trim();
     if (!text || busyRef.current) return;
     if (text === '/exit' || text === '/quit') process.exit(0);
-    if (text === '/clear') { setMessages([]); setInput(''); return; }
+    if (text === '/help') {
+      push({
+        kind: 'assistant',
+        text: [
+          '/help            bantuan ini',
+          '/model           model aktif',
+          '/model <id>      ganti model',
+          '/skills [nama]   daftar skill / tampilkan isi',
+          '/clear           reset riwayat percakapan',
+          '/exit            keluar',
+          'shift+tab        ganti mode auto/confirm',
+          'esc              tutup notice',
+        ].join('\n'),
+      });
+      setInput('');
+      return;
+    }
+    if (text === '/model' || text.startsWith('/model ')) {
+      const arg = text.slice('/model'.length).trim();
+      if (arg) client.model = arg; // mutasi in-place, sama seperti switchModel di repl.js
+      push({
+        kind: 'assistant',
+        text: arg ? `model diganti → ${arg}` : `model aktif: ${client.model}\nganti: /model <model-id>`,
+      });
+      setInput('');
+      return;
+    }
+    if (text === '/skills' || text.startsWith('/skills ')) {
+      // Sama seperti REPL: daftar dulu, isi penuh hanya saat /skills <nama>.
+      // Model memuat skill lewat tool `skill`, bukan lewat perintah ini.
+      const arg = text.slice('/skills'.length).trim();
+      const skills = discoverSkills(cwd);
+      if (!arg) {
+        push({
+          kind: 'assistant',
+          text: skills.length
+            ? skills.map((s) => `${s.name} — ${s.description}\n  ${s.source}`).join('\n\n')
+            : 'belum ada skill — buat skills/<nama>/SKILL.md atau ~/.config/agentcli/skills/<nama>/SKILL.md',
+        });
+      } else {
+        const body = loadSkill(cwd, arg);
+        push({
+          kind: 'assistant',
+          text: body
+            ? body.trim()
+            : `skill "${arg}" tidak ditemukan (tersedia: ${skills.map((s) => s.name).join(', ') || 'tidak ada'})`,
+        });
+      }
+      setInput('');
+      return;
+    }
+    if (text === '/clear') {
+      setMessages([]);
+      // Rebuild, bukan pakai konstanta: user bisa menambah/mengedit skill atau
+      // AGENTS.md sejak sesi dimulai (perilaku sama dengan /clear di REPL).
+      convoRef.current = [{ role: 'system', content: buildSystem(cwd) }];
+      setInput('');
+      return;
+    }
 
     setInput('');
     setBusy(true); busyRef.current = true;
     push({ kind: 'user', text });
 
-    // Array message API untuk percakapan ronde ini. Setiap submit mulai ulang
-    // dari system prompt — artinya "setiap input adalah tugas independen,
-    // tapi berbagi render riwayat yang sama".
-    // TODO: ubah jadi convo lintas-turn yang dibagi, supaya benar-benar multi-turn.
-    const convo = [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: text }];
+    const convo = convoRef.current;
+    convo.push({ role: 'user', content: text });
 
-    // Callback konfirmasi risiko: strategi sementara mode TUI (lihat komentar fungsi).
-    const confirm = async (q) => {
-      push({ kind: 'tool', name: 'confirm', args: { command: q }, result: 'AUTO-APPROVED (TUI)' });
-      return true;
+    // Dialog konfirmasi: promise yang di-resolve oleh useInput y/n di App.
+    const confirm = (q) => {
+      if (modeRef.current === 'auto') {
+        push({ kind: 'tool', name: 'confirm', args: { command: q }, result: 'AUTO-APPROVED (auto mode)' });
+        return Promise.resolve(true);
+      }
+      return new Promise((resolve) => setPending({ question: q, resolve }));
     };
 
     try {
@@ -87,9 +183,8 @@ export function App({ client, cwd, initialPrompt }) {
 
         for (const call of msg.tool_calls) {
           let args = {};
-          // arguments berupa string JSON, sesekali model menghasilkan JSON tidak valid —
-          // kalau gagal dianggap parameter kosong, biarkan lapisan tool mengembalikan
-          // error yang terbaca, model bisa mencoba ulang sendiri.
+          // arguments berupa string JSON; JSON rusak dianggap parameter kosong,
+          // lapisan tool mengembalikan error yang terbaca, model bisa mencoba ulang.
           try { args = JSON.parse(call.function.arguments || '{}'); } catch {}
           let result, error = false;
           try {
@@ -102,46 +197,134 @@ export function App({ client, cwd, initialPrompt }) {
         }
       }
     } catch (err) {
+      // Jaga protokol: buang seluruh turn yang menggantung (user + assistant
+      // tool_calls parsial + tool result yang belum lengkap). Kalau hanya user
+      // yang di-pop, assistant dengan tool_calls tanpa semua hasil tool akan
+      // ditolak provider pada request berikutnya.
+      while (convo.length && convo.at(-1).role !== 'user') convo.pop();
+      if (convo.at(-1)?.role === 'user') convo.pop();
       push({ kind: 'assistant', text: `error: ${err.message}` });
     }
     setBusy(false); busyRef.current = false;
   }, [input, cwd, push]);
 
+  // Handler global: y/n saat dialog konfirmasi aktif.
+  useInput((chars, key) => {
+    if (!pending) return;
+    if (/^y$/i.test(chars) || key.return) { pending.resolve(true); setPending(null); }
+    else if (/^n$/i.test(chars) || key.escape) { pending.resolve(false); setPending(null); }
+  }, { isActive: !!pending });
+
+  // Esc menutup notice box (hanya saat tidak ada dialog dan input tidak dipakai).
+  useInput((chars, key) => {
+    if (key.escape) setNotice(false);
+  }, { isActive: notice && !pending });
+
   return (
     <Box flexDirection="column" height="100%">
-      {/* Static: hanya merender item baru, tidak redraw seluruh riwayat setiap setState —
-          ini optimasi performa kunci Ink untuk sesi panjang. */}
-      <Static items={messages}>
-        {(m, i) => m.kind === 'user'
+      {/* Header ikut riwayat (Static pertama), jadi tidak memakan layar selamanya. */}
+      <Static items={[{ kind: 'header' }, ...messages]}>
+        {(m, i) => m.kind === 'header'
+          ? <Header key={i} client={client} cwd={cwd} />
+          : m.kind === 'user'
           ? <UserBlock key={i} text={m.text} />
           : m.kind === 'assistant'
           ? <AssistantBlock key={i} text={m.text} />
           : <ToolBlock key={i} {...m} />}
       </Static>
-      <Box marginTop={1} flexDirection="column">
+
+      <Box flexDirection="column">
+        {notice && <Notice onClose={() => setNotice(false)} />}
         {busy && <Spinner label="thinking" />}
-        <Box borderStyle="round" borderColor={busy ? 'gray' : 'cyan'} paddingX={1}>
-          <Text color="cyan">❯ </Text>
-          <TextInput value={input} onChange={setInput} onSubmit={submit} />
+        {pending && <ConfirmDialog question={pending.question} />}
+
+        <Box marginTop={1} flexDirection="column">
+          <Text dimColor>
+            {mode === 'auto'
+              ? 'auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+              : 'confirm mode: ask before edits & risky commands (shift+tab to cycle)'}
+          </Text>
+          <Box borderStyle="round" borderColor={busy ? 'gray' : 'cyan'} paddingX={1}>
+            <Text color="cyan">&gt; </Text>
+            {input ? <Text>{input}</Text> : <Text dimColor>{pending ? 'jawab dialog di atas…' : 'Type a message…'}</Text>}
+            <Text inverse> </Text>
+            {/* useInput tidak merender apa pun; harus dipasang di dalam tree
+                supaya Ink mengaitkan stdin ke handler-nya. */}
+            <TextInput
+              value={input}
+              onChange={setInput}
+              onSubmit={submit}
+              onCycleMode={cycleMode}
+              disabled={!!pending}
+            />
+          </Box>
+          <Box justifyContent="space-between">
+            <Text dimColor>? /help untuk shortcut</Text>
+            <Text dimColor>
+              <Text color={mode === 'auto' ? 'green' : 'yellow'}>{mode}</Text>
+              {' · '}{shortModel(client.model)}{' · temp 0.4'}
+            </Text>
+          </Box>
         </Box>
-        <Text dimColor> {client.model} · {cwd} · /clear reset · /exit quit</Text>
       </Box>
     </Box>
   );
 }
 
-/** Blok input user: border rounded cyan, prefix ❯. */
+/** Logo blok berwarna + identitas agent (gaya Antigravity/Gemini CLI). */
+function Header({ client, cwd }) {
+  return (
+    <Box marginBottom={1}>
+      <Box flexDirection="column">
+        <Text color="#61afef">  ██████  </Text>
+        <Text color="#c678dd"> ██    ██ </Text>
+        <Text color="#98c379"> ████████ </Text>
+        <Text color="#e5c07b"> ██    ██ </Text>
+        <Text color="#56b6c2"> ██    ██ </Text>
+      </Box>
+      <Box flexDirection="column" marginLeft={2}>
+        <Text bold color="white">agentcli <Text dimColor>v{VERSION}</Text></Text>
+        <Text dimColor>{providerHost(client.baseURL)} · {shortModel(client.model)}</Text>
+        <Text dimColor>{cwd}</Text>
+      </Box>
+    </Box>
+  );
+}
+
+/** Notice box: border kiri kuning, esc untuk tutup. */
+function Notice({ onClose }) {
+  return (
+    <Box borderStyle="single" borderTop={false} borderBottom={false} borderRight={false}
+         borderColor="yellow" paddingLeft={1} flexDirection="column" marginBottom={1}>
+      <Text bold>Tips</Text>
+      <Text dimColor>/help daftar perintah · /model ganti model · /skills daftar skill · /clear reset konteks</Text>
+      <Text dimColor>esc to dismiss</Text>
+    </Box>
+  );
+}
+
+/** Dialog konfirmasi y/n (mode confirm) — dirender di atas baris input. */
+function ConfirmDialog({ question }) {
+  return (
+    <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" marginBottom={1}>
+      <Text>{question}</Text>
+      <Text color="yellow">y = lanjutkan · n / esc = batalkan</Text>
+    </Box>
+  );
+}
+
+/** Blok input user: border rounded cyan, prefix >. */
 function UserBlock({ text }) {
   return (
     <Box flexDirection="column" marginBottom={1}>
       <Box borderStyle="round" borderColor="cyan" paddingX={1}>
-        <Text color="cyan">❯ {text}</Text>
+        <Text color="cyan">&gt; {text}</Text>
       </Box>
     </Box>
   );
 }
 
-/** Blok balasan assistant: border rounded hijau. Tidak dirender kalau content kosong (turn tool-call murni). */
+/** Blok balasan assistant: border rounded hijau. Tidak dirender kalau kosong. */
 function AssistantBlock({ text }) {
   if (!text) return null;
   return (
@@ -156,20 +339,20 @@ function AssistantBlock({ text }) {
 /**
  * Blok tool call: baris tool kuning + kotak ringkasan hasil abu-abu.
  * error true → nama tool jadi merah dengan prefix ✗.
- * Hasil hanya ditampilkan 8 baris pertama — output panjang (file besar, log command)
- * tidak ada gunanya di TUI, konten lengkapnya sudah masuk konteks model.
+ * Hasil hanya 8 baris pertama — konten lengkapnya sudah masuk konteks model.
  */
 function ToolBlock({ name, args, result, error }) {
   const summary = name === 'run_bash' ? args.command
-    : name === 'write_file' ? args.path
-    : args.path ?? '';
+    : name === 'write_file' || name === 'edit_file' ? args.path
+    : name === 'skill' ? args.name
+    : args.path ?? args.pattern ?? '';
   const label = error ? `✗ ${name}` : `⚙ ${name}`;
   const color = error ? 'red' : 'yellow';
   return (
     <Box flexDirection="column" marginBottom={1} paddingLeft={2}>
       <Text color={color}>{label} <Text dimColor>{summary}</Text></Text>
       {result != null && (
-        <Box borderStyle="round" borderColor="gray" paddingX={1} marginTop={0}>
+        <Box borderStyle="round" borderColor="gray" paddingX={1}>
           <Text dimColor>{String(result).split('\n').slice(0, 8).join('\n')}</Text>
         </Box>
       )}
@@ -178,26 +361,31 @@ function ToolBlock({ name, args, result, error }) {
 }
 
 /**
- * Kotak input controlled minimal, berbasis hook useInput milik ink.
- *
- * Alasan tidak pakai paket ink-text-input: manajemen kursor-nya kurang cocok
- * dengan border yang kita gambar sendiri, dan di sini hanya butuh tiga kemampuan
- * "input satu baris + enter submit + backspace hapus", menulis sendiri lebih terkontrol.
- *
- * Penanganan tombol:
- *   - Enter → onSubmit
- *   - Backspace/Delete → hapus karakter terakhir
- *   - Arrow/Tab/page up-down/Esc → abaikan (tidak berguna untuk input satu baris)
- *   - Ctrl+C → keluar proses (useInput butuh key.ctrl sebagai pembeda)
- *   - Karakter lain yang terlihat → append ke akhir input
+ * Input satu baris berbasis useInput.
+ * Tombol:
+ *   - Enter → submit, Backspace → hapus, shift+tab → ganti mode
+ *   - Ctrl+C → keluar; arrow/tab/page → diabaikan (input satu baris)
+ *   - Saat dialog konfirmasi aktif, input dinonaktifkan (isActive=false)
  */
-function TextInput({ value, onChange, onSubmit }) {
+function TextInput({ value, onChange, onSubmit, onCycleMode, disabled }) {
   useInput((data, key) => {
-    if (key.return) { onSubmit(); return; }
-    if (key.backspace || key.delete) { onChange(value.slice(0, -1)); return; }
-    if (key.upArrow || key.downArrow || key.tab || key.pageUp || key.pageDown || key.escape) return;
     if (key.ctrl && data === 'c') { process.exit(0); }
-    if (data) onChange(value + data);
-  });
-  return <Text>{value}</Text>;
+    if (key.tab) { onCycleMode(); return; } // shift+tab terlaporkan sebagai tab+shift di sebagian terminal
+    if (key.return) { onSubmit(value); return; } // kirim teks eksplisit: state input belum tentu ter-flush
+    if (key.backspace || key.delete) { onChange(value.slice(0, -1)); return; }
+    if (key.upArrow || key.downArrow || key.pageUp || key.pageDown || key.escape) return;
+    if (!data) return;
+    // Satu event bisa berisi banyak karakter (paste, atau pty yang mengirim
+    // "teks\r" sekaligus). Enter di dalam chunk tetap harus submit, bukan
+    // ikut menjadi isi input.
+    const nl = data.search(/[\r\n]/);
+    if (nl !== -1) {
+      const head = value + data.slice(0, nl);
+      onChange(head);
+      onSubmit(head);
+      return;
+    }
+    onChange(value + data);
+  }, { isActive: !disabled });
+  return null;
 }

@@ -18,6 +18,12 @@
  *   - API key tiap provider dibaca dari env var tetap (mis. OPENAI_API_KEY),
  *     bisa juga dioverride pakai --api-key — memudahkan ganti akun/router di mesin yang sama
  *   - AGENT_PROVIDER bisa diset sebagai provider default, biar tidak perlu --provider tiap kali
+ *
+ * Pemilihan antarmuka (ala Gemini CLI):
+ *   - `-p "prompt"`      → headless: eksekusi sekali → jawaban → exit (untuk script/pipe,
+ *                          tetap headless walau dijalankan di terminal interaktif)
+ *   - stdin TTY          → TUI Ink (kotak pesan, spinner, status bar)
+ *   - non-TTY / --repl   → REPL readline teks murni (pipe, CI, sandbox tanpa terminal)
  */
 import { runRepl, runHeadless } from '../src/repl.js';
 import { resolveProvider, PROVIDERS } from '../src/providers.js';
@@ -55,6 +61,8 @@ const yes = args.includes('--yes') || args.includes('-y');
 // Provider yang belum mendukung SSE (stream:true) bisa dimatikan streaming-nya;
 // tanpa pilihan ini agent diam saja sampai jawaban penuh tiba.
 const noStream = args.includes('--no-stream');
+// Paksa REPL teks murni walau stdin adalah TTY (mis. terminal minimal / rekam sesi).
+const forceRepl = args.includes('--repl');
 
 try {
   // Resolusi nama provider jadi objek config seragam { name, baseURL, apiKey, model }.
@@ -66,7 +74,21 @@ try {
     // Headless: jawaban ke stdout, log eksekusi tool ke stderr,
     // jadi `agentcli -p "..." 2>/dev/null | jq .` hanya menerima jawaban bersih.
     await runHeadless(client, process.cwd(), prompt, { yes, noStream });
+  } else if (process.stdin.isTTY && !forceRepl) {
+    // Terminal interaktif → TUI Ink (ala Gemini CLI). Dynamic import agar jalur
+    // headless/REPL tidak perlu memuat ink + react sama sekali.
+    const [{ default: React }, { render }, { App }] = await Promise.all([
+      import('react'),
+      import('ink'),
+      import('./tui.mjs'),
+    ]);
+    const { waitUntilExit } = render(
+      React.createElement(App, { client, cwd: process.cwd() }),
+      { exitOnCtrlC: true },
+    );
+    await waitUntilExit;
   } else {
+    // Pipe/CI/sandbox (atau --repl): REPL readline teks murni, fungsi setara.
     await runRepl(client, process.cwd(), { noStream });
   }
 } catch (err) {
@@ -75,6 +97,6 @@ try {
   // exit code 1 supaya script bisa mendeteksi kegagalan.
   console.error(`\x1b[31m${err.message}\x1b[0m`);
   console.error(`providers: ${Object.keys(PROVIDERS).join(', ')}`);
-  console.error('usage: agentcli [--provider p] [--model m] [-p "prompt" | REPL] [--yes] [--no-stream]');
+  console.error('usage: agentcli [--provider p] [--model m] [-p "prompt" | TUI/REPL] [--yes] [--no-stream] [--repl]');
   process.exit(1);
 }

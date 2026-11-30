@@ -12,6 +12,7 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { discoverSkills } from './skills.js';
 
 /** Batas ukuran project context yang dimuat (byte) — cukup untuk aturan operasional. */
 const MAX_CONTEXT_BYTES = 12 * 1024;
@@ -49,12 +50,23 @@ export function loadProjectContext(cwd) {
 }
 
 /**
- * Susun system prompt final: prompt dasar + project context (kalau ada).
+ * Susun system prompt final: prompt dasar + project context (kalau ada)
+ * + katalog skill (nama + deskripsi saja; isi penuh lewat tool `skill`).
  *
  * @param {string} cwd - direktori kerja
  * @returns {string} system prompt siap kirim ke model
  */
 export function buildSystem(cwd) {
+  let prompt = SYSTEM;
   const ctx = loadProjectContext(cwd);
-  return ctx ? `${SYSTEM}\n\nProject context (AGENTS.md/CLAUDE.md/GEMINI.md), follow it when relevant:\n${ctx}` : SYSTEM;
+  if (ctx) prompt += `\n\nProject context (AGENTS.md/CLAUDE.md/GEMINI.md), follow it when relevant:\n${ctx}`;
+
+  const skills = discoverSkills(cwd);
+  if (skills.length) {
+    const catalog = skills
+      .map((s) => `- ${s.name}: ${s.description.slice(0, 200)}`)
+      .join('\n');
+    prompt += `\n\nAvailable skills — load one with the skill tool before using it:\n${catalog}`;
+  }
+  return prompt;
 }

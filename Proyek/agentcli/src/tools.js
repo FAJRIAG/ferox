@@ -16,6 +16,9 @@ import { execSync } from 'node:child_process';
 // jadi pakai varian *Sync — jangan campur dengan node:fs/promises.
 import { readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+// Skill dimuat on-demand: system prompt hanya memuat katalog (nama + deskripsi),
+// isi penuh baru masuk konteks lewat tool `skill` — pola Agent Skills pi/free-pi-cli.
+import { discoverSkills, loadSkill } from './skills.js';
 
 /**
  * Definisi tool yang diekspos ke model (format function-calling OpenAI).
@@ -127,6 +130,21 @@ export const TOOL_DEFS = [
           include: { type: 'string', description: 'Glob filter for file names, e.g. "*.js"' },
         },
         required: ['pattern'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'skill',
+      description:
+        'Load the full instructions of a skill listed under "Available skills" in the system prompt. Call it once before starting work that matches a skill description.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Skill name exactly as listed in the system prompt' },
+        },
+        required: ['name'],
       },
     },
   },
@@ -372,6 +390,18 @@ export async function executeTool(name, args, { cwd, confirm }) {
         const e = err.stderr || '';
         return `exit ${err.status ?? '?'}\n${o}${e}`.trim() || String(err.message);
       }
+    }
+    case 'skill': {
+      // Skill tidak dikenal: kembalikan daftar nama valid, jangan sekadar "not found" —
+      // model biasanya salah ketik atau memakai nama folder alih-alih `name` frontmatter.
+      const body = loadSkill(cwd, args.name);
+      if (body === null) {
+        const names = discoverSkills(cwd).map((s) => s.name);
+        return names.length
+          ? `ERROR: unknown skill "${args.name}". Available: ${names.join(', ')}`
+          : 'ERROR: no skills found. Create skills/<name>/SKILL.md or ~/.config/agentcli/skills/<name>/SKILL.md.';
+      }
+      return body.trim() || `(skill "${args.name}" is empty)`;
     }
     default:
       // Nama tool halusinasi model: kembalikan secara eksplisit, jangan gagal diam-diam,
