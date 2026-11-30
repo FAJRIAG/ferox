@@ -427,6 +427,9 @@ ${catalog}`;
   return prompt;
 }
 
+// src/repl.js
+import readline from "node:readline/promises";
+
 // src/session.js
 import { mkdirSync, readdirSync as readdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2, unlinkSync } from "node:fs";
 import path5 from "node:path";
@@ -573,6 +576,29 @@ function messagesToBlocks(messages) {
   return blocks;
 }
 
+// src/repl.js
+var MAX_MODEL_LIST = 30;
+async function fetchModels(client, filter) {
+  const res = await fetch(`${client.baseURL}/models`, {
+    headers: client.headers?.() ?? { "content-type": "application/json" }
+  });
+  if (!res.ok) {
+    throw new Error(`GET /models ${res.status}: (provider mungkin tidak mendukung listing model)`);
+  }
+  const data = await res.json();
+  const items = Array.isArray(data) ? data : data.data;
+  if (!Array.isArray(items)) throw new Error("Unexpected /models response shape");
+  let ids = items.map((m) => m.id).filter(Boolean);
+  if (filter) {
+    const f = filter.toLowerCase();
+    ids = ids.filter((id) => id.toLowerCase().includes(f));
+  }
+  return [...new Set(ids)].sort().slice(0, MAX_MODEL_LIST);
+}
+function switchModel(client, model) {
+  client.model = model;
+}
+
 // src/tui.jsx
 var MAX_TOOL_ROUNDS = 25;
 var VERSION = (() => {
@@ -620,6 +646,8 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
   const [input, setInput] = useState(initialPrompt ?? "");
   const [mode, setMode] = useState("auto");
   const [pending, setPending] = useState(null);
+  const [modelPicker, setModelPicker] = useState(null);
+  const [modelName, setModelName] = useState(client.model);
   const [notice, setNotice] = useState(true);
   const [live, setLive] = useState("");
   const liveRef = useRef("");
@@ -676,13 +704,39 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
     }
     if (text === "/model" || text.startsWith("/model ")) {
       const arg = text.slice("/model".length).trim();
-      if (arg) client.model = arg;
-      push({
-        kind: "assistant",
-        text: arg ? `model diganti \u2192 ${arg}` : `model aktif: ${client.model}
-ganti: /model <model-id>`
-      });
       setInput("");
+      setBusy(true);
+      busyRef.current = true;
+      let models = [];
+      let fetchErr = null;
+      try {
+        models = await fetchModels(client, arg || void 0);
+      } catch (err) {
+        fetchErr = err;
+      } finally {
+        setBusy(false);
+        busyRef.current = false;
+      }
+      if (arg && (models.includes(arg) || !models.length)) {
+        switchModel(client, arg);
+        setModelName(arg);
+        push({ kind: "assistant", text: `model diganti \u2192 ${arg}` });
+        return;
+      }
+      if (fetchErr) {
+        push({
+          kind: "assistant",
+          text: `${fetchErr.message}
+model aktif: ${client.model}
+ketik manual: /model <model-id>`
+        });
+        return;
+      }
+      if (!models.length) {
+        push({ kind: "assistant", text: "tidak ada model yang cocok" });
+        return;
+      }
+      setModelPicker({ models, filter: "", index: 0 });
       return;
     }
     if (text === "/skills" || text.startsWith("/skills ")) {
@@ -820,18 +874,70 @@ lanjutkan: /resume <nomor|id>` : body
     }
   }, { isActive: !!pending });
   useInput((chars, key) => {
+    if (!modelPicker) return;
+    const filtered = modelPicker.filter ? modelPicker.models.filter((m) => m.toLowerCase().includes(modelPicker.filter.toLowerCase())) : modelPicker.models;
+    const idx = Math.min(modelPicker.index, Math.max(0, filtered.length - 1));
+    const commitPick = (rawFilter) => {
+      const f = rawFilter.trim();
+      const list = f ? modelPicker.models.filter((m) => m.toLowerCase().includes(f.toLowerCase())) : modelPicker.models;
+      let chosen = list[Math.min(modelPicker.index, Math.max(0, list.length - 1))];
+      if (!chosen && f) {
+        const byNum = Number.parseInt(f, 10);
+        if (Number.isInteger(byNum) && String(byNum) === f && byNum >= 1 && byNum <= modelPicker.models.length) {
+          chosen = modelPicker.models[byNum - 1];
+        } else {
+          chosen = f;
+        }
+      }
+      setModelPicker(null);
+      if (chosen) {
+        switchModel(client, chosen);
+        setModelName(chosen);
+        push({ kind: "assistant", text: `model diganti \u2192 ${chosen}` });
+      }
+    };
+    if (key.escape) {
+      setModelPicker(null);
+      push({ kind: "assistant", text: "pemilihan model dibatalkan" });
+      return;
+    }
+    if (key.upArrow) {
+      setModelPicker((p) => ({ ...p, index: Math.max(0, idx - 1) }));
+      return;
+    }
+    if (key.downArrow) {
+      setModelPicker((p) => ({ ...p, index: Math.min(Math.max(0, filtered.length - 1), idx + 1) }));
+      return;
+    }
+    if (key.return) {
+      commitPick(modelPicker.filter);
+      return;
+    }
+    if (key.backspace || key.delete) {
+      setModelPicker((p) => ({ ...p, filter: p.filter.slice(0, -1), index: 0 }));
+      return;
+    }
+    if (key.ctrl || key.meta || !chars) return;
+    const nl = chars.search(/[\r\n]/);
+    if (nl !== -1) {
+      commitPick(modelPicker.filter + chars.slice(0, nl));
+      return;
+    }
+    setModelPicker((p) => ({ ...p, filter: p.filter + chars, index: 0 }));
+  }, { isActive: !!modelPicker && !pending });
+  useInput((chars, key) => {
     if (key.escape) setNotice(false);
-  }, { isActive: notice && !pending });
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { key: staticEpoch, items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && (live ? /* @__PURE__ */ React.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
+  }, { isActive: notice && !pending && !modelPicker });
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { key: staticEpoch, items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && (live ? /* @__PURE__ */ React.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), modelPicker && /* @__PURE__ */ React.createElement(ModelPicker, { picker: modelPicker, activeModel: modelName }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending || modelPicker ? "pilih di dialog atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
     TextInput,
     {
       value: input,
       onChange: setInput,
       onSubmit: submit,
       onCycleMode: cycleMode,
-      disabled: !!pending
+      disabled: !!pending || !!modelPicker
     }
-  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(client.model), " \xB7 temp 0.4")))));
+  )), /* @__PURE__ */ React.createElement(Box, { justifyContent: "space-between" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, /* @__PURE__ */ React.createElement(Text, { color: mode === "auto" ? "green" : "yellow" }, mode), " \xB7 ", shortModel(modelName), " \xB7 temp 0.4")))));
 }
 function Header({ client, cwd }) {
   return /* @__PURE__ */ React.createElement(Box, { marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { color: "#61afef" }, "  \u2588\u2588\u2588\u2588\u2588\u2588  "), /* @__PURE__ */ React.createElement(Text, { color: "#c678dd" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#98c379" }, " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#e5c07b" }, " \u2588\u2588    \u2588\u2588 "), /* @__PURE__ */ React.createElement(Text, { color: "#56b6c2" }, " \u2588\u2588    \u2588\u2588 ")), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { bold: true, color: "white" }, "agentcli ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "v", VERSION)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, providerHost(client.baseURL), " \xB7 ", shortModel(client.model)), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, cwd)));
@@ -856,6 +962,18 @@ function Notice({ onClose }) {
 }
 function ConfirmDialog({ question }) {
   return /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "yellow", paddingX: 1, flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Text, null, question), /* @__PURE__ */ React.createElement(Text, { color: "yellow" }, "y = lanjutkan \xB7 n / esc = batalkan"));
+}
+function ModelPicker({ picker, activeModel }) {
+  const MAX_VISIBLE = 10;
+  const filtered = picker.filter ? picker.models.filter((m) => m.toLowerCase().includes(picker.filter.toLowerCase())) : picker.models;
+  const idx = Math.min(picker.index, Math.max(0, filtered.length - 1));
+  const start = Math.max(0, Math.min(idx - Math.floor(MAX_VISIBLE / 2), filtered.length - MAX_VISIBLE));
+  const visible = filtered.slice(start, start + MAX_VISIBLE);
+  return /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "cyan", paddingX: 1, flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Text, { bold: true, color: "cyan" }, "Pilih model ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "(aktif: ", shortModel(activeModel), ")")), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "filter: ", picker.filter || "(ketik untuk menyaring atau nomor)"), visible.length ? visible.map((m, i) => {
+    const realIdx = start + i;
+    const selected = realIdx === idx;
+    return /* @__PURE__ */ React.createElement(Text, { key: m, color: selected ? "cyan" : void 0, bold: selected }, selected ? "\u25B8 " : "  ", String(realIdx + 1).padStart(2), ". ", m, m === activeModel ? " *" : "");
+  }) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, '  (tidak ada yang cocok \u2014 enter pakai "', picker.filter, '" sebagai ID literal)'), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "\u2191/\u2193 geser \xB7 enter pilih \xB7 esc batal (", filtered.length, " model)"));
 }
 function UserBlock({ text }) {
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> ", text)));

@@ -27,6 +27,7 @@ import { readFileSync } from 'node:fs';
 import { TOOL_DEFS, executeTool } from './tools.js';
 import { buildSystem } from './prompt.js';
 import { discoverSkills, loadSkill } from './skills.js';
+import { fetchModels, switchModel } from './repl.js';
 import {
   createSessionId,
   saveSession,
@@ -101,6 +102,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
   const [input, setInput] = useState(initialPrompt ?? '');
   const [mode, setMode] = useState('auto');       // 'auto' | 'confirm'
   const [pending, setPending] = useState(null);   // dialog konfirmasi aktif
+  const [modelPicker, setModelPicker] = useState(null); // picker /model { models, filter, index }
+  const [modelName, setModelName] = useState(client.model);
   const [notice, setNotice] = useState(true);     // notice box, esc untuk tutup
   // Teks yang sedang mengalir (streaming) dirender di area dinamis, bukan Static:
   // Static append-only dan tidak bisa di-update per token. Setelah ronde selesai,
@@ -181,12 +184,37 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
     }
     if (text === '/model' || text.startsWith('/model ')) {
       const arg = text.slice('/model'.length).trim();
-      if (arg) client.model = arg; // mutasi in-place, sama seperti switchModel di repl.js
-      push({
-        kind: 'assistant',
-        text: arg ? `model diganti → ${arg}` : `model aktif: ${client.model}\nganti: /model <model-id>`,
-      });
       setInput('');
+      setBusy(true); busyRef.current = true;
+      let models = [];
+      let fetchErr = null;
+      try {
+        models = await fetchModels(client, arg || undefined);
+      } catch (err) {
+        fetchErr = err;
+      } finally {
+        setBusy(false); busyRef.current = false;
+      }
+
+      // Argumen cocok persis dengan ID, atau provider tidak mendukung /models tapi user memberi ID manual.
+      if (arg && (models.includes(arg) || !models.length)) {
+        switchModel(client, arg);
+        setModelName(arg);
+        push({ kind: 'assistant', text: `model diganti → ${arg}` });
+        return;
+      }
+      if (fetchErr) {
+        push({
+          kind: 'assistant',
+          text: `${fetchErr.message}\nmodel aktif: ${client.model}\nketik manual: /model <model-id>`,
+        });
+        return;
+      }
+      if (!models.length) {
+        push({ kind: 'assistant', text: 'tidak ada model yang cocok' });
+        return;
+      }
+      setModelPicker({ models, filter: '', index: 0 });
       return;
     }
     if (text === '/skills' || text.startsWith('/skills ')) {
@@ -332,10 +360,70 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
     else if (/^n$/i.test(chars) || key.escape) { pending.resolve(false); setPending(null); }
   }, { isActive: !!pending });
 
-  // Esc menutup notice box (hanya saat tidak ada dialog dan input tidak dipakai).
+  // Handler global: navigasi & filter saat picker /model aktif.
+  useInput((chars, key) => {
+    if (!modelPicker) return;
+    const filtered = modelPicker.filter
+      ? modelPicker.models.filter((m) => m.toLowerCase().includes(modelPicker.filter.toLowerCase()))
+      : modelPicker.models;
+    const idx = Math.min(modelPicker.index, Math.max(0, filtered.length - 1));
+
+    const commitPick = (rawFilter) => {
+      const f = rawFilter.trim();
+      const list = f
+        ? modelPicker.models.filter((m) => m.toLowerCase().includes(f.toLowerCase()))
+        : modelPicker.models;
+      let chosen = list[Math.min(modelPicker.index, Math.max(0, list.length - 1))];
+      if (!chosen && f) {
+        const byNum = Number.parseInt(f, 10);
+        if (Number.isInteger(byNum) && String(byNum) === f && byNum >= 1 && byNum <= modelPicker.models.length) {
+          chosen = modelPicker.models[byNum - 1];
+        } else {
+          chosen = f; // ID literal
+        }
+      }
+      setModelPicker(null);
+      if (chosen) {
+        switchModel(client, chosen);
+        setModelName(chosen);
+        push({ kind: 'assistant', text: `model diganti → ${chosen}` });
+      }
+    };
+
+    if (key.escape) {
+      setModelPicker(null);
+      push({ kind: 'assistant', text: 'pemilihan model dibatalkan' });
+      return;
+    }
+    if (key.upArrow) {
+      setModelPicker((p) => ({ ...p, index: Math.max(0, idx - 1) }));
+      return;
+    }
+    if (key.downArrow) {
+      setModelPicker((p) => ({ ...p, index: Math.min(Math.max(0, filtered.length - 1), idx + 1) }));
+      return;
+    }
+    if (key.return) {
+      commitPick(modelPicker.filter);
+      return;
+    }
+    if (key.backspace || key.delete) {
+      setModelPicker((p) => ({ ...p, filter: p.filter.slice(0, -1), index: 0 }));
+      return;
+    }
+    if (key.ctrl || key.meta || !chars) return;
+    const nl = chars.search(/[\r\n]/);
+    if (nl !== -1) {
+      commitPick(modelPicker.filter + chars.slice(0, nl));
+      return;
+    }
+    setModelPicker((p) => ({ ...p, filter: p.filter + chars, index: 0 }));
+  }, { isActive: !!modelPicker && !pending });
+
+  // Esc menutup notice box (hanya saat tidak ada dialog/picker aktif).
   useInput((chars, key) => {
     if (key.escape) setNotice(false);
-  }, { isActive: notice && !pending });
+  }, { isActive: notice && !pending && !modelPicker });
 
   return (
     <Box flexDirection="column" height="100%">
@@ -356,6 +444,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
             token pertama atau saat tool sedang dieksekusi. */}
         {busy && (live ? <StreamingBlock text={live} /> : <Spinner label="thinking" />)}
         {pending && <ConfirmDialog question={pending.question} />}
+        {modelPicker && <ModelPicker picker={modelPicker} activeModel={modelName} />}
 
         <Box marginTop={1} flexDirection="column">
           <Text dimColor>
@@ -365,7 +454,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
           </Text>
           <Box borderStyle="round" borderColor={busy ? 'gray' : 'cyan'} paddingX={1}>
             <Text color="cyan">&gt; </Text>
-            {input ? <Text>{input}</Text> : <Text dimColor>{pending ? 'jawab dialog di atas…' : 'Type a message…'}</Text>}
+            {input ? <Text>{input}</Text> : <Text dimColor>{pending || modelPicker ? 'pilih di dialog atas…' : 'Type a message…'}</Text>}
             <Text inverse> </Text>
             {/* useInput tidak merender apa pun; harus dipasang di dalam tree
                 supaya Ink mengaitkan stdin ke handler-nya. */}
@@ -374,14 +463,14 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null }
               onChange={setInput}
               onSubmit={submit}
               onCycleMode={cycleMode}
-              disabled={!!pending}
+              disabled={!!pending || !!modelPicker}
             />
           </Box>
           <Box justifyContent="space-between">
             <Text dimColor>? /help untuk shortcut</Text>
             <Text dimColor>
               <Text color={mode === 'auto' ? 'green' : 'yellow'}>{mode}</Text>
-              {' · '}{shortModel(client.model)}{' · temp 0.4'}
+              {' · '}{shortModel(modelName)}{' · temp 0.4'}
             </Text>
           </Box>
         </Box>
@@ -428,6 +517,36 @@ function ConfirmDialog({ question }) {
     <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" marginBottom={1}>
       <Text>{question}</Text>
       <Text color="yellow">y = lanjutkan · n / esc = batalkan</Text>
+    </Box>
+  );
+}
+
+/** Picker interaktif /model: navigasi ↑/↓, filter live, enter pilih, esc batal. */
+function ModelPicker({ picker, activeModel }) {
+  const MAX_VISIBLE = 10;
+  const filtered = picker.filter
+    ? picker.models.filter((m) => m.toLowerCase().includes(picker.filter.toLowerCase()))
+    : picker.models;
+  const idx = Math.min(picker.index, Math.max(0, filtered.length - 1));
+  const start = Math.max(0, Math.min(idx - Math.floor(MAX_VISIBLE / 2), filtered.length - MAX_VISIBLE));
+  const visible = filtered.slice(start, start + MAX_VISIBLE);
+
+  return (
+    <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" marginBottom={1}>
+      <Text bold color="cyan">Pilih model <Text dimColor>(aktif: {shortModel(activeModel)})</Text></Text>
+      <Text dimColor>filter: {picker.filter || '(ketik untuk menyaring atau nomor)'}</Text>
+      {visible.length ? visible.map((m, i) => {
+        const realIdx = start + i;
+        const selected = realIdx === idx;
+        return (
+          <Text key={m} color={selected ? 'cyan' : undefined} bold={selected}>
+            {selected ? '▸ ' : '  '}{String(realIdx + 1).padStart(2)}. {m}{m === activeModel ? ' *' : ''}
+          </Text>
+        );
+      }) : (
+        <Text dimColor>  (tidak ada yang cocok — enter pakai "{picker.filter}" sebagai ID literal)</Text>
+      )}
+      <Text dimColor>↑/↓ geser · enter pilih · esc batal ({filtered.length} model)</Text>
     </Box>
   );
 }

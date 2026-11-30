@@ -427,7 +427,7 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
  */
 export async function fetchModels(client, filter) {
   const res = await fetch(`${client.baseURL}/models`, {
-    headers: client.headers(),
+    headers: client.headers?.() ?? { 'content-type': 'application/json' },
   });
   if (!res.ok) {
     throw new Error(`GET /models ${res.status}: (provider mungkin tidak mendukung listing model)`);
