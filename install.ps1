@@ -1,8 +1,8 @@
-﻿# Ferox (Fe2O3) — Universal 1-line installer for Windows (PowerShell)
+﻿# Ferox (Fe2O3) - Universal 1-line installer for Windows (PowerShell)
 # Usage:
 #   irm https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.ps1 | iex
 # Optional env overrides:
-#   $env:FEROX_VERSION = "v0.2.0"
+#   $env:FEROX_VERSION = "v0.2.1"
 #   $env:FEROX_INSTALL_DIR = "$HOME\.ferox\bin"
 
 $ErrorActionPreference = 'Stop'
@@ -33,7 +33,7 @@ try {
     $ZipPath = Join-Path $TmpDir $Archive
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
 
-    Write-Host "◆ Mengunduh ferox ($Target, $Version)..." -ForegroundColor Cyan
+    Write-Host "[ferox] Mengunduh ferox ($Target, $Version)..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ZipPath -UseBasicParsing
 
     try {
@@ -45,7 +45,7 @@ try {
             if ($Actual -ne $Expected) {
                 throw "Checksum SHA256 tidak cocok! expected=$Expected actual=$Actual"
             }
-            Write-Host "✓ Checksum SHA256 terverifikasi" -ForegroundColor Green
+            Write-Host "[OK] Checksum SHA256 terverifikasi" -ForegroundColor Green
         }
     } catch {
         if ($_.Exception.Message -like "Checksum SHA256*") { throw }
@@ -67,12 +67,12 @@ try {
         $NewPath = ($PathParts + $InstallDir) -join ';'
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         $env:Path = "$InstallDir;$env:Path"
-        Write-Host "✓ Ditambahkan ke User PATH: $InstallDir" -ForegroundColor Green
+        Write-Host "[OK] Ditambahkan ke User PATH: $InstallDir" -ForegroundColor Green
     }
 
     $VerOut = & $BinDst --version
     Write-Host ""
-    Write-Host "✓ Terpasang: $BinDst ($VerOut)" -ForegroundColor Green
+    Write-Host "[OK] Terpasang: $BinDst ($VerOut)" -ForegroundColor Green
     Write-Host "  Buka terminal baru lalu jalankan: ferox" -ForegroundColor Gray
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
