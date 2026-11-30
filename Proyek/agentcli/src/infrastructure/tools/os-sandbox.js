@@ -2,7 +2,7 @@
  * Infrastructure OS Sandbox — eksekusi shell terisolasi (macOS Seatbelt / Linux bwrap / fallback policy-only)
  * serta eksekusi shell standar (`execDirect`).
  */
-import { execSync, execFileSync, spawnSync } from 'node:child_process';
+import { execSync, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -126,6 +126,94 @@ export function execSandboxed(command, { cwd, timeout = 60_000, maxBuffer = 1024
     const e = err.stderr || '';
     return `exit ${err.status ?? '?'}\n${o}${e}`.trim() || String(err.message);
   }
+}
+
+/**
+ * Jalankan child process secara async (tidak memblokir event loop UI/spinner)
+ * sambil meneruskan output stdout+stderr secara live ke `onOutput`.
+ */
+function runSpawned(bin, args, { cwd, env, timeout = 60_000, maxBuffer = 1024 * 1024, onOutput } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let totalBytes = 0;
+    let killedReason = null;
+
+    const timer = setTimeout(() => {
+      killedReason = `timed out after ${Math.round(timeout / 1000)}s`;
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }, timeout);
+
+    const handleChunk = (isErr) => (buf) => {
+      const text = buf.toString('utf8');
+      totalBytes += buf.length;
+      if (totalBytes > maxBuffer) {
+        if (!killedReason) {
+          killedReason = `output exceeded ${Math.round(maxBuffer / 1024)}KB`;
+          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        }
+        return;
+      }
+      if (isErr) stderr += text;
+      else stdout += text;
+      onOutput?.(text);
+    };
+
+    child.stdout.on('data', handleChunk(false));
+    child.stderr.on('data', handleChunk(true));
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve(`ERROR: ${err.message}`);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (killedReason) {
+        const body = `${stdout}${stderr}`.trim();
+        resolve(`exit ${code ?? '?'} (${killedReason})${body ? `\n${body}` : ''}`);
+        return;
+      }
+      if (code && code !== 0) {
+        resolve(`exit ${code}\n${stdout}${stderr}`.trim());
+        return;
+      }
+      resolve(`${stdout}${stderr}` || '(no output)');
+    });
+  });
+}
+
+export function execDirectAsync(command, { cwd, timeout = 60_000, maxBuffer = 1024 * 1024, onOutput } = {}) {
+  return runSpawned('/bin/sh', ['-c', command], { cwd, env: process.env, timeout, maxBuffer, onOutput });
+}
+
+export async function execSandboxedAsync(command, { cwd, timeout = 60_000, maxBuffer = 1024 * 1024, onOutput } = {}) {
+  const blocked = checkSandboxPolicy(command);
+  if (blocked) return blocked;
+
+  const backend = detectSandboxBackend();
+  const tmpDir = sandboxTmpDir();
+  const env = { ...sanitizedEnv(process.env), TMPDIR: tmpDir };
+
+  if (backend === 'macos-seatbelt') {
+    const profile = buildSeatbeltProfile(cwd, tmpDir);
+    return await runSpawned('/usr/bin/sandbox-exec', ['-p', profile, '/bin/sh', '-c', command], {
+      cwd, env, timeout, maxBuffer, onOutput,
+    });
+  }
+  if (backend === 'linux-bwrap') {
+    const realCwd = safeRealpath(cwd);
+    return await runSpawned('bwrap', [
+      '--ro-bind', '/', '/',
+      '--bind', realCwd, realCwd,
+      '--bind', tmpDir, tmpDir,
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '/bin/sh', '-c', command,
+    ], { cwd, env, timeout, maxBuffer, onOutput });
+  }
+  return await runSpawned('/bin/sh', ['-c', command], { cwd, env, timeout, maxBuffer, onOutput });
 }
 
 export function formatSandboxStatus(enabled) {

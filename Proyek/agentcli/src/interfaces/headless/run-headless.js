@@ -31,6 +31,9 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
       stream: !noStream,
       autoSave: false,
       observer: {
+        onRoundStart({ round, maxRounds }) {
+          console.error(dim(`  … ronde ${round}/${maxRounds}`));
+        },
         onDelta(t) {
           streamed = true;
           process.stdout.write(t);
@@ -45,6 +48,11 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
         },
         onToolStart({ name, summary }) {
           console.error(dim(`  ⚙ ${name} ${summary}`));
+        },
+        onToolResult({ name, error, durationMs }) {
+          const dur = durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`;
+          if (error) console.error(red(`  ✗ ${name} (${dur})`));
+          else console.error(dim(`  ✓ ${name} (${dur})`));
         },
         onMaxRounds(max) {
           console.error(red(`stopped after ${max} tool rounds`));

@@ -1,7 +1,6 @@
 // src/interfaces/tui/App.jsx
 import React2, { useState, useCallback, useRef, useEffect } from "react";
 import { Box as Box2, Text as Text2, Static, useInput as useInput2 } from "ink";
-import Spinner from "ink-spinner";
 
 // src/domain/conversation/message.js
 function rollbackFailedTurn(messages) {
@@ -68,27 +67,43 @@ async function runTurn(session, userText, {
   messages.push({ role: "user", content: userText });
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const roundNo = round + 1;
+      observer.onRoundStart?.({ round: roundNo, maxRounds: MAX_TOOL_ROUNDS });
       let streamedText = "";
+      let reasoningText = "";
       const onDelta = stream ? (chunk) => {
         streamedText += chunk;
         observer.onDelta?.(chunk);
       } : void 0;
+      const onReasoningDelta = (chunk) => {
+        reasoningText += chunk;
+        observer.onReasoningDelta?.(chunk);
+      };
+      const onToolCallDelta = (info) => {
+        observer.onToolCallDelta?.(info);
+      };
       const onUsage = (u) => {
         session.recordUsage(u);
         observer.onUsage?.(u);
       };
-      const msg = await client.chat(messages, session.allTools(), { onDelta, onUsage });
+      const msg = await client.chat(messages, session.allTools(), {
+        onDelta,
+        onReasoningDelta,
+        onToolCallDelta,
+        onUsage
+      });
       messages.push(msg);
-      observer.onAssistantMessage?.(msg, streamedText);
+      observer.onAssistantMessage?.(msg, streamedText, reasoningText);
       if (!msg.tool_calls?.length) {
         if (autoSave) session.save();
-        return { converged: true, rounds: round + 1 };
+        return { converged: true, rounds: roundNo };
       }
       for (const call of msg.tool_calls) {
         const name = call.function.name;
         const args = parseToolArguments(call.function.arguments);
         const summary = summarizeToolArgs(name, args);
-        observer.onToolStart?.({ name, args, summary });
+        observer.onToolStart?.({ name, args, summary, round: roundNo });
+        const t0 = Date.now();
         let result;
         let error = false;
         try {
@@ -96,6 +111,7 @@ async function runTurn(session, userText, {
             cwd,
             confirm,
             onBeforeWrite: (p) => session.checkpoints?.captureFile(p),
+            onOutput: (chunk) => observer.onToolOutput?.({ name, chunk }),
             mcp: session.mcp,
             sandbox: session.sandbox
           });
@@ -103,7 +119,8 @@ async function runTurn(session, userText, {
           result = `ERROR: ${err.message}`;
           error = true;
         }
-        observer.onToolResult?.({ name, args, summary, result: String(result), error });
+        const durationMs = Date.now() - t0;
+        observer.onToolResult?.({ name, args, summary, result: String(result), error, durationMs });
         messages.push({
           role: "tool",
           tool_call_id: call.id,
@@ -991,6 +1008,7 @@ function createToolExecutor(adapters) {
     cwd,
     confirm,
     onBeforeWrite,
+    onOutput,
     allowPrivateWeb = false,
     mcp = null,
     sandbox = false
@@ -1013,7 +1031,7 @@ function createToolExecutor(adapters) {
   $ ${args.command}`)) {
           return "CANCELLED by user";
         }
-        return sandbox ? adapters.shell.execSandboxed(args.command, { cwd, timeout: 6e4, maxBuffer: 1024 * 1024 }) : adapters.shell.execDirect(args.command, { cwd, timeout: 6e4, maxBuffer: 1024 * 1024 });
+        return sandbox ? await adapters.shell.execSandboxed(args.command, { cwd, timeout: 6e4, maxBuffer: 1024 * 1024, onOutput }) : await adapters.shell.execDirect(args.command, { cwd, timeout: 6e4, maxBuffer: 1024 * 1024, onOutput });
       }
       case "skill": {
         const body = adapters.skills.load(cwd, args.name);
@@ -1825,7 +1843,7 @@ async function webSearch(query, {
 }
 
 // src/infrastructure/tools/os-sandbox.js
-import { execSync, execFileSync, spawnSync } from "node:child_process";
+import { execSync, execFileSync, spawn as spawn2, spawnSync } from "node:child_process";
 import { existsSync as existsSync3, mkdirSync as mkdirSync3, realpathSync } from "node:fs";
 import os2 from "node:os";
 import path8 from "node:path";
@@ -1888,72 +1906,101 @@ function buildSeatbeltProfile(cwd, tmpDir) {
     '  (literal "/dev/stderr"))'
   ].join("\n");
 }
-function execDirect(command, { cwd, timeout = 6e4, maxBuffer = 1024 * 1024 } = {}) {
-  try {
-    const out = execSync(command, {
-      cwd,
-      encoding: "utf8",
-      timeout,
-      maxBuffer,
-      stdio: ["ignore", "pipe", "pipe"]
+function runSpawned(bin, args, { cwd, env, timeout = 6e4, maxBuffer = 1024 * 1024, onOutput } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn2(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let totalBytes = 0;
+    let killedReason = null;
+    const timer = setTimeout(() => {
+      killedReason = `timed out after ${Math.round(timeout / 1e3)}s`;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+    }, timeout);
+    const handleChunk = (isErr) => (buf) => {
+      const text = buf.toString("utf8");
+      totalBytes += buf.length;
+      if (totalBytes > maxBuffer) {
+        if (!killedReason) {
+          killedReason = `output exceeded ${Math.round(maxBuffer / 1024)}KB`;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+          }
+        }
+        return;
+      }
+      if (isErr) stderr += text;
+      else stdout += text;
+      onOutput?.(text);
+    };
+    child.stdout.on("data", handleChunk(false));
+    child.stderr.on("data", handleChunk(true));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve(`ERROR: ${err.message}`);
     });
-    return out || "(no output)";
-  } catch (err) {
-    const o = err.stdout || "";
-    const e = err.stderr || "";
-    return `exit ${err.status ?? "?"}
-${o}${e}`.trim() || String(err.message);
-  }
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (killedReason) {
+        const body = `${stdout}${stderr}`.trim();
+        resolve(`exit ${code ?? "?"} (${killedReason})${body ? `
+${body}` : ""}`);
+        return;
+      }
+      if (code && code !== 0) {
+        resolve(`exit ${code}
+${stdout}${stderr}`.trim());
+        return;
+      }
+      resolve(`${stdout}${stderr}` || "(no output)");
+    });
+  });
 }
-function execSandboxed(command, { cwd, timeout = 6e4, maxBuffer = 1024 * 1024 } = {}) {
+function execDirectAsync(command, { cwd, timeout = 6e4, maxBuffer = 1024 * 1024, onOutput } = {}) {
+  return runSpawned("/bin/sh", ["-c", command], { cwd, env: process.env, timeout, maxBuffer, onOutput });
+}
+async function execSandboxedAsync(command, { cwd, timeout = 6e4, maxBuffer = 1024 * 1024, onOutput } = {}) {
   const blocked = checkSandboxPolicy(command);
   if (blocked) return blocked;
   const backend = detectSandboxBackend();
   const tmpDir = sandboxTmpDir();
   const env = { ...sanitizedEnv(process.env), TMPDIR: tmpDir };
-  const execOpts = {
-    cwd,
-    env,
-    encoding: "utf8",
-    timeout,
-    maxBuffer,
-    stdio: ["ignore", "pipe", "pipe"]
-  };
-  try {
-    let out;
-    if (backend === "macos-seatbelt") {
-      const profile = buildSeatbeltProfile(cwd, tmpDir);
-      out = execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", command], execOpts);
-    } else if (backend === "linux-bwrap") {
-      const realCwd = safeRealpath(cwd);
-      out = execFileSync("bwrap", [
-        "--ro-bind",
-        "/",
-        "/",
-        "--bind",
-        realCwd,
-        realCwd,
-        "--bind",
-        tmpDir,
-        tmpDir,
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "/bin/sh",
-        "-c",
-        command
-      ], execOpts);
-    } else {
-      out = execFileSync("/bin/sh", ["-c", command], execOpts);
-    }
-    return out || "(no output)";
-  } catch (err) {
-    const o = err.stdout || "";
-    const e = err.stderr || "";
-    return `exit ${err.status ?? "?"}
-${o}${e}`.trim() || String(err.message);
+  if (backend === "macos-seatbelt") {
+    const profile = buildSeatbeltProfile(cwd, tmpDir);
+    return await runSpawned("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", command], {
+      cwd,
+      env,
+      timeout,
+      maxBuffer,
+      onOutput
+    });
   }
+  if (backend === "linux-bwrap") {
+    const realCwd = safeRealpath(cwd);
+    return await runSpawned("bwrap", [
+      "--ro-bind",
+      "/",
+      "/",
+      "--bind",
+      realCwd,
+      realCwd,
+      "--bind",
+      tmpDir,
+      tmpDir,
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "/bin/sh",
+      "-c",
+      command
+    ], { cwd, env, timeout, maxBuffer, onOutput });
+  }
+  return await runSpawned("/bin/sh", ["-c", command], { cwd, env, timeout, maxBuffer, onOutput });
 }
 function formatSandboxStatus(enabled) {
   const backend = detectSandboxBackend();
@@ -1976,8 +2023,8 @@ function createDefaultToolExecutor() {
       grep: grepTool
     },
     shell: {
-      execDirect,
-      execSandboxed
+      execDirect: execDirectAsync,
+      execSandboxed: execSandboxedAsync
     },
     skills: {
       discover: discoverSkills,
@@ -2008,8 +2055,14 @@ function createAgentSession({ client, cwd, sandbox = false, mcp = null, ports = 
 // src/interfaces/tui/components.jsx
 import React from "react";
 import { Box, Text, useInput } from "ink";
+import Spinner from "ink-spinner";
 import { readFileSync as readFileSync7 } from "node:fs";
 import path9 from "node:path";
+function formatDuration(ms) {
+  if (ms == null || ms < 0) return "";
+  if (ms < 1e3) return `${Math.round(ms)}ms`;
+  return `${(ms / 1e3).toFixed(1)}s`;
+}
 var VERSION = (() => {
   try {
     return JSON.parse(readFileSync7(path9.join(packageRoot(import.meta.url), "package.json"), "utf8")).version;
@@ -2071,11 +2124,33 @@ function AssistantBlock({ text }) {
 function StreamingBlock({ text }) {
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "green", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, null, text, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "\u258B"))));
 }
-function ToolBlock({ name, args, result, error }) {
+function ActivityPanel({ activity, elapsedMs }) {
+  const phase = activity?.phase || "Memproses\u2026";
+  const roundLabel = activity?.round ? ` \xB7 ronde ${activity.round}/${activity.maxRounds}` : "";
+  const timeLabel = elapsedMs > 0 ? ` \xB7 ${formatDuration(elapsedMs)}` : "";
+  const reasoningLines = activity?.reasoning ? String(activity.reasoning).trim().split("\n").slice(-6).join("\n") : "";
+  const outputLines = activity?.toolOutput ? String(activity.toolOutput).trimEnd().split("\n").slice(-8).join("\n") : "";
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1 }, /* @__PURE__ */ React.createElement(Box, null, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, /* @__PURE__ */ React.createElement(Spinner, { type: "dots" }), " "), /* @__PURE__ */ React.createElement(Text, { bold: true, color: "cyan" }, phase), /* @__PURE__ */ React.createElement(Text, { dimColor: true }, roundLabel, timeLabel)), reasoningLines ? /* @__PURE__ */ React.createElement(
+    Box,
+    {
+      borderStyle: "single",
+      borderTop: false,
+      borderBottom: false,
+      borderRight: false,
+      borderColor: "gray",
+      paddingLeft: 1,
+      marginTop: 0,
+      flexDirection: "column"
+    },
+    /* @__PURE__ */ React.createElement(Text, { dimColor: true, italic: true }, "\u{1F4AD} ", reasoningLines, "\u258B")
+  ) : null, outputLines ? /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1, marginLeft: 2, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, outputLines, /* @__PURE__ */ React.createElement(Text, { color: "yellow" }, "\u258B"))) : null);
+}
+function ToolBlock({ name, args, result, error, durationMs }) {
   const summary = summarizeToolArgs(name, args);
   const label = error ? `\u2717 ${name}` : `\u2699 ${name}`;
   const color = error ? "red" : "yellow";
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));
+  const dur = durationMs != null ? ` (${formatDuration(durationMs)})` : "";
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary, dur)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));
 }
 function TextInput({ value, onChange, onSubmit, onCycleMode, onExit, disabled }) {
   useInput((data, key) => {
@@ -2135,8 +2210,12 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox
   const [usageTick, setUsageTick] = useState(0);
   const [notice, setNotice] = useState(true);
   const [live, setLive] = useState("");
+  const [activity, setActivity] = useState(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const liveRef = useRef("");
+  const activityRef = useRef({ phase: "", round: 0, maxRounds: 0, reasoning: "", toolOutput: "" });
   const liveTimerRef = useRef(null);
+  const busyStartRef = useRef(0);
   const busyRef = useRef(false);
   const modeRef = useRef("auto");
   useEffect(() => {
@@ -2149,20 +2228,37 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox
       mgr.closeAll();
     };
   }, [cwd]);
+  useEffect(() => {
+    if (!busy) {
+      setElapsedMs(0);
+      return;
+    }
+    busyStartRef.current = Date.now();
+    const id = setInterval(() => setElapsedMs(Date.now() - busyStartRef.current), 200);
+    return () => clearInterval(id);
+  }, [busy]);
   const scheduleLive = useCallback(() => {
     if (liveTimerRef.current) return;
     liveTimerRef.current = setTimeout(() => {
       liveTimerRef.current = null;
       setLive(liveRef.current);
+      setActivity({ ...activityRef.current });
     }, 60);
+  }, []);
+  const flushActivity = useCallback((patch) => {
+    Object.assign(activityRef.current, patch);
+    setActivity({ ...activityRef.current });
   }, []);
   const resetLive = useCallback(() => {
     liveRef.current = "";
+    activityRef.current.reasoning = "";
+    activityRef.current.toolOutput = "";
     if (liveTimerRef.current) {
       clearTimeout(liveTimerRef.current);
       liveTimerRef.current = null;
     }
     setLive("");
+    setActivity({ ...activityRef.current });
   }, []);
   const cycleMode = useCallback(() => {
     setMode((m) => {
@@ -2184,6 +2280,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox
       setInput("");
       setBusy(true);
       busyRef.current = true;
+      flushActivity({ phase: `Menjalankan ${text.split(" ")[0]}\u2026`, round: 0, maxRounds: 0, reasoning: "", toolOutput: "" });
       try {
         const cmd = await dispatchSlashCommand(session, text, {
           surface: "tui",
@@ -2242,6 +2339,7 @@ ketik manual: /model <model-id>` });
           return;
         }
       } finally {
+        setActivity(null);
         setBusy(false);
         busyRef.current = false;
       }
@@ -2249,6 +2347,7 @@ ketik manual: /model <model-id>` });
     setInput("");
     setBusy(true);
     busyRef.current = true;
+    flushActivity({ phase: "Menyiapkan konteks\u2026", round: 1, maxRounds: 25, reasoning: "", toolOutput: "" });
     push({ kind: "user", text });
     const confirm = (q) => {
       if (modeRef.current === "auto") {
@@ -2263,7 +2362,22 @@ ketik manual: /model <model-id>` });
         confirm,
         stream,
         observer: {
+          onRoundStart({ round, maxRounds }) {
+            liveRef.current = "";
+            flushActivity({ phase: "Menghubungi model\u2026", round, maxRounds, reasoning: "", toolOutput: "" });
+          },
+          onReasoningDelta(chunk) {
+            activityRef.current.phase = "Model berpikir\u2026";
+            activityRef.current.reasoning = (activityRef.current.reasoning + chunk).slice(-4e3);
+            scheduleLive();
+          },
+          onToolCallDelta({ name, argBytes }) {
+            activityRef.current.phase = `Menyiapkan tool: ${name}${argBytes ? ` (${argBytes} B)` : ""}\u2026`;
+            scheduleLive();
+          },
           onDelta(chunk) {
+            activityRef.current.phase = "Menulis jawaban\u2026";
+            activityRef.current.reasoning = "";
             liveRef.current += chunk;
             scheduleLive();
           },
@@ -2275,8 +2389,17 @@ ketik manual: /model <model-id>` });
             if (msg.content) push({ kind: "assistant", text: msg.content });
             else if (streamedText) push({ kind: "assistant", text: streamedText });
           },
-          onToolResult({ name, args, result, error }) {
-            push({ kind: "tool", name, args, result, error });
+          onToolStart({ name, summary, round }) {
+            const clipped = summary ? ` ${String(summary).slice(0, 60)}` : "";
+            flushActivity({ phase: `Menjalankan \u2699 ${name}${clipped}`, round, toolOutput: "", reasoning: "" });
+          },
+          onToolOutput({ chunk }) {
+            activityRef.current.toolOutput = (activityRef.current.toolOutput + chunk).slice(-4e3);
+            scheduleLive();
+          },
+          onToolResult({ name, args, result, error, durationMs }) {
+            flushActivity({ toolOutput: "" });
+            push({ kind: "tool", name, args, result, error, durationMs });
           }
         }
       });
@@ -2284,10 +2407,11 @@ ketik manual: /model <model-id>` });
       resetLive();
       push({ kind: "assistant", text: `error: ${err.message}` });
     } finally {
+      setActivity(null);
       setBusy(false);
       busyRef.current = false;
     }
-  }, [input, client, push, stream, scheduleLive, resetLive, exitApp]);
+  }, [input, client, push, stream, scheduleLive, flushActivity, resetLive, exitApp]);
   useInput2((chars, key) => {
     if (!pending) return;
     if (/^y$/i.test(chars) || key.return) {
@@ -2349,7 +2473,7 @@ ketik manual: /model <model-id>` });
   useInput2((chars, key) => {
     if (key.escape) setNotice(false);
   }, { isActive: notice && !pending && !modelPicker });
-  return /* @__PURE__ */ React2.createElement(Box2, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React2.createElement(Static, { key: staticEpoch, items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React2.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React2.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React2.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React2.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React2.createElement(Box2, { flexDirection: "column" }, notice && /* @__PURE__ */ React2.createElement(Notice, null), busy && (live ? /* @__PURE__ */ React2.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React2.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React2.createElement(ConfirmDialog, { question: pending.question }), modelPicker && /* @__PURE__ */ React2.createElement(ModelPicker, { picker: modelPicker, activeModel: modelName }), /* @__PURE__ */ React2.createElement(Box2, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React2.createElement(Box2, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React2.createElement(Text2, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React2.createElement(Text2, null, input) : /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, pending || modelPicker ? "pilih di dialog atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React2.createElement(Text2, { inverse: true }, " "), /* @__PURE__ */ React2.createElement(
+  return /* @__PURE__ */ React2.createElement(Box2, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React2.createElement(Static, { key: staticEpoch, items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React2.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React2.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React2.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React2.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React2.createElement(Box2, { flexDirection: "column" }, notice && /* @__PURE__ */ React2.createElement(Notice, null), busy && live ? /* @__PURE__ */ React2.createElement(StreamingBlock, { text: live }) : null, busy && /* @__PURE__ */ React2.createElement(ActivityPanel, { activity, elapsedMs }), pending && /* @__PURE__ */ React2.createElement(ConfirmDialog, { question: pending.question }), modelPicker && /* @__PURE__ */ React2.createElement(ModelPicker, { picker: modelPicker, activeModel: modelName }), /* @__PURE__ */ React2.createElement(Box2, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React2.createElement(Box2, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React2.createElement(Text2, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React2.createElement(Text2, null, input) : /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, pending || modelPicker ? "pilih di dialog atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React2.createElement(Text2, { inverse: true }, " "), /* @__PURE__ */ React2.createElement(
     TextInput,
     {
       value: input,

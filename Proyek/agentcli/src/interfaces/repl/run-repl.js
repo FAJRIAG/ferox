@@ -127,16 +127,41 @@ export async function runRepl(client, cwd, { noStream = false, resume = null, sa
       }
 
       let streamed = false;
+      let showedThinking = false;
+      const announcedTools = new Set();
+      let toolStreamedNewline = true;
       try {
         await runTurn(session, input, {
           confirm,
           stream: !noStream,
           observer: {
+            onRoundStart({ round, maxRounds }) {
+              showedThinking = false;
+              announcedTools.clear();
+              console.log(dim(`  … ronde ${round}/${maxRounds}: menghubungi model…`));
+            },
+            onReasoningDelta(chunk) {
+              if (!showedThinking) {
+                process.stdout.write(dim('  💭 '));
+                showedThinking = true;
+              }
+              process.stdout.write(dim(chunk));
+            },
+            onToolCallDelta({ index, name }) {
+              const key = `${index}:${name}`;
+              if (!announcedTools.has(key)) {
+                if (showedThinking) { process.stdout.write('\n'); showedThinking = false; }
+                announcedTools.add(key);
+                console.log(dim(`  … menyiapkan tool: ${name}`));
+              }
+            },
             onDelta(t) {
+              if (showedThinking) { process.stdout.write('\n'); showedThinking = false; }
               if (!streamed) { process.stdout.write(green('agent> ')); streamed = true; }
               process.stdout.write(t);
             },
             onAssistantMessage(msg) {
+              if (showedThinking) { process.stdout.write('\n'); showedThinking = false; }
               if (streamed) {
                 process.stdout.write('\n');
                 streamed = false;
@@ -145,14 +170,26 @@ export async function runRepl(client, cwd, { noStream = false, resume = null, sa
               }
             },
             onToolStart({ name, summary }) {
+              toolStreamedNewline = true;
               console.log(dim(`  ⚙ ${name} ${summary}`));
             },
-            onToolResult({ result, error }) {
-              if (error) console.log(red(`  ✗ ${result.replace(/^ERROR:\s*/, '')}`));
+            onToolOutput({ chunk }) {
+              const text = String(chunk);
+              if (text) {
+                process.stdout.write(dim(text));
+                toolStreamedNewline = text.endsWith('\n');
+              }
+            },
+            onToolResult({ name, result, error, durationMs }) {
+              if (!toolStreamedNewline) { process.stdout.write('\n'); toolStreamedNewline = true; }
+              const dur = durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`;
+              if (error) console.log(red(`  ✗ ${name}: ${result.replace(/^ERROR:\s*/, '')} (${dur})`));
+              else console.log(dim(`  ✓ ${name} selesai (${dur})`));
             },
           },
         });
       } catch (err) {
+        if (showedThinking || streamed) process.stdout.write('\n');
         console.log(red(`error: ${err.message}`));
       }
     }

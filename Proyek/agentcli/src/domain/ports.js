@@ -13,7 +13,7 @@
  * @typedef {object} LLMPort
  * @property {string} baseURL
  * @property {string} model
- * @property {(messages: Array<object>, tools?: Array<object>, opts?: {onDelta?: (t: string) => void, onUsage?: (u: UsageRecord) => void}) => Promise<object>} chat
+ * @property {(messages: Array<object>, tools?: Array<object>, opts?: {onDelta?: (t: string) => void, onReasoningDelta?: (t: string) => void, onToolCallDelta?: (info: {index: number, name: string, argBytes: number}) => void, onUsage?: (u: UsageRecord) => void}) => Promise<object>} chat
  * @property {() => Record<string, string>} [headers]
  *
  * @typedef {object} SessionRepositoryPort
@@ -39,11 +39,16 @@
  * @property {() => void} closeAll
  *
  * @typedef {object} TurnObserver
+ * @property {(info: {round: number, maxRounds: number}) => void} [onRoundStart]
  * @property {(delta: string) => void} [onDelta]
+ * @property {(delta: string) => void} [onReasoningDelta]
+ * @property {(info: {index: number, name: string, argBytes: number}) => void} [onToolCallDelta]
  * @property {(usage: UsageRecord) => void} [onUsage]
- * @property {(msg: object, streamedText: string) => void} [onAssistantMessage]
- * @property {(info: {name: string, args: object, summary: string}) => void} [onToolStart]
- * @property {(info: {name: string, args: object, summary: string, result: string, error: boolean}) => void} [onToolResult]
+ * @property {(msg: object, streamedText: string, reasoningText?: string) => void} [onAssistantMessage]
+ * @property {(info: {name: string, args: object, summary: string, round: number}) => void} [onToolStart]
+ * @property {(info: {name: string, chunk: string}) => void} [onToolOutput]
+ * @property {(info: {name: string, args: object, summary: string, result: string, error: boolean, durationMs: number}) => void} [onToolResult]
+ * @property {(maxRounds: number) => void} [onMaxRounds]
  */
 
 export {};

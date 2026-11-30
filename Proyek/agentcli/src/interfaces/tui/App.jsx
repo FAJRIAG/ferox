@@ -9,7 +9,6 @@
  */
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { Box, Text, Static, useInput } from 'ink';
-import Spinner from 'ink-spinner';
 import { messagesToBlocks } from '../../domain/conversation/message.js';
 import { runTurn } from '../../application/run-turn.js';
 import { dispatchSlashCommand } from '../../application/slash-commands.js';
@@ -24,6 +23,7 @@ import {
   UserBlock,
   AssistantBlock,
   StreamingBlock,
+  ActivityPanel,
   ToolBlock,
   TextInput,
   shortModel,
@@ -59,9 +59,13 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
   const [usageTick, setUsageTick] = useState(0);
   const [notice, setNotice] = useState(true);
   const [live, setLive] = useState('');
+  const [activity, setActivity] = useState(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
 
   const liveRef = useRef('');
+  const activityRef = useRef({ phase: '', round: 0, maxRounds: 0, reasoning: '', toolOutput: '' });
   const liveTimerRef = useRef(null);
+  const busyStartRef = useRef(0);
   const busyRef = useRef(false);
   const modeRef = useRef('auto');
 
@@ -75,21 +79,41 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
     };
   }, [cwd]);
 
+  // Timer waktu berjalan selama agent sedang bekerja supaya terlihat hidup dan tidak menggantung.
+  useEffect(() => {
+    if (!busy) {
+      setElapsedMs(0);
+      return;
+    }
+    busyStartRef.current = Date.now();
+    const id = setInterval(() => setElapsedMs(Date.now() - busyStartRef.current), 200);
+    return () => clearInterval(id);
+  }, [busy]);
+
   const scheduleLive = useCallback(() => {
     if (liveTimerRef.current) return;
     liveTimerRef.current = setTimeout(() => {
       liveTimerRef.current = null;
       setLive(liveRef.current);
+      setActivity({ ...activityRef.current });
     }, 60);
+  }, []);
+
+  const flushActivity = useCallback((patch) => {
+    Object.assign(activityRef.current, patch);
+    setActivity({ ...activityRef.current });
   }, []);
 
   const resetLive = useCallback(() => {
     liveRef.current = '';
+    activityRef.current.reasoning = '';
+    activityRef.current.toolOutput = '';
     if (liveTimerRef.current) {
       clearTimeout(liveTimerRef.current);
       liveTimerRef.current = null;
     }
     setLive('');
+    setActivity({ ...activityRef.current });
   }, []);
 
   const cycleMode = useCallback(() => {
@@ -117,6 +141,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
     if (text.startsWith('/')) {
       setInput('');
       setBusy(true); busyRef.current = true;
+      flushActivity({ phase: `Menjalankan ${text.split(' ')[0]}…`, round: 0, maxRounds: 0, reasoning: '', toolOutput: '' });
       try {
         const cmd = await dispatchSlashCommand(session, text, {
           surface: 'tui',
@@ -166,12 +191,14 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
           return;
         }
       } finally {
+        setActivity(null);
         setBusy(false); busyRef.current = false;
       }
     }
 
     setInput('');
     setBusy(true); busyRef.current = true;
+    flushActivity({ phase: 'Menyiapkan konteks…', round: 1, maxRounds: 25, reasoning: '', toolOutput: '' });
     push({ kind: 'user', text });
 
     const confirm = (q) => {
@@ -188,7 +215,22 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
         confirm,
         stream,
         observer: {
+          onRoundStart({ round, maxRounds }) {
+            liveRef.current = '';
+            flushActivity({ phase: 'Menghubungi model…', round, maxRounds, reasoning: '', toolOutput: '' });
+          },
+          onReasoningDelta(chunk) {
+            activityRef.current.phase = 'Model berpikir…';
+            activityRef.current.reasoning = (activityRef.current.reasoning + chunk).slice(-4000);
+            scheduleLive();
+          },
+          onToolCallDelta({ name, argBytes }) {
+            activityRef.current.phase = `Menyiapkan tool: ${name}${argBytes ? ` (${argBytes} B)` : ''}…`;
+            scheduleLive();
+          },
           onDelta(chunk) {
+            activityRef.current.phase = 'Menulis jawaban…';
+            activityRef.current.reasoning = '';
             liveRef.current += chunk;
             scheduleLive();
           },
@@ -200,8 +242,17 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
             if (msg.content) push({ kind: 'assistant', text: msg.content });
             else if (streamedText) push({ kind: 'assistant', text: streamedText });
           },
-          onToolResult({ name, args, result, error }) {
-            push({ kind: 'tool', name, args, result, error });
+          onToolStart({ name, summary, round }) {
+            const clipped = summary ? ` ${String(summary).slice(0, 60)}` : '';
+            flushActivity({ phase: `Menjalankan ⚙ ${name}${clipped}`, round, toolOutput: '', reasoning: '' });
+          },
+          onToolOutput({ chunk }) {
+            activityRef.current.toolOutput = (activityRef.current.toolOutput + chunk).slice(-4000);
+            scheduleLive();
+          },
+          onToolResult({ name, args, result, error, durationMs }) {
+            flushActivity({ toolOutput: '' });
+            push({ kind: 'tool', name, args, result, error, durationMs });
           },
         },
       });
@@ -209,9 +260,10 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
       resetLive();
       push({ kind: 'assistant', text: `error: ${err.message}` });
     } finally {
+      setActivity(null);
       setBusy(false); busyRef.current = false;
     }
-  }, [input, client, push, stream, scheduleLive, resetLive, exitApp]);
+  }, [input, client, push, stream, scheduleLive, flushActivity, resetLive, exitApp]);
 
   // Handler global: konfirmasi y/n.
   useInput((chars, key) => {
@@ -277,7 +329,8 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
 
       <Box flexDirection="column">
         {notice && <Notice />}
-        {busy && (live ? <StreamingBlock text={live} /> : <Spinner label="thinking" />)}
+        {busy && live ? <StreamingBlock text={live} /> : null}
+        {busy && <ActivityPanel activity={activity} elapsedMs={elapsedMs} />}
         {pending && <ConfirmDialog question={pending.question} />}
         {modelPicker && <ModelPicker picker={modelPicker} activeModel={modelName} />}
 

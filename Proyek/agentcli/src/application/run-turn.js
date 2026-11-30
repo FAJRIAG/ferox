@@ -45,33 +45,50 @@ export async function runTurn(session, userText, {
 
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const roundNo = round + 1;
+      observer.onRoundStart?.({ round: roundNo, maxRounds: MAX_TOOL_ROUNDS });
+
       let streamedText = '';
+      let reasoningText = '';
       const onDelta = stream
         ? (chunk) => {
             streamedText += chunk;
             observer.onDelta?.(chunk);
           }
         : undefined;
+      const onReasoningDelta = (chunk) => {
+        reasoningText += chunk;
+        observer.onReasoningDelta?.(chunk);
+      };
+      const onToolCallDelta = (info) => {
+        observer.onToolCallDelta?.(info);
+      };
       const onUsage = (u) => {
         session.recordUsage(u);
         observer.onUsage?.(u);
       };
 
-      const msg = await client.chat(messages, session.allTools(), { onDelta, onUsage });
+      const msg = await client.chat(messages, session.allTools(), {
+        onDelta,
+        onReasoningDelta,
+        onToolCallDelta,
+        onUsage,
+      });
       messages.push(msg);
-      observer.onAssistantMessage?.(msg, streamedText);
+      observer.onAssistantMessage?.(msg, streamedText, reasoningText);
 
       if (!msg.tool_calls?.length) {
         if (autoSave) session.save();
-        return { converged: true, rounds: round + 1 };
+        return { converged: true, rounds: roundNo };
       }
 
       for (const call of msg.tool_calls) {
         const name = call.function.name;
         const args = parseToolArguments(call.function.arguments);
         const summary = summarizeToolArgs(name, args);
-        observer.onToolStart?.({ name, args, summary });
+        observer.onToolStart?.({ name, args, summary, round: roundNo });
 
+        const t0 = Date.now();
         let result;
         let error = false;
         try {
@@ -79,6 +96,7 @@ export async function runTurn(session, userText, {
             cwd,
             confirm,
             onBeforeWrite: (p) => session.checkpoints?.captureFile(p),
+            onOutput: (chunk) => observer.onToolOutput?.({ name, chunk }),
             mcp: session.mcp,
             sandbox: session.sandbox,
           });
@@ -86,7 +104,8 @@ export async function runTurn(session, userText, {
           result = `ERROR: ${err.message}`;
           error = true;
         }
-        observer.onToolResult?.({ name, args, summary, result: String(result), error });
+        const durationMs = Date.now() - t0;
+        observer.onToolResult?.({ name, args, summary, result: String(result), error, durationMs });
         messages.push({
           role: 'tool',
           tool_call_id: call.id,

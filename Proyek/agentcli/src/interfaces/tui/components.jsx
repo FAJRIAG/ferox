@@ -3,10 +3,17 @@
  */
 import React from 'react';
 import { Box, Text, useInput } from 'ink';
+import Spinner from 'ink-spinner';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { packageRoot } from '../../infrastructure/config/paths.js';
 import { summarizeToolArgs } from '../../domain/conversation/message.js';
+
+export function formatDuration(ms) {
+  if (ms == null || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
 
 const VERSION = (() => {
   try {
@@ -125,13 +132,51 @@ export function StreamingBlock({ text }) {
   );
 }
 
-export function ToolBlock({ name, args, result, error }) {
+/**
+ * Panel aktivitas live: menampilkan spinner + fase aktif + nomor ronde + waktu berjalan,
+ * ditambah pratinjau live reasoning model dan output live tool (mis. stdout `run_bash`).
+ */
+export function ActivityPanel({ activity, elapsedMs }) {
+  const phase = activity?.phase || 'Memproses…';
+  const roundLabel = activity?.round ? ` · ronde ${activity.round}/${activity.maxRounds}` : '';
+  const timeLabel = elapsedMs > 0 ? ` · ${formatDuration(elapsedMs)}` : '';
+  const reasoningLines = activity?.reasoning
+    ? String(activity.reasoning).trim().split('\n').slice(-6).join('\n')
+    : '';
+  const outputLines = activity?.toolOutput
+    ? String(activity.toolOutput).trimEnd().split('\n').slice(-8).join('\n')
+    : '';
+
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      <Box>
+        <Text color="cyan"><Spinner type="dots" /> </Text>
+        <Text bold color="cyan">{phase}</Text>
+        <Text dimColor>{roundLabel}{timeLabel}</Text>
+      </Box>
+      {reasoningLines ? (
+        <Box borderStyle="single" borderTop={false} borderBottom={false} borderRight={false}
+             borderColor="gray" paddingLeft={1} marginTop={0} flexDirection="column">
+          <Text dimColor italic>💭 {reasoningLines}▋</Text>
+        </Box>
+      ) : null}
+      {outputLines ? (
+        <Box borderStyle="round" borderColor="gray" paddingX={1} marginLeft={2} flexDirection="column">
+          <Text dimColor>{outputLines}<Text color="yellow">▋</Text></Text>
+        </Box>
+      ) : null}
+    </Box>
+  );
+}
+
+export function ToolBlock({ name, args, result, error, durationMs }) {
   const summary = summarizeToolArgs(name, args);
   const label = error ? `✗ ${name}` : `⚙ ${name}`;
   const color = error ? 'red' : 'yellow';
+  const dur = durationMs != null ? ` (${formatDuration(durationMs)})` : '';
   return (
     <Box flexDirection="column" marginBottom={1} paddingLeft={2}>
-      <Text color={color}>{label} <Text dimColor>{summary}</Text></Text>
+      <Text color={color}>{label} <Text dimColor>{summary}{dur}</Text></Text>
       {result != null && (
         <Box borderStyle="round" borderColor="gray" paddingX={1}>
           <Text dimColor>{String(result).split('\n').slice(0, 8).join('\n')}</Text>

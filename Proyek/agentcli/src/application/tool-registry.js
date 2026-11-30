@@ -171,6 +171,7 @@ export function createToolExecutor(adapters) {
     cwd,
     confirm,
     onBeforeWrite,
+    onOutput,
     allowPrivateWeb = false,
     mcp = null,
     sandbox = false,
@@ -193,8 +194,8 @@ export function createToolExecutor(adapters) {
           return 'CANCELLED by user';
         }
         return sandbox
-          ? adapters.shell.execSandboxed(args.command, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 })
-          : adapters.shell.execDirect(args.command, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 });
+          ? await adapters.shell.execSandboxed(args.command, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024, onOutput })
+          : await adapters.shell.execDirect(args.command, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024, onOutput });
       }
       case 'skill': {
         const body = adapters.skills.load(cwd, args.name);

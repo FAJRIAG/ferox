@@ -19,7 +19,7 @@ import {
   grepTool,
 } from '../../infrastructure/tools/fs-tools.js';
 import { webFetch, webSearch } from '../../infrastructure/tools/web-client.js';
-import { execDirect, execSandboxed, formatSandboxStatus } from '../../infrastructure/tools/os-sandbox.js';
+import { execDirectAsync, execSandboxedAsync, formatSandboxStatus } from '../../infrastructure/tools/os-sandbox.js';
 
 /** Buat executor tool standar yang terhubung ke seluruh adapter infrastruktur. */
 export function createDefaultToolExecutor() {
@@ -33,8 +33,8 @@ export function createDefaultToolExecutor() {
       grep: grepTool,
     },
     shell: {
-      execDirect,
-      execSandboxed,
+      execDirect: execDirectAsync,
+      execSandboxed: execSandboxedAsync,
     },
     skills: {
       discover: discoverSkills,

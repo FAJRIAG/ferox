@@ -22,7 +22,7 @@ export class LLMClient {
     return h;
   }
 
-  async chat(messages, tools, { onDelta, onUsage } = {}) {
+  async chat(messages, tools, { onDelta, onReasoningDelta, onToolCallDelta, onUsage } = {}) {
     const body = { model: this.model, messages, temperature: 0.4 };
     if (tools?.length) body.tools = tools;
     if (onDelta) body.stream = true;
@@ -55,6 +55,8 @@ export class LLMClient {
 
     if (!onDelta) {
       const { message, usage } = this.parseChatPayload(await res.text());
+      const reasoning = message?.reasoning_content ?? message?.reasoning;
+      if (reasoning) onReasoningDelta?.(String(reasoning));
       emitUsage(usage, message);
       return message;
     }
@@ -77,6 +79,10 @@ export class LLMClient {
         try { evt = JSON.parse(payload); } catch { continue; }
         if (evt.usage) streamUsage = evt.usage;
         const delta = evt.choices?.[0]?.delta ?? {};
+        const reasoning = delta.reasoning_content ?? delta.reasoning;
+        if (reasoning) {
+          onReasoningDelta?.(String(reasoning));
+        }
         if (delta.content) {
           contentParts.push(delta.content);
           onDelta(delta.content);
@@ -86,6 +92,9 @@ export class LLMClient {
           if (d.id) tc.id = d.id;
           if (d.function?.name) tc.function.name += d.function.name;
           if (d.function?.arguments) tc.function.arguments += d.function.arguments;
+          if (tc.function.name) {
+            onToolCallDelta?.({ index: d.index, name: tc.function.name, argBytes: tc.function.arguments.length });
+          }
         }
       }
     }
