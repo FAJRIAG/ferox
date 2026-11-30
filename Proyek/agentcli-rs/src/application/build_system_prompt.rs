@@ -25,7 +25,9 @@ pub fn build_system(
     let skills = skills_repo.discover(cwd);
     let catalog = format_skill_catalog(&skills);
     if !catalog.is_empty() {
-        prompt.push_str("\n\nAvailable skills — load one with the skill tool before using it:\n");
+        prompt.push_str(
+            "\n\nAvailable expert skills — when a user task matches one or more skills below, call the `skill` tool FIRST to load the full expert playbook before planning or editing:\n",
+        );
         prompt.push_str(&catalog);
     }
 

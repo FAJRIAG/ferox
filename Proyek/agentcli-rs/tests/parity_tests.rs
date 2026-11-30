@@ -658,32 +658,44 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     assert!(saw_parallel_status, "harus memicu eksekusi paralel untuk >1 read-only tool");
     assert_eq!(final_msg, "isi(a.txt)+isi(b.txt)");
 
-    // 5. Built-in default skills selalu tersedia di folder kosong & bisa di-override lokal
+    // 5. Built-in 20 expert default skills selalu tersedia di folder kosong, mendalam, & bisa di-override lokal
     let skill_repo = agentcli::infrastructure::skills::file_skill_repo::FileSkillRepo;
     let empty_dir = tmp.join("empty_ws");
     fs::create_dir_all(&empty_dir).unwrap();
     let default_skills = skill_repo.discover(&empty_dir);
     for expected in [
+        "ai-agent-engineering",
         "api-design",
         "architecture-ddd",
         "ci-cd-devops",
         "code-review",
         "codebase-scout",
+        "concurrency-async",
         "database-sql",
         "debugging",
         "documentation",
         "frontend-ui",
         "git-workflow",
         "long-jobs",
+        "migration-upgrade",
+        "observability-sre",
         "performance",
         "planning-spec",
         "refactor-clean",
         "security-audit",
         "tdd-testing",
     ] {
+        let skill = default_skills
+            .iter()
+            .find(|s| s.name == expected && s.source == "built-in")
+            .unwrap_or_else(|| panic!("default skill {expected} harus tersedia bawaan"));
         assert!(
-            default_skills.iter().any(|s| s.name == expected && s.source == "built-in"),
-            "default skill {expected} harus tersedia bawaan"
+            skill.body.lines().count() >= 45 && skill.body.contains("## "),
+            "default skill {expected} harus berupa playbook expert mendalam (bukan stub singkat)"
+        );
+        assert!(
+            skill.description.chars().count() <= 200,
+            "deskripsi skill {expected} melebihi 200 karakter sehingga terpotong di katalog"
         );
     }
     fs::create_dir_all(empty_dir.join("skills/debugging")).unwrap();

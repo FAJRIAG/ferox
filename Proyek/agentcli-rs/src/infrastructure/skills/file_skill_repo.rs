@@ -6,7 +6,7 @@
 //!   3. `<cwd>/.agentcli/skills/<nama>/SKILL.md` (proyek tersembunyi)
 //!   4. `~/.agents/skills/<nama>/SKILL.md` (standar global `skills.sh`)
 //!   5. `~/.config/agentcli/skills/<nama>/SKILL.md` (global agentcli)
-//!   6. 16 Built-in default skills yang tertanam langsung di dalam binary (`include_str!`).
+//!   6. 20 Built-in expert skills yang tertanam langsung di dalam binary (`include_str!`).
 
 use crate::domain::ports::SkillRepoPort;
 use crate::domain::skill::{parse_frontmatter, SkillInfo};
@@ -16,6 +16,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    (
+        "ai-agent-engineering",
+        include_str!("../../../skills/ai-agent-engineering/SKILL.md"),
+    ),
     (
         "api-design",
         include_str!("../../../skills/api-design/SKILL.md"),
@@ -35,6 +39,10 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
     (
         "codebase-scout",
         include_str!("../../../skills/codebase-scout/SKILL.md"),
+    ),
+    (
+        "concurrency-async",
+        include_str!("../../../skills/concurrency-async/SKILL.md"),
     ),
     (
         "database-sql",
@@ -59,6 +67,14 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
     (
         "long-jobs",
         include_str!("../../../skills/long-jobs/SKILL.md"),
+    ),
+    (
+        "migration-upgrade",
+        include_str!("../../../skills/migration-upgrade/SKILL.md"),
+    ),
+    (
+        "observability-sre",
+        include_str!("../../../skills/observability-sre/SKILL.md"),
     ),
     (
         "performance",
