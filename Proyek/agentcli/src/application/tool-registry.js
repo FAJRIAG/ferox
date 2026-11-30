@@ -190,6 +190,9 @@ export function createToolExecutor(adapters) {
       case 'grep':
         return adapters.fs.grep(args, { cwd });
       case 'run_bash': {
+        if (typeof args.command !== 'string' || !args.command.trim()) {
+          return 'ERROR: command must be a non-empty string';
+        }
         if (isRiskyCommand(args.command) && !(await confirm(`Run risky command?\n  $ ${args.command}`))) {
           return 'CANCELLED by user';
         }

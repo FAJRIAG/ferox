@@ -3,12 +3,27 @@
  */
 import React from 'react';
 import { render } from 'ink';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { packageRoot } from '../../infrastructure/config/paths.js';
+import { PROVIDERS } from '../../infrastructure/config/providers.js';
 import { parseCliArgs } from './args.js';
 import { createLLMClient } from './container.js';
 import { App } from '../tui/tui.mjs';
 import { runRepl } from '../repl/run-repl.js';
 
 const opts = parseCliArgs();
+
+if (opts.version) {
+  const pkg = JSON.parse(readFileSync(path.join(packageRoot(import.meta.url), 'package.json'), 'utf8'));
+  console.log(`agentcli-tui v${pkg.version}`);
+  process.exit(0);
+}
+
+if (opts.help) {
+  console.log(`usage: agentcli-tui [--provider p] [--model m] [-p "initial"] [--no-stream] [--resume [id]] [--sandbox]\nproviders: ${Object.keys(PROVIDERS).join(', ')}`);
+  process.exit(0);
+}
 
 try {
   const client = createLLMClient(opts);

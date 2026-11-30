@@ -61,9 +61,10 @@ export class AgentSession {
     this.usage.record(u, this.client.model);
   }
 
-  /** Simpan sesi bila sudah ada minimal 1 giliran user. */
-  save() {
-    if (!this.ports.sessions || !this.messages.some((m) => m.role === 'user')) return;
+  /** Simpan sesi bila sudah ada minimal 1 giliran user (atau paksa saat overwrite pasca-undo). */
+  save({ force = false } = {}) {
+    if (!this.ports.sessions) return;
+    if (!force && !this.messages.some((m) => m.role === 'user')) return;
     try {
       this.ports.sessions.save({
         id: this.id,
@@ -100,6 +101,7 @@ export class AgentSession {
     this.messages.splice(0, this.messages.length, ...restored);
     this.id = loaded.id;
     this.checkpoints?.reset(this.id);
+    this.usage.reset();
     return { ok: true, id: this.id, turns: countUserTurns(this.messages) };
   }
 
@@ -107,7 +109,7 @@ export class AgentSession {
   undo(ref = null) {
     if (!this.checkpoints) return { ok: false, reason: 'checkpoint tidak aktif' };
     const res = this.checkpoints.undo(ref, this.messages);
-    if (res.ok) this.save();
+    if (res.ok) this.save({ force: true });
     return res;
   }
 

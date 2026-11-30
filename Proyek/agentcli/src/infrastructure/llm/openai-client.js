@@ -66,40 +66,53 @@ export class LLMClient {
     const contentParts = [];
     const tcalls = [];
     let streamUsage = null;
+
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let evt;
+      try { evt = JSON.parse(payload); } catch { return; }
+      if (evt.error) {
+        throw new Error(`LLM API stream error: ${evt.error.message || JSON.stringify(evt.error)}`);
+      }
+      if (evt.usage) streamUsage = evt.usage;
+      const delta = evt.choices?.[0]?.delta ?? {};
+      const reasoning = delta.reasoning_content ?? delta.reasoning;
+      if (reasoning) {
+        onReasoningDelta?.(String(reasoning));
+      }
+      if (delta.content) {
+        contentParts.push(delta.content);
+        onDelta(delta.content);
+      }
+      for (const d of delta.tool_calls ?? []) {
+        const idx = Number.isInteger(d.index) ? d.index : tcalls.length;
+        const tc = (tcalls[idx] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
+        if (d.id) tc.id = d.id;
+        if (d.function?.name) tc.function.name += d.function.name;
+        if (d.function?.arguments) tc.function.arguments += d.function.arguments;
+        if (tc.function.name) {
+          onToolCallDelta?.({ index: idx, name: tc.function.name, argBytes: tc.function.arguments.length });
+        }
+      }
+    };
+
     for await (const chunk of res.body) {
       buf += decoder.decode(chunk, { stream: true });
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
+        processLine(buf.slice(0, nl));
         buf = buf.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let evt;
-        try { evt = JSON.parse(payload); } catch { continue; }
-        if (evt.usage) streamUsage = evt.usage;
-        const delta = evt.choices?.[0]?.delta ?? {};
-        const reasoning = delta.reasoning_content ?? delta.reasoning;
-        if (reasoning) {
-          onReasoningDelta?.(String(reasoning));
-        }
-        if (delta.content) {
-          contentParts.push(delta.content);
-          onDelta(delta.content);
-        }
-        for (const d of delta.tool_calls ?? []) {
-          const tc = (tcalls[d.index] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
-          if (d.id) tc.id = d.id;
-          if (d.function?.name) tc.function.name += d.function.name;
-          if (d.function?.arguments) tc.function.arguments += d.function.arguments;
-          if (tc.function.name) {
-            onToolCallDelta?.({ index: d.index, name: tc.function.name, argBytes: tc.function.arguments.length });
-          }
-        }
       }
     }
+    buf += decoder.decode();
+    if (buf.trim()) processLine(buf);
+
     const msg = { role: 'assistant', content: contentParts.join('') || null };
-    if (tcalls.length) msg.tool_calls = tcalls;
+    const compactCalls = tcalls.filter((tc) => tc && tc.function?.name);
+    if (compactCalls.length) msg.tool_calls = compactCalls;
     emitUsage(streamUsage, msg);
     return msg;
   }
@@ -124,7 +137,14 @@ export class LLMClient {
       if (end < 0) throw new Error(`LLM API unparseable response: ${text.slice(0, 300)}`);
       data = JSON.parse(text.slice(start, end));
     }
-    return { message: data.choices[0].message, usage: data.usage ?? null };
+    if (data?.error) {
+      throw new Error(`LLM API error: ${data.error.message || JSON.stringify(data.error)}`);
+    }
+    const message = data?.choices?.[0]?.message;
+    if (!message) {
+      throw new Error(`LLM API response missing choices: ${text.slice(0, 300)}`);
+    }
+    return { message, usage: data.usage ?? null };
   }
 
   parseChatResponse(text) {

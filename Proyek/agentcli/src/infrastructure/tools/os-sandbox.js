@@ -134,15 +134,33 @@ export function execSandboxed(command, { cwd, timeout = 60_000, maxBuffer = 1024
  */
 function runSpawned(bin, args, { cwd, env, timeout = 60_000, maxBuffer = 1024 * 1024, onOutput } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const useGroup = process.platform !== 'win32';
+    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: useGroup });
     let stdout = '';
     let stderr = '';
     let totalBytes = 0;
     let killedReason = null;
+    let killEscalation = null;
+
+    const terminate = () => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, 'SIGTERM');
+        else child.kill('SIGTERM');
+      } catch {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      }
+      killEscalation = setTimeout(() => {
+        try {
+          if (useGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch { /* ignore */ }
+      }, 1000);
+      killEscalation.unref?.();
+    };
 
     const timer = setTimeout(() => {
       killedReason = `timed out after ${Math.round(timeout / 1000)}s`;
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      terminate();
     }, timeout);
 
     const handleChunk = (isErr) => (buf) => {
@@ -151,7 +169,7 @@ function runSpawned(bin, args, { cwd, env, timeout = 60_000, maxBuffer = 1024 * 
       if (totalBytes > maxBuffer) {
         if (!killedReason) {
           killedReason = `output exceeded ${Math.round(maxBuffer / 1024)}KB`;
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+          terminate();
         }
         return;
       }
@@ -165,11 +183,13 @@ function runSpawned(bin, args, { cwd, env, timeout = 60_000, maxBuffer = 1024 * 
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       resolve(`ERROR: ${err.message}`);
     });
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       if (killedReason) {
         const body = `${stdout}${stderr}`.trim();
         resolve(`exit ${code ?? '?'} (${killedReason})${body ? `\n${body}` : ''}`);

@@ -364,7 +364,6 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
               onChange={setInput}
               onSubmit={submit}
               onCycleMode={cycleMode}
-              onExit={exitApp}
               disabled={!!pending || !!modelPicker}
             />
           </Box>

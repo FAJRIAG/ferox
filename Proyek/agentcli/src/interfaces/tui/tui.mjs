@@ -94,11 +94,14 @@ async function runTurn(session, userText, {
       });
       messages.push(msg);
       observer.onAssistantMessage?.(msg, streamedText, reasoningText);
-      if (!msg.tool_calls?.length) {
+      const validCalls = (msg.tool_calls ?? []).filter((c) => c?.function?.name);
+      if (!validCalls.length) {
         if (autoSave) session.save();
         return { converged: true, rounds: roundNo };
       }
-      for (const call of msg.tool_calls) {
+      for (let ci = 0; ci < validCalls.length; ci++) {
+        const call = validCalls[ci];
+        if (!call.id) call.id = `call_${roundNo}_${ci}`;
         const name = call.function.name;
         const args = parseToolArguments(call.function.arguments);
         const summary = summarizeToolArgs(name, args);
@@ -368,6 +371,14 @@ ${status}` : status
     const arg = text.slice("/sandbox".length).trim().toLowerCase();
     if (arg === "on" || arg === "1" || arg === "true") session.sandbox = true;
     else if (arg === "off" || arg === "0" || arg === "false") session.sandbox = false;
+    else if (arg) {
+      return {
+        handled: true,
+        action: "info",
+        tone: "warn",
+        output: `argumen tidak dikenal "${arg}" \u2014 gunakan: /sandbox on | /sandbox off`
+      };
+    }
     return {
       handled: true,
       action: "sandbox-changed",
@@ -555,6 +566,8 @@ var McpServerClient = class {
       cwd: this.cfg.cwd,
       env: { ...process.env, ...this.cfg.env },
       stdio: ["pipe", "pipe", "pipe"]
+    });
+    this.proc.stdin.on("error", () => {
     });
     this.proc.stdout.setEncoding("utf8");
     this.proc.stdout.on("data", (chunk) => this.#onData(chunk));
@@ -827,8 +840,10 @@ function isPrivateHost(hostname) {
   const h = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "");
   if (!h) return true;
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h === "0.0.0.0") return true;
-  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
-    return true;
+  if (h.includes(":")) {
+    if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+      return true;
+    }
   }
   if (/^(0x[0-9a-f]+|\d+)$/i.test(h)) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
@@ -1028,6 +1043,9 @@ function createToolExecutor(adapters) {
       case "grep":
         return adapters.fs.grep(args, { cwd });
       case "run_bash": {
+        if (typeof args.command !== "string" || !args.command.trim()) {
+          return "ERROR: command must be a non-empty string";
+        }
         if (isRiskyCommand(args.command) && !await confirm(`Run risky command?
   $ ${args.command}`)) {
           return "CANCELLED by user";
@@ -1161,9 +1179,10 @@ var AgentSession = class {
   recordUsage(u) {
     this.usage.record(u, this.client.model);
   }
-  /** Simpan sesi bila sudah ada minimal 1 giliran user. */
-  save() {
-    if (!this.ports.sessions || !this.messages.some((m) => m.role === "user")) return;
+  /** Simpan sesi bila sudah ada minimal 1 giliran user (atau paksa saat overwrite pasca-undo). */
+  save({ force = false } = {}) {
+    if (!this.ports.sessions) return;
+    if (!force && !this.messages.some((m) => m.role === "user")) return;
     try {
       this.ports.sessions.save({
         id: this.id,
@@ -1198,13 +1217,14 @@ var AgentSession = class {
     this.messages.splice(0, this.messages.length, ...restored);
     this.id = loaded.id;
     this.checkpoints?.reset(this.id);
+    this.usage.reset();
     return { ok: true, id: this.id, turns: countUserTurns(this.messages) };
   }
   /** Kembalikan file & percakapan ke sebelum checkpoint. */
   undo(ref = null) {
     if (!this.checkpoints) return { ok: false, reason: "checkpoint tidak aktif" };
     const res = this.checkpoints.undo(ref, this.messages);
-    if (res.ok) this.save();
+    if (res.ok) this.save({ force: true });
     return res;
   }
   /** Padatkan riwayat percakapan lama lewat LLM. */
@@ -1525,7 +1545,7 @@ function loadProjectContext(cwd) {
 }
 
 // src/infrastructure/tools/fs-tools.js
-import { readFileSync as readFileSync6, writeFileSync as writeFileSync3, statSync as statSync3, readdirSync as readdirSync3 } from "node:fs";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync6, writeFileSync as writeFileSync3, statSync as statSync3, readdirSync as readdirSync3 } from "node:fs";
 import path7 from "node:path";
 
 // src/domain/policy/diff.js
@@ -1605,12 +1625,16 @@ function walkFiles(root, maxFiles = 5e3) {
   return out;
 }
 function readFileTool(args, { cwd }) {
+  if (typeof args.path !== "string" || !args.path.trim()) return "ERROR: path is required";
   const p = path7.resolve(cwd, args.path);
   const stat = statSync3(p);
+  if (stat.isDirectory()) return `ERROR: "${args.path}" is a directory, use list_dir instead`;
   if (stat.size > 256 * 1024) return `[file too large: ${stat.size} bytes]`;
   return readFileSync6(p, "utf8");
 }
 async function writeFileTool(args, { cwd, confirm, onBeforeWrite }) {
+  if (typeof args.path !== "string" || !args.path.trim()) return "ERROR: path is required";
+  if (typeof args.content !== "string") return "ERROR: content must be a string";
   const p = path7.resolve(cwd, args.path);
   let old = null;
   try {
@@ -1624,10 +1648,14 @@ async function writeFileTool(args, { cwd, confirm, onBeforeWrite }) {
 ${diff}`)) return "CANCELLED by user";
   }
   onBeforeWrite?.(p);
+  mkdirSync3(path7.dirname(p), { recursive: true });
   writeFileSync3(p, args.content);
   return `wrote ${args.path} (${args.content.length} bytes)`;
 }
 async function editFileTool(args, { cwd, confirm, onBeforeWrite }) {
+  if (typeof args.path !== "string" || !args.path.trim()) return "ERROR: path is required";
+  if (typeof args.old_string !== "string" || !args.old_string) return "ERROR: old_string must be a non-empty string";
+  if (typeof args.new_string !== "string") return "ERROR: new_string must be a string";
   const p = path7.resolve(cwd, args.path);
   const src = readFileSync6(p, "utf8");
   const count = src.split(args.old_string).length - 1;
@@ -1637,7 +1665,7 @@ async function editFileTool(args, { cwd, confirm, onBeforeWrite }) {
   if (count > 1 && !args.replace_all) {
     return `ERROR: old_string occurs ${count} times in ${args.path}. Add surrounding context to make it unique, or set replace_all=true.`;
   }
-  const next = args.replace_all && count > 1 ? src.replaceAll(args.old_string, args.new_string) : src.replace(args.old_string, args.new_string);
+  const next = args.replace_all && count > 1 ? src.replaceAll(args.old_string, () => args.new_string) : src.replace(args.old_string, () => args.new_string);
   const diff = diffText(src, next) ?? `(${src.split("\n").length} \u2192 ${next.split("\n").length} lines, too large for diff preview)`;
   if (!await confirm(`Edit ${args.path}?
 ${diff}`)) return "CANCELLED by user";
@@ -1646,13 +1674,15 @@ ${diff}`)) return "CANCELLED by user";
   return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
 }
 function listDirTool(args, { cwd }) {
-  const p = path7.resolve(cwd, args.path);
+  const p = path7.resolve(cwd, args.path || ".");
   const entries = readdirSync3(p, { withFileTypes: true });
   return entries.slice(0, 200).map((e) => `${e.isDirectory() ? "d" : "-"} ${e.name}`).join("\n") || "(empty)";
 }
 function globTool(args, { cwd }) {
+  if (typeof args.pattern !== "string" || !args.pattern.trim()) return "ERROR: pattern is required";
   const base = path7.resolve(cwd, args.path ?? ".");
-  const re = globToRegex(args.pattern);
+  const pat = args.pattern.replace(/^\.\//, "");
+  const re = globToRegex(pat);
   const hits = walkFiles(base).filter((f) => re.test(f));
   if (!hits.length) return "(no matches)";
   const shown = hits.slice(0, 200);
@@ -1660,17 +1690,19 @@ function globTool(args, { cwd }) {
 (...${hits.length - shown.length} more)` : "");
 }
 function grepTool(args, { cwd }) {
+  if (typeof args.pattern !== "string" || !args.pattern) return "ERROR: pattern is required";
   const target = path7.resolve(cwd, args.path ?? ".");
   const re = new RegExp(args.pattern);
   const stat = statSync3(target);
-  const files = stat.isFile() ? [target] : walkFiles(target);
+  const isSingleFile = stat.isFile();
+  const files = isSingleFile ? [path7.relative(cwd, target) || path7.basename(target)] : walkFiles(target);
   const nameRe = args.include ? globToRegex(args.include) : null;
   const lines = [];
   for (const f of files) {
     if (nameRe && !nameRe.test(path7.basename(f))) continue;
     let content;
     try {
-      content = readFileSync6(path7.resolve(target, f), "utf8");
+      content = readFileSync6(isSingleFile ? target : path7.resolve(target, f), "utf8");
     } catch {
       continue;
     }
@@ -1752,6 +1784,33 @@ function parseDuckDuckGoHtml(html, maxResults = 5) {
 // src/infrastructure/tools/web-client.js
 var USER_AGENT = "agentcli/0.1 (+https://github.com/agentcli)";
 var MAX_REDIRECTS = 5;
+var MAX_RAW_BYTES = 2 * 1024 * 1024;
+async function readTextLimited(res, maxBytes = MAX_RAW_BYTES) {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let out = "";
+  let seen = 0;
+  try {
+    for (; ; ) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += value.byteLength;
+      if (seen > maxBytes) {
+        const keep = value.byteLength - (seen - maxBytes);
+        if (keep > 0) out += decoder.decode(value.subarray(0, keep), { stream: true });
+        await reader.cancel().catch(() => {
+        });
+        break;
+      }
+      out += decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    reader.releaseLock();
+  }
+}
 async function safeFetch(rawUrl, { timeoutMs = 15e3, allowPrivate = false, headers = {} } = {}) {
   let current = validateUrl(rawUrl, { allowPrivate });
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -1763,6 +1822,8 @@ async function safeFetch(rawUrl, { timeoutMs = 15e3, allowPrivate = false, heade
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       if (!loc) return { res, finalUrl: current.href };
+      await res.body?.cancel?.().catch(() => {
+      });
       current = validateUrl(new URL(loc, current).href, { allowPrivate });
       continue;
     }
@@ -1776,11 +1837,19 @@ async function webFetch(url, { maxChars = 2e4, timeoutMs = 15e3, allowPrivate = 
     allowPrivate,
     headers: { accept: "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1" }
   });
-  if (!res.ok) return `ERROR: HTTP ${res.status} ${res.statusText} (${finalUrl})`;
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {
+    });
+    return `ERROR: HTTP ${res.status} ${res.statusText} (${finalUrl})`;
+  }
   const ct = (res.headers.get("content-type") ?? "").toLowerCase();
   const isText = !ct || ct.startsWith("text/") || ct.includes("json") || ct.includes("xml") || ct.includes("javascript");
-  if (!isText) return `ERROR: Unsupported binary content-type "${ct}" at ${finalUrl}`;
-  const raw = await res.text();
+  if (!isText) {
+    await res.body?.cancel?.().catch(() => {
+    });
+    return `ERROR: Unsupported binary content-type "${ct}" at ${finalUrl}`;
+  }
+  const raw = await readTextLimited(res);
   let title = "";
   let body = raw;
   if (ct.includes("html") || /^\s*<!doctype\s+html/i.test(raw) || /^\s*<html\b/i.test(raw)) {
@@ -1845,7 +1914,7 @@ async function webSearch(query, {
 
 // src/infrastructure/tools/os-sandbox.js
 import { execSync, execFileSync, spawn as spawn2, spawnSync } from "node:child_process";
-import { existsSync as existsSync3, mkdirSync as mkdirSync3, realpathSync } from "node:fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync4, realpathSync } from "node:fs";
 import os2 from "node:os";
 import path8 from "node:path";
 var cachedBackend = null;
@@ -1882,7 +1951,7 @@ function safeRealpath(p) {
 }
 function sandboxTmpDir() {
   const dir = path8.join(safeRealpath(os2.tmpdir()), "agentcli-sandbox-tmp");
-  mkdirSync3(dir, { recursive: true });
+  mkdirSync4(dir, { recursive: true });
   return safeRealpath(dir);
 }
 function buildSeatbeltProfile(cwd, tmpDir) {
@@ -1909,17 +1978,35 @@ function buildSeatbeltProfile(cwd, tmpDir) {
 }
 function runSpawned(bin, args, { cwd, env, timeout = 6e4, maxBuffer = 1024 * 1024, onOutput } = {}) {
   return new Promise((resolve) => {
-    const child = spawn2(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const useGroup = process.platform !== "win32";
+    const child = spawn2(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: useGroup });
     let stdout = "";
     let stderr = "";
     let totalBytes = 0;
     let killedReason = null;
+    let killEscalation = null;
+    const terminate = () => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, "SIGTERM");
+        else child.kill("SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+      }
+      killEscalation = setTimeout(() => {
+        try {
+          if (useGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+        }
+      }, 1e3);
+      killEscalation.unref?.();
+    };
     const timer = setTimeout(() => {
       killedReason = `timed out after ${Math.round(timeout / 1e3)}s`;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-      }
+      terminate();
     }, timeout);
     const handleChunk = (isErr) => (buf) => {
       const text = buf.toString("utf8");
@@ -1927,10 +2014,7 @@ function runSpawned(bin, args, { cwd, env, timeout = 6e4, maxBuffer = 1024 * 102
       if (totalBytes > maxBuffer) {
         if (!killedReason) {
           killedReason = `output exceeded ${Math.round(maxBuffer / 1024)}KB`;
-          try {
-            child.kill("SIGTERM");
-          } catch {
-          }
+          terminate();
         }
         return;
       }
@@ -1942,10 +2026,12 @@ function runSpawned(bin, args, { cwd, env, timeout = 6e4, maxBuffer = 1024 * 102
     child.stderr.on("data", handleChunk(true));
     child.on("error", (err) => {
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       resolve(`ERROR: ${err.message}`);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       if (killedReason) {
         const body = `${stdout}${stderr}`.trim();
         resolve(`exit ${code ?? "?"} (${killedReason})${body ? `
@@ -2153,12 +2239,13 @@ function ToolBlock({ name, args, result, error, durationMs }) {
   const dur = durationMs != null ? ` (${formatDuration(durationMs)})` : "";
   return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", marginBottom: 1, paddingLeft: 2 }, /* @__PURE__ */ React.createElement(Text, { color }, label, " ", /* @__PURE__ */ React.createElement(Text, { dimColor: true }, summary, dur)), result != null && /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: "gray", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, String(result).split("\n").slice(0, 8).join("\n"))));
 }
-function TextInput({ value, onChange, onSubmit, onCycleMode, onExit, disabled }) {
+function TextInput({ value, onChange, onSubmit, onCycleMode, disabled }) {
   useInput((data, key) => {
-    if (key.ctrl && data === "c") {
-      onExit();
+    if (key.ctrl && data === "u") {
+      onChange("");
       return;
     }
+    if (key.ctrl || key.meta) return;
     if (key.tab) {
       onCycleMode();
       return;
@@ -2493,7 +2580,6 @@ ketik manual: /model <model-id>` });
       onChange: setInput,
       onSubmit: submit,
       onCycleMode: cycleMode,
-      onExit: exitApp,
       disabled: !!pending || !!modelPicker
     }
   )), /* @__PURE__ */ React2.createElement(Box2, { justifyContent: "space-between" }, /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, "? /help \xB7 /quit atau Ctrl+C keluar"), /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, /* @__PURE__ */ React2.createElement(Text2, { color: mode === "auto" ? "green" : "yellow" }, mode), sandbox ? /* @__PURE__ */ React2.createElement(Text2, { color: "cyan" }, " \xB7 sandbox") : null, " \xB7 ", shortModel(modelName), " \xB7 ", sessionRef.current.usage.formatFooter(sessionRef.current.messages), usageTick < 0 ? "" : "")))));

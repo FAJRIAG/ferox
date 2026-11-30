@@ -65,6 +65,7 @@ export class McpServerClient {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    this.proc.stdin.on('error', () => { /* hindari uncaught EPIPE saat server mati di tengah write */ });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => this.#onData(chunk));
     this.proc.stderr.setEncoding('utf8');

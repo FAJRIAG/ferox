@@ -148,11 +148,11 @@ export async function runRepl(client, cwd, { noStream = false, resume = null, sa
               }
               process.stdout.write(dim(chunk));
             },
-            onToolCallDelta({ index, name }) {
-              const key = `${index}:${name}`;
-              if (!announcedTools.has(key)) {
+            onToolCallDelta({ index, name, argBytes }) {
+              // Tunggu sampai argBytes > 0 agar nama tool yang datang terpecah antar chunk SSE sudah lengkap.
+              if (argBytes > 0 && !announcedTools.has(index)) {
                 if (showedThinking) { process.stdout.write('\n'); showedThinking = false; }
-                announcedTools.add(key);
+                announcedTools.add(index);
                 console.log(dim(`  … menyiapkan tool: ${name}`));
               }
             },

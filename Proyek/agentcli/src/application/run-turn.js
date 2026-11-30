@@ -77,12 +77,15 @@ export async function runTurn(session, userText, {
       messages.push(msg);
       observer.onAssistantMessage?.(msg, streamedText, reasoningText);
 
-      if (!msg.tool_calls?.length) {
+      const validCalls = (msg.tool_calls ?? []).filter((c) => c?.function?.name);
+      if (!validCalls.length) {
         if (autoSave) session.save();
         return { converged: true, rounds: roundNo };
       }
 
-      for (const call of msg.tool_calls) {
+      for (let ci = 0; ci < validCalls.length; ci++) {
+        const call = validCalls[ci];
+        if (!call.id) call.id = `call_${roundNo}_${ci}`;
         const name = call.function.name;
         const args = parseToolArguments(call.function.arguments);
         const summary = summarizeToolArgs(name, args);

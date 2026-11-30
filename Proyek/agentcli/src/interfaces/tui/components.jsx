@@ -186,10 +186,11 @@ export function ToolBlock({ name, args, result, error, durationMs }) {
   );
 }
 
-/** Input satu baris berbasis `useInput` (menangani chunk paste/PTY `teks\r`). */
-export function TextInput({ value, onChange, onSubmit, onCycleMode, onExit, disabled }) {
+/** Input satu baris berbasis `useInput` (menangani chunk paste/PTY `teks\r` & Ctrl+U). */
+export function TextInput({ value, onChange, onSubmit, onCycleMode, disabled }) {
   useInput((data, key) => {
-    if (key.ctrl && data === 'c') { onExit(); return; }
+    if (key.ctrl && data === 'u') { onChange(''); return; }
+    if (key.ctrl || key.meta) return; // Ctrl+C / Ctrl+D ditangani handler global App; cegah huruf nyasar masuk input
     if (key.tab) { onCycleMode(); return; }
     if (key.return) { onSubmit(value); return; }
     if (key.backspace || key.delete) { onChange(value.slice(0, -1)); return; }

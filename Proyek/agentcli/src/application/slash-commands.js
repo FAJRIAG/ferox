@@ -123,6 +123,14 @@ export async function dispatchSlashCommand(session, rawInput, {
     const arg = text.slice('/sandbox'.length).trim().toLowerCase();
     if (arg === 'on' || arg === '1' || arg === 'true') session.sandbox = true;
     else if (arg === 'off' || arg === '0' || arg === 'false') session.sandbox = false;
+    else if (arg) {
+      return {
+        handled: true,
+        action: 'info',
+        tone: 'warn',
+        output: `argumen tidak dikenal "${arg}" — gunakan: /sandbox on | /sandbox off`,
+      };
+    }
     return {
       handled: true,
       action: 'sandbox-changed',
