@@ -492,4 +492,4 @@ node Tester/test_ferox_parity.mjs
 
 ## Lisensi
 
-[MIT](Proyek/ferox/Cargo.toml)
+[MIT License](LICENSE) — Copyright © 2026 **Fajri Abdurahmah Ghurri (FAJRIAG)**.
