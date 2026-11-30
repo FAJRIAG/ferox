@@ -22,6 +22,7 @@ use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
     render_ui, ActivityState, DashboardMeta, ModelPickerState, SlashPopupSnapshot, UiSnapshot,
 };
+use crate::interfaces::{build_exit_summary, print_exit_session_summary};
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -128,9 +129,10 @@ pub async fn run_tui(
     }
 
     let mut meta = collect_meta(&session);
+    let mut exit_summary = build_exit_summary(&session);
     let mut footer_usage = session.usage.format_footer(&session.messages);
 
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -312,6 +314,7 @@ pub async fn run_tui(
                             footer_usage = session.usage.format_footer(&session.messages);
                             current_sandbox = session.sandbox;
                             meta = collect_meta(&session);
+                            exit_summary = build_exit_summary(&session);
                             session_slot = Some(session);
                             if let Some(err) = error {
                                 blocks.push(RenderBlock::Assistant {
@@ -328,6 +331,7 @@ pub async fn run_tui(
                             current_sandbox = session.sandbox;
                             footer_usage = session.usage.format_footer(&session.messages);
                             meta = collect_meta(&session);
+                            exit_summary = build_exit_summary(&session);
                             match action {
                                 SlashAction::Exit => {
                                     session_slot = Some(session);
@@ -677,8 +681,18 @@ pub async fn run_tui(
         handle.abort();
     }
     if let Some(mut sess) = session_slot.take() {
+        let turns = sess.messages.iter().filter(|m| m.role == "user").count();
+        if turns > 0 {
+            sess.save(true);
+        }
+        exit_summary = build_exit_summary(&sess);
         sess.close();
     }
+    // Keluar dari alternate screen & raw mode terlebih dahulu agar ringkasan sesi
+    // tetap tampil rapi di terminal utama setelah /q atau Ctrl+C.
+    drop(terminal);
+    drop(guard);
+    print_exit_session_summary(&exit_summary, false);
     Ok(())
 }
 

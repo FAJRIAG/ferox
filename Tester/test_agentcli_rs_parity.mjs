@@ -166,6 +166,7 @@ rl.on('line', (line) => {
     assert.match(replRs.stdout, /konteks dipadatkan:/);
     assert.match(replRs.stdout, /mcp__calc__add/);
     assert.match(replRs.stdout, /sandbox run_bash: AKTIF/);
+    assert.match(replRs.stdout, /Lanjutkan sesi\s*:\s*.*agentcli --repl --resume \S+/, 'Keluar REPL (/q) harus menampilkan perintah --resume sesi');
 
     // 6a. Cross-language interop (Rust → Node): sesi yang disimpan Rust dibaca & dilanjutkan oleh Node.js!
     const replNode = await runChild('node', [NODE_BIN, ...baseArgs, '--no-stream', '--repl', '--resume'], {
@@ -210,6 +211,8 @@ rl.on('line', (line) => {
     assert.match(ptyPlain, /\/checkpoints/, 'Output /help yang dipilih dari popup /he harus tampil');
     assert.match(ptyPlain, /Menyiapkan konteks|Menulis jawaban/, 'Live ActivityPanel harus tampil di PTY');
     assert.match(ptyPlain, /echo\(\d+\):\s+halo-pty/, 'Jawaban streaming di TUI ratatui harus tampil');
+    assert.match(ptyPlain, /Sesi tersimpan/, 'Saat /q di TUI, info sesi tersimpan harus tampil di terminal utama');
+    assert.match(ptyPlain, /agentcli --resume \d{8}-\d{6}-[a-z0-9]+/, 'Saat /q di TUI, perintah agentcli --resume <id> harus tampil');
 
     // 7b. Real PTY TUI exit via Ctrl+C (0x03)
     const ptyCtrlC = await runChild(

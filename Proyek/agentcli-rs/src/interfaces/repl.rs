@@ -6,6 +6,7 @@ use crate::application::run_turn::run_turn;
 use crate::application::slash_commands::{dispatch_slash_command, SlashAction, Surface, Tone};
 use crate::domain::ports::{LlmPort, TurnEvent};
 use crate::interfaces::cli::container::create_agent_session;
+use crate::interfaces::{build_exit_summary, print_exit_session_summary};
 use anyhow::Result;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -346,6 +347,12 @@ pub async fn run_repl(
         }
     }
 
+    let turns = session.messages.iter().filter(|m| m.role == "user").count();
+    if turns > 0 {
+        session.save(true);
+    }
+    let exit_summary = build_exit_summary(&session);
     session.close();
+    print_exit_session_summary(&exit_summary, true);
     Ok(())
 }
