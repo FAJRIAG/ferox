@@ -29,12 +29,11 @@ const MAX_MODEL_LIST = 30;
 import readline from 'node:readline/promises';
 import { LLMClient } from './llm.js';
 import { TOOL_DEFS, executeTool } from './tools.js';
+import { buildSystem } from './prompt.js';
 
-/** System prompt: membatasi perilaku agent — jawab singkat & konkret,
- *  pakai tool untuk verifikasi jangan menebak, perubahan seminimal mungkin. */
-const SYSTEM = `You are a CLI coding agent working in the user's project directory.
-Be terse and concrete. Use tools to read files, list directories, and run commands
-instead of guessing. Prefer the smallest correct change. Summarize what you did.`;
+/** System prompt: perilaku akar agent + project context (AGENTS.md dsb).
+ *  Sumber tunggal ada di prompt.js — dipakai bersama TUI. */
+const SYSTEM = buildSystem(process.cwd());
 
 /**
  * Batas maksimum ronde tool loop.
@@ -83,6 +82,31 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
     if (input === '/model' || input.startsWith('/model ')) {
       await handleModelCommand(client, rl, input.slice('/model'.length).trim());
       continue;
+    }
+    if (input === '/help') {
+      console.log([
+        'perintah:',
+        '  /help            tampilkan bantuan ini',
+        '  /model [f|ID]    daftar/pilih/ganti model (mis. /model gpt)',
+        '  /clear           reset riwayat percakapan',
+        '  /exit            keluar',
+        'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash',
+        'project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis',
+      ].join('\n'));
+      continue;
+    }
+    if (input === '/clear') {
+      // Reset ke system prompt awal (rebuild: project context bisa berubah
+      // sejak sesi dimulai — user mungkin baru menambah/mengedit AGENTS.md).
+      messages.length = 0;
+      messages.push({ role: 'system', content: buildSystem(cwd) });
+      console.log(dim('konteks di-reset'));
+      continue;
+    }
+    if (input === '/exit' || input === '/quit') {
+      // process.exit langsung: menghindari warning "unsettled top-level await"
+      // dari top-level await di main.js saat loop readline di-close manual.
+      process.exit(0);
     }
 
     messages.push({ role: 'user', content: input });
