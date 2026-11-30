@@ -1,37 +1,17 @@
 /**
- * Checkpointing & undo (`/checkpoints`, `/undo [no]`).
+ * Infrastructure Persistence — penyimpanan snapshot checkpoint file per sesi.
  *
- * Setiap kali tool `write_file` atau `edit_file` akan menulis ke disk, kondisi
- * asli file di-snapshot sekali per giliran (turn). Kalau hasil edit tidak sesuai,
- * `/undo` mengembalikan semua file yang berubah pada giliran tersebut (file baru
- * dihapus, file lama dipulihkan persis) dan memundurkan riwayat percakapan.
- *
- * Disimpan di ~/.config/agentcli/checkpoints/<sessionId>.json agar tetap
- * bertahan saat sesi di-`/resume`.
+ * Mengimplementasikan `CheckpointStorePort` dari `domain/ports.js`.
  */
 import { mkdirSync, readFileSync, writeFileSync, statSync, unlinkSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { configDir } from './config.js';
+import { checkpointsDir } from '../config/paths.js';
+import { validateSessionId } from '../../domain/conversation/session.js';
 
 const MAX_CHECKPOINTS = 30;
 const MAX_SNAPSHOT_BYTES = 512 * 1024;
 
-function checkpointsDir() {
-  return path.join(configDir(), 'checkpoints');
-}
-
-function safeId(id) {
-  const clean = String(id ?? '').trim();
-  if (!clean || clean === '.' || clean === '..' || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
-    throw new Error(`Invalid checkpoint session id: ${id}`);
-  }
-  return clean;
-}
-
 export class CheckpointStore {
-  /**
-   * @param {string} sessionId
-   */
   constructor(sessionId) {
     this.items = [];
     this.draft = null;
@@ -39,14 +19,8 @@ export class CheckpointStore {
     this.reset(sessionId);
   }
 
-  /**
-   * Pindah ke sessionId baru (mis. saat `/clear` atau `/resume`) dan muat
-   * checkpoint milik sesi tersebut bila ada di disk.
-   *
-   * @param {string} sessionId
-   */
   reset(sessionId) {
-    this.sessionId = safeId(sessionId);
+    this.sessionId = validateSessionId(sessionId);
     this.draft = null;
     this.items = this.#load();
   }
@@ -71,12 +45,6 @@ export class CheckpointStore {
     } catch { /* non-fatal */ }
   }
 
-  /**
-   * Mulai rekaman turn baru sebelum pesan user dikirim ke model.
-   *
-   * @param {string} label       - teks permintaan user
-   * @param {number} convoLength - panjang array messages sebelum turn ini dimulai
-   */
   beginTurn(label, convoLength) {
     this.draft = {
       id: Date.now(),
@@ -87,13 +55,6 @@ export class CheckpointStore {
     };
   }
 
-  /**
-   * Snapshot satu file sebelum dimodifikasi.
-   * Hanya merekam kondisi PERTAMA dalam satu turn agar beberapa edit beruntun
-   * tetap kembali ke kondisi awal sebelum turn.
-   *
-   * @param {string} absPath - path absolut file target
-   */
   captureFile(absPath) {
     if (!this.draft) return;
     const p = path.resolve(absPath);
@@ -110,11 +71,6 @@ export class CheckpointStore {
     }
   }
 
-  /**
-   * Simpan draft turn ke daftar checkpoint bila ada minimal satu file yang berubah.
-   *
-   * @returns {object|null} checkpoint tersimpan, atau null bila turn tidak mengubah file
-   */
   commitTurn() {
     const d = this.draft;
     this.draft = null;
@@ -127,19 +83,10 @@ export class CheckpointStore {
     return d;
   }
 
-  /** @returns {Array<object>} */
   list() {
     return this.items;
   }
 
-  /**
-   * Kembalikan perubahan file dari checkpoint terakhir atau dari checkpoint bernomor `ref`
-   * (1-based) secara berurutan mundur (cascade), sekaligus mundurkan `messages` jika diberikan.
-   *
-   * @param {string|number|null} [ref]  - nomor 1-based (null = checkpoint terakhir)
-   * @param {Array<object>|null} [messages] - array percakapan yang ikut dimundurkan
-   * @returns {{ok: boolean, reason?: string, undoneCount?: number, restored?: string[], deleted?: string[], skipped?: string[], label?: string}}
-   */
   undo(ref = null, messages = null) {
     if (!this.items.length) {
       return { ok: false, reason: 'belum ada checkpoint untuk di-undo' };
@@ -158,7 +105,6 @@ export class CheckpointStore {
     const deleted = new Set();
     const skipped = new Set();
 
-    // Proses mundur dari terbaru ke targetIdx supaya kondisi file konsisten.
     for (let i = toUndo.length - 1; i >= 0; i--) {
       const cp = toUndo[i];
       for (const [filePath, snap] of Object.entries(cp.files)) {
@@ -199,12 +145,6 @@ export class CheckpointStore {
     };
   }
 
-  /**
-   * Format daftar checkpoint untuk perintah `/checkpoints`.
-   *
-   * @param {string} cwd
-   * @returns {string}
-   */
   formatList(cwd) {
     if (!this.items.length) return 'belum ada checkpoint pada sesi ini';
     return this.items.map((cp, i) => {
@@ -215,13 +155,6 @@ export class CheckpointStore {
   }
 }
 
-/**
- * Format hasil undo menjadi teks yang enak dibaca di REPL & TUI.
- *
- * @param {ReturnType<CheckpointStore['undo']>} res
- * @param {string} cwd
- * @returns {string}
- */
 export function formatUndoResult(res, cwd) {
   if (!res.ok) return res.reason;
   const rel = (p) => path.relative(cwd, p) || p;

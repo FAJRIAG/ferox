@@ -1,38 +1,19 @@
 /**
- * Klien MCP (Model Context Protocol) berbasis stdio JSON-RPC 2.0 zero-dependency.
+ * Infrastructure MCP Gateway — klien stdio JSON-RPC 2.0 zero-dependency.
  *
- * Sumber konfigurasi (proyek menimpa global untuk nama server yang sama):
- *   1. ~/.config/agentcli/mcp.json      (global, menghormati AGENTCLI_HOME)
- *   2. <cwd>/.agentcli/mcp.json         (proyek)
- *
- * Format konfigurasi (kompatibel Claude / Cursor / Gemini CLI):
- *   {
- *     "mcpServers": {
- *       "nama": { "command": "node", "args": ["server.js"], "env": { ... } }
- *     }
- *   }
- *
- * Semua tool dari server MCP diekspos ke LLM sebagai `mcp__<server>__<tool>`
- * agar tidak pernah bertabrakan dengan tool bawaan agentcli.
+ * Mengimplementasikan `McpGatewayPort` dari `domain/ports.js`.
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { configDir } from './config.js';
+import { configDir } from '../config/paths.js';
 
 const REQUEST_TIMEOUT_MS = 20_000;
 
-/** Sanitasi segmen nama fungsi agar valid untuk OpenAI tool calling (`[a-zA-Z0-9_-]`). */
 function sanitizeName(s) {
   return String(s ?? '').replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
-/**
- * Baca & gabungkan konfigurasi MCP global dan proyek.
- *
- * @param {string} cwd
- * @returns {{servers: Record<string, {command: string, args?: string[], env?: object, cwd?: string, source: string}>, sources: string[]}}
- */
 export function loadMcpConfig(cwd) {
   const candidates = [
     path.join(configDir(), 'mcp.json'),
@@ -45,7 +26,7 @@ export function loadMcpConfig(cwd) {
     try {
       parsed = JSON.parse(readFileSync(file, 'utf8'));
     } catch {
-      continue; // file tidak ada atau bukan JSON valid
+      continue;
     }
     const map = parsed?.mcpServers;
     if (!map || typeof map !== 'object') continue;
@@ -64,9 +45,6 @@ export function loadMcpConfig(cwd) {
   return { servers, sources };
 }
 
-/**
- * Satu koneksi klien MCP melalui stdio (newline-delimited JSON-RPC 2.0).
- */
 export class McpServerClient {
   constructor(name, cfg) {
     this.name = name;
@@ -80,7 +58,6 @@ export class McpServerClient {
     this.closed = false;
   }
 
-  /** Mulai child process, handshake initialize, dan ambil daftar tool. */
   async connect() {
     this.proc = spawn(this.cfg.command, this.cfg.args, {
       cwd: this.cfg.cwd,
@@ -130,8 +107,8 @@ export class McpServerClient {
       this.buf = this.buf.slice(nl + 1);
       if (!line) continue;
       let msg;
-      try { msg = JSON.parse(line); } catch { continue; } // abaikan noise log non-JSON
-      if (msg.id == null) continue; // notifikasi server
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id == null) continue;
       const entry = this.pending.get(msg.id);
       if (!entry) continue;
       this.pending.delete(msg.id);
@@ -144,7 +121,6 @@ export class McpServerClient {
     }
   }
 
-  /** Kirim JSON-RPC request dan tunggu balasannya. */
   request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
     if (!this.proc || this.closed) {
       return Promise.reject(new Error(`MCP server "${this.name}" is not connected`));
@@ -167,7 +143,6 @@ export class McpServerClient {
     });
   }
 
-  /** Kirim JSON-RPC notification (tanpa id & tanpa menunggu respons). */
   notify(method, params) {
     if (!this.proc || this.closed) return;
     try {
@@ -175,7 +150,6 @@ export class McpServerClient {
     } catch { /* ignore */ }
   }
 
-  /** Panggil satu tool MCP dan konversi blok content menjadi string. */
   async callTool(toolName, args) {
     const res = await this.request('tools/call', { name: toolName, arguments: args ?? {} });
     const parts = [];
@@ -188,7 +162,6 @@ export class McpServerClient {
     return res?.isError ? `ERROR: ${text}` : text;
   }
 
-  /** Tutup child process secara bersih. */
   close() {
     this.closed = true;
     for (const [, p] of this.pending) {
@@ -204,9 +177,6 @@ export class McpServerClient {
   }
 }
 
-/**
- * Pengelola semua server MCP yang aktif untuk satu sesi agentcli.
- */
 export class McpManager {
   constructor(cwd) {
     this.cwd = cwd;
@@ -216,20 +186,12 @@ export class McpManager {
     this.sources = [];
   }
 
-  /**
-   * Buat manager dan langsung hubungkan semua server dari mcp.json (jika ada).
-   * Bila tidak ada mcp.json, tidak ada proses apa pun yang di-spawn.
-   *
-   * @param {string} cwd
-   * @returns {Promise<McpManager>}
-   */
   static async create(cwd) {
     const mgr = new McpManager(cwd);
     await mgr.reload();
     return mgr;
   }
 
-  /** Muat ulang konfigurasi dan hubungkan ulang seluruh server MCP. */
   async reload() {
     this.closeAll();
     const { servers, sources } = loadMcpConfig(this.cwd);
@@ -256,7 +218,6 @@ export class McpManager {
     }));
   }
 
-  /** Definisi tool format OpenAI siap digabung dengan TOOL_DEFS. */
   toolDefs() {
     const defs = [];
     for (const [qualified, entry] of this.toolMap) {
@@ -275,19 +236,16 @@ export class McpManager {
     return defs;
   }
 
-  /** @param {string} name */
   isMcpTool(name) {
     return this.toolMap.has(name);
   }
 
-  /** Eksekusi satu MCP tool berdasarkan nama ter-kualifikasi `mcp__<server>__<tool>`. */
   async callTool(name, args) {
     const entry = this.toolMap.get(name);
     if (!entry) return `ERROR: unknown MCP tool "${name}"`;
     return await entry.client.callTool(entry.toolName, args);
   }
 
-  /** Format status untuk perintah `/mcp`. */
   formatStatus() {
     if (!this.serverStates.length) {
       return [
@@ -308,7 +266,6 @@ export class McpManager {
     return lines.join('\n');
   }
 
-  /** Matikan semua child process server MCP. */
   closeAll() {
     for (const client of this.clients.values()) client.close();
     this.clients.clear();

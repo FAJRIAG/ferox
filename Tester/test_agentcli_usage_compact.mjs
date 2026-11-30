@@ -12,8 +12,9 @@ import { EventEmitter } from 'node:events';
 const tmp = mkdtempSync(path.join(tmpdir(), 'agentcli-usage-'));
 process.env.AGENTCLI_HOME = tmp;
 
-const { UsageTracker, compactMessages, estimateCost } = await import('../Proyek/agentcli/src/usage.js');
-const { LLMClient } = await import('../Proyek/agentcli/src/llm.js');
+const { UsageTracker, estimateCost } = await import('../Proyek/agentcli/src/domain/conversation/usage.js');
+const { compactMessages } = await import('../Proyek/agentcli/src/application/compact-history.js');
+const { LLMClient } = await import('../Proyek/agentcli/src/infrastructure/llm/openai-client.js');
 
 function runChild(cmd, args, { input, env }) {
   return new Promise((resolve) => {
@@ -154,7 +155,7 @@ try {
   const NM = new URL('../Proyek/agentcli/node_modules/', import.meta.url);
   const React = (await import(new URL('react/index.js', NM).href)).default;
   const { render } = await import(new URL('ink/build/index.js', NM).href);
-  const { App } = await import('../Proyek/agentcli/src/tui.mjs');
+  const { App } = await import('../Proyek/agentcli/src/interfaces/tui/tui.mjs');
 
   class FakeStdin extends EventEmitter {
     isTTY = true; #buf = [];

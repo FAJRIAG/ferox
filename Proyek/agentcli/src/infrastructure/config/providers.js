@@ -1,14 +1,5 @@
 /**
- * Registri preset provider.
- *
- * Cara implementasi "universal": semua provider dinormalisasi ke protokol
- * /chat/completions kompatibel OpenAI, tiap provider hanya perlu mendeklarasikan
- * tiga field:
- *   - baseURL      alamat dasar API
- *   - envKey       nama environment variable API key (layanan lokal = null, artinya tidak butuh key)
- *   - defaultModel model default di provider tersebut
- *
- * Menambah provider = menambah satu entri di objek ini, tanpa perubahan kode.
+ * Infrastructure Config — registri preset provider kompatibel OpenAI.
  */
 export const PROVIDERS = {
   openai: {
@@ -20,7 +11,6 @@ export const PROVIDERS = {
     baseURL: 'https://api.anthropic.com/v1',
     envKey: 'ANTHROPIC_API_KEY',
     defaultModel: 'claude-sonnet-4-5',
-    // Anthropic mendukung /v1/chat/completions (lapisan kompatibel OpenAI).
   },
   gemini: {
     baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
@@ -33,8 +23,6 @@ export const PROVIDERS = {
     defaultModel: 'openai/gpt-4o-mini',
   },
   fajriag: {
-    // Router milik proyek ini sendiri (domain .my.id lama sudah expired,
-    // sekarang pakai .ai.id).
     baseURL: 'https://router.fajriag.ai.id/v1',
     envKey: 'OPENAI_API_KEY',
     defaultModel: 'tokenrouter/deepseek/deepseek-v4.1-flash-1017-free',
@@ -51,7 +39,7 @@ export const PROVIDERS = {
   },
   ollama: {
     baseURL: 'http://localhost:11434/v1',
-    envKey: null, // layanan lokal, tanpa key
+    envKey: null,
     defaultModel: 'qwen2.5-coder:7b',
   },
   lmstudio: {
@@ -62,21 +50,11 @@ export const PROVIDERS = {
 };
 
 /**
- * Resolusi nama provider + opsi override menjadi objek config yang dibutuhkan LLMClient.
+ * Resolusi nama provider + override CLI menjadi konfigurasi LLMPort.
  *
- * Prioritas override (tinggi → rendah):
- *   apiKey  : opts.apiKey → environment variable
- *   baseURL : opts.baseURL → nilai preset (ganti router / gateway sendiri)
- *   model   : opts.model → default preset
- *
- * @param {string} name - nama provider (key di objek PROVIDERS)
- * @param {object} [opts]
- * @param {string} [opts.apiKey]  - API key eksplisit (--api-key)
- * @param {string} [opts.baseURL] - alamat API eksplisit (--base-url)
- * @param {string} [opts.model]   - ID model eksplisit (--model)
+ * @param {string} name
+ * @param {{apiKey?: string, baseURL?: string, model?: string}} [opts]
  * @returns {{name: string, baseURL: string, apiKey: string|null, model: string}}
- * @throws {Error} nama provider tidak ada (menyertakan daftar yang tersedia),
- *                 atau API key tidak ditemukan di environment variable
  */
 export function resolveProvider(name, opts = {}) {
   const preset = PROVIDERS[name];

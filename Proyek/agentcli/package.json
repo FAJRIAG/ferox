@@ -20,6 +20,6 @@
     "esbuild": "^0.28.2"
   },
   "scripts": {
-    "build": "esbuild src/tui.jsx --bundle --platform=node --format=esm --outfile=src/tui.mjs --external:ink --external:react --external:ink-spinner --log-level=error"
+    "build": "esbuild src/interfaces/tui/App.jsx --bundle --platform=node --format=esm --outfile=src/interfaces/tui/tui.mjs --external:ink --external:react --external:ink-spinner --log-level=error"
   }
 }

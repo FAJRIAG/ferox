@@ -4,15 +4,11 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 
-const {
-  validateUrl,
-  isPrivateHost,
-  htmlToText,
-  parseDuckDuckGoHtml,
-  webFetch,
-  webSearch,
-} = await import('../Proyek/agentcli/src/web.js');
-const { executeTool, TOOL_DEFS } = await import('../Proyek/agentcli/src/tools.js');
+const { validateUrl, isPrivateHost } = await import('../Proyek/agentcli/src/domain/policy/security.js');
+const { htmlToText, parseDuckDuckGoHtml } = await import('../Proyek/agentcli/src/domain/policy/html.js');
+const { webFetch, webSearch } = await import('../Proyek/agentcli/src/infrastructure/tools/web-client.js');
+const { TOOL_DEFS } = await import('../Proyek/agentcli/src/application/tool-registry.js');
+const { executeTool } = await import('../Proyek/agentcli/src/interfaces/cli/container.js');
 
 // 1. TOOL_DEFS memuat web_fetch & web_search
 assert.ok(TOOL_DEFS.some((t) => t.function.name === 'web_fetch'));

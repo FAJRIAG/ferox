@@ -15,7 +15,7 @@
  *     printf '/help\r'; sleep 1; printf '/model\r'; sleep 1; printf '/exit\r'; } \
  *     | script -q /dev/null node ../../Tester/test_tui_render.mjs
  */
-import { App } from '../Proyek/agentcli/src/tui.mjs';
+import { App } from '../Proyek/agentcli/src/interfaces/tui/tui.mjs';
 
 // Harness ini tinggal di Tester/, sedangkan react/ink terpasang di
 // Proyek/agentcli/node_modules. Resolusi ESM mengikuti lokasi file, bukan cwd,

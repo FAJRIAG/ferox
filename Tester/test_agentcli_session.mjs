@@ -23,15 +23,15 @@ function runChild(cmd, args, { input, env }) {
 const tmp = mkdtempSync(path.join(tmpdir(), 'agentcli-session-'));
 process.env.AGENTCLI_HOME = tmp;
 
-const { configDir } = await import('../Proyek/agentcli/src/config.js');
-const { discoverSkills } = await import('../Proyek/agentcli/src/skills.js');
+const { configDir } = await import('../Proyek/agentcli/src/infrastructure/config/paths.js');
+const { discoverSkills } = await import('../Proyek/agentcli/src/infrastructure/skills/file-skill-repo.js');
+const { createSessionId } = await import('../Proyek/agentcli/src/domain/conversation/session.js');
+const { messagesToBlocks } = await import('../Proyek/agentcli/src/domain/conversation/message.js');
 const {
-  createSessionId,
   saveSession,
   listSessions,
   loadSession,
-  messagesToBlocks,
-} = await import('../Proyek/agentcli/src/session.js');
+} = await import('../Proyek/agentcli/src/infrastructure/persistence/file-session-repo.js');
 
 try {
   // 1. configDir menghormati AGENTCLI_HOME
@@ -142,7 +142,7 @@ try {
   const NM = new URL('../Proyek/agentcli/node_modules/', import.meta.url);
   const React = (await import(new URL('react/index.js', NM).href)).default;
   const { render } = await import(new URL('ink/build/index.js', NM).href);
-  const { App } = await import('../Proyek/agentcli/src/tui.mjs');
+  const { App } = await import('../Proyek/agentcli/src/interfaces/tui/tui.mjs');
 
   class FakeStdin extends EventEmitter {
     isTTY = true;

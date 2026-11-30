@@ -10,8 +10,8 @@ import { EventEmitter } from 'node:events';
 const tmp = mkdtempSync(path.join(tmpdir(), 'agentcli-cp-'));
 process.env.AGENTCLI_HOME = tmp;
 
-const { CheckpointStore } = await import('../Proyek/agentcli/src/checkpoint.js');
-const { executeTool } = await import('../Proyek/agentcli/src/tools.js');
+const { CheckpointStore } = await import('../Proyek/agentcli/src/infrastructure/persistence/file-checkpoint-repo.js');
+const { executeTool } = await import('../Proyek/agentcli/src/interfaces/cli/container.js');
 
 try {
   // 1. Unit CheckpointStore: edit beruntun dalam 1 turn + buat file baru + cascade undo + persist
@@ -73,7 +73,7 @@ try {
   const NM = new URL('../Proyek/agentcli/node_modules/', import.meta.url);
   const React = (await import(new URL('react/index.js', NM).href)).default;
   const { render } = await import(new URL('ink/build/index.js', NM).href);
-  const { App } = await import('../Proyek/agentcli/src/tui.mjs');
+  const { App } = await import('../Proyek/agentcli/src/interfaces/tui/tui.mjs');
 
   class FakeStdin extends EventEmitter {
     isTTY = true; #buf = [];

@@ -14,9 +14,9 @@ const proj = path.join(tmp, 'proj');
 mkdirSync(path.join(proj, '.agentcli'), { recursive: true });
 process.env.AGENTCLI_HOME = tmp;
 
-const { configDir } = await import('../Proyek/agentcli/src/config.js');
-const { loadMcpConfig, McpManager } = await import('../Proyek/agentcli/src/mcp.js');
-const { executeTool } = await import('../Proyek/agentcli/src/tools.js');
+const { configDir } = await import('../Proyek/agentcli/src/infrastructure/config/paths.js');
+const { loadMcpConfig, McpManager } = await import('../Proyek/agentcli/src/infrastructure/mcp/stdio-mcp-manager.js');
+const { executeTool } = await import('../Proyek/agentcli/src/interfaces/cli/container.js');
 
 // Stub MCP stdio server minimal (JSON-RPC 2.0 newline-delimited)
 const fakeServerPath = path.join(tmp, 'fake-mcp-server.mjs');
@@ -152,7 +152,7 @@ try {
   const NM = new URL('../Proyek/agentcli/node_modules/', import.meta.url);
   const React = (await import(new URL('react/index.js', NM).href)).default;
   const { render } = await import(new URL('ink/build/index.js', NM).href);
-  const { App } = await import('../Proyek/agentcli/src/tui.mjs');
+  const { App } = await import('../Proyek/agentcli/src/interfaces/tui/tui.mjs');
 
   class FakeStdin extends EventEmitter {
     isTTY = true; #buf = [];
