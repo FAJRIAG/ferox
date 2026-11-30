@@ -1,4 +1,4 @@
-name: CI — agentcli (Rust)
+name: CI — ferox (Rust)
 
 on:
   push:
@@ -26,7 +26,7 @@ jobs:
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: Proyek/agentcli-rs
+          workspaces: Proyek/ferox
 
       - name: Setup Node.js (for black-box parity & DDD audit)
         uses: actions/setup-node@v4
@@ -34,18 +34,18 @@ jobs:
           node-version: "22"
 
       - name: Run Rust unit & integration tests
-        working-directory: Proyek/agentcli-rs
+        working-directory: Proyek/ferox
         run: cargo test --all-targets
 
       - name: Run Clippy strict lint
-        working-directory: Proyek/agentcli-rs
+        working-directory: Proyek/ferox
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Build release binary
-        working-directory: Proyek/agentcli-rs
+        working-directory: Proyek/ferox
         run: cargo build --release
 
       - name: Run black-box parity, interop & DDD boundary audit
         if: runner.os == 'macOS'
-        run: node Tester/test_agentcli_rs_parity.mjs
+        run: node Tester/test_ferox_parity.mjs
 

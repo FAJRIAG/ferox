@@ -1,1 +1,1 @@
-Baca dan ikuti AGENTS.md di root repositori. Proyek: agentcli (Node.js ESM, Clean Architecture + DDD 4 lapisan). Partisi: Proyek/agentcli/ (kode), Tester/ (sandbox test_agentcli_*.mjs), second_brain/ (dokumen). Blueprint: second_brain/4_Resources/agentcli_architecture_ddd.md.
+Baca dan ikuti AGENTS.md di root repositori. Proyek: ferox (Rust native, Clean Architecture + DDD 4 lapisan). Partisi: Proyek/ferox/ (kode), Tester/ (sandbox test_ferox_*.mjs), second_brain/ (dokumen).

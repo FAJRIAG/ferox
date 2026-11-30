@@ -1,30 +1,30 @@
-# agentcli — Multi-IDE Universal Rules
+# ferox — Multi-IDE Universal Rules
 
 Standar AI yang mengikat **Cursor, Claude Code, Windsurf, dan Antigravity** pada seluruh repositori ini.
 
-Proyek: **`agentcli`** — universal agentic CLI (**Rust native binary**, single executable) yang mendukung provider apa pun yang kompatibel OpenAI (OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Ollama, ...).
+Proyek: **`ferox`** (*Fe₂O₃* — besi oksida inti Planet Mars & Rust) — universal agentic CLI (**Rust native binary**, single executable) yang mendukung provider apa pun yang kompatibel OpenAI (OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Ollama, ...).
 
-> Catatan: Implementasi Node.js lama sudah dihapus; seluruh pengembangan aktif dan binary global (`/opt/homebrew/bin/agentcli` & `agentcli-tui`) berada murni di **`Proyek/agentcli-rs/`**.
+> Catatan: Seluruh pengembangan aktif dan binary global (`/opt/homebrew/bin/ferox` & `ferox-tui`) berada murni di **`Proyek/ferox/`**.
 
 ## Partisi Fisik 3-Tier (WAJIB)
 
 ```
-agentcli/
-├── Proyek/agentcli-rs/  ➡️ WORKSPACE EKSEKUSI APLIKASI UTAMA (Rust)
-├── Tester/              ➡️ SANDBOX PENGUJIAN
-└── second_brain/        ➡️ LIVING OPERATIONS & KNOWLEDGE BASE
+ferox/
+├── Proyek/ferox/   ➡️ WORKSPACE EKSEKUSI APLIKASI UTAMA (Rust)
+├── Tester/         ➡️ SANDBOX PENGUJIAN
+└── second_brain/   ➡️ LIVING OPERATIONS & KNOWLEDGE BASE
 ```
 
 | Partisi | Isi yang boleh | Isi yang dilarang |
 |---|---|---|
-| `Proyek/agentcli-rs/` | `Cargo.toml`, `src/`, `tests/`, `skills/` | Dokumen desain, skrip test ad-hoc, catatan meeting |
-| `Tester/` | Skrip validator `test_agentcli_*.mjs`, payload test, environment simulasi | Kode produksi, fixture permanen tanpa nama jelas |
+| `Proyek/ferox/` | `Cargo.toml`, `src/`, `tests/`, `skills/` | Dokumen desain, skrip test ad-hoc, catatan meeting |
+| `Tester/` | Skrip validator `test_ferox_*.mjs`, payload test, environment simulasi | Kode produksi, fixture permanen tanpa nama jelas |
 | `second_brain/` | Dokumen: digest, roadmap, SOP, PRD/BRD | Kode eksekusi, file build, artifact binary |
 
 ## Aturan Penempatan File
 
-1. **Kode baru** → `Proyek/agentcli-rs/src/<lapisan>/` sesuai arsitektur Clean Architecture + DDD (lihat di bawah).
-2. **Unit/integrasi Rust** → `Proyek/agentcli-rs/tests/`; **uji parity/PTY/DDD** → `Tester/test_agentcli_<domain>_<intent>.mjs`.
+1. **Kode baru** → `Proyek/ferox/src/<lapisan>/` sesuai arsitektur Clean Architecture + DDD (lihat di bawah).
+2. **Unit/integrasi Rust** → `Proyek/ferox/tests/`; **uji parity/PTY/DDD** → `Tester/test_ferox_<intent>.mjs`.
 3. **Dokumen spesifikasi baru** → `second_brain/4_Resources/`.
 4. **Log/audit sesi kerja** → `second_brain/1_Digest/` dengan format `YYYY-MM-DD_<topik>.md`.
 5. **Roadmap/proyek aktif** → `second_brain/2_Projects/P0N_<nama>.md`; jangan edit proyek lain tanpa alasan eksplisit.
@@ -32,7 +32,7 @@ agentcli/
 
 ## Arsitektur: Clean Architecture + DDD (4 Lapisan)
 
-Blueprint lengkap: `second_brain/4_Resources/agentcli_architecture_ddd.md`.
+Blueprint lengkap: `second_brain/4_Resources/ferox_architecture_ddd.md`.
 
 | Lapisan | Lokasi | Boleh mengimpor | Dilarang mengimpor |
 |---|---|---|---|
@@ -41,14 +41,15 @@ Blueprint lengkap: `second_brain/4_Resources/agentcli_architecture_ddd.md`.
 | Infrastructure | `src/infrastructure/**` | `domain/**`, `infrastructure/**`, I/O & HTTP crates | `ratatui`, `crossterm`, `rustyline`, `application/`, `interfaces/` |
 | Interfaces | `src/interfaces/**` | Semua lapisan (Composition Root + Delivery) | — |
 
-Aturan dependensi ini **diaudit otomatis** oleh `Tester/test_agentcli_rs_parity.mjs` — jangan dilanggar.
+Aturan dependensi ini **diaudit otomatis** oleh `Tester/test_ferox_parity.mjs` — jangan dilanggar.
 
 ## Konvensi Teknis
 
 - **Toolchain**: Rust (`rustc`/`cargo` di `$HOME/.cargo/bin`), edition 2021.
 - **Stack utama**: `tokio`, `clap`, `reqwest` (`rustls-tls`), `serde`/`serde_json`, `ratatui` + `crossterm` (TUI), `rustyline` (REPL), `similar`, `regex`, `globset`, `walkdir`.
 - **Entry point**: `src/main.rs` → `src/interfaces/cli/entry.rs` (TUI default pada TTY, `--repl`, atau `-p` headless).
-- **Global CLI**: `/opt/homebrew/bin/agentcli` dan `/opt/homebrew/bin/agentcli-tui` → symlink ke `Proyek/agentcli-rs/target/release/agentcli`.
+- **Global CLI**: `/opt/homebrew/bin/ferox` dan `/opt/homebrew/bin/ferox-tui` → symlink ke `Proyek/ferox/target/release/ferox`.
+- **Konfigurasi lokal**: `~/.config/ferox/` (`FEROX_HOME` untuk override), `.ferox/` (per-proyek), plus `.agents/skills/` & `~/.agents/skills/` (standar `skills.sh`).
 - **Composition Root**: seluruh wiring adapter → use case hanya di `src/interfaces/cli/container.rs`.
 - **Satu jalur eksekusi**: REPL, TUI, dan Headless wajib memakai `run_turn()` dan `dispatch_slash_command()`; jangan duplikasi agent loop atau slash command.
 - **Tool baru**: adapter I/O di `src/infrastructure/tools/` → trait di `src/domain/ports.rs` → daftarkan di `src/application/tool_registry.rs` → sambungkan di `container.rs`.
@@ -58,8 +59,8 @@ Aturan dependensi ini **diaudit otomatis** oleh `Tester/test_agentcli_rs_parity.
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cd Proyek/agentcli-rs && cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
-cd ../.. && node Tester/test_agentcli_rs_parity.mjs
+cd Proyek/ferox && cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
+cd ../.. && node Tester/test_ferox_parity.mjs
 ```
 
 ## Aturan Kerja AI
