@@ -1,10 +1,10 @@
 # P01 — Migrasi `agentcli` ke Rust (`agentcli-rs`)
 
-- **Status**: Completed (binary native siap pakai di `Proyek/agentcli-rs/target/release/agentcli`; cutover symlink global opsional)
+- **Status**: Completed & Live (cutover penuh ke Rust; `/opt/homebrew/bin/agentcli` & `agentcli-tui` mengarah ke binary Rust; Node.js diarsipkan)
 - **Dibuat**: 2026-11-30
 - **Diselesaikan**: 2026-11-30
 - **Referensi Arsitektur**: `second_brain/4_Resources/agentcli_architecture_ddd.md`
-- **Target Workspace**: `Proyek/agentcli-rs/` (paralel terhadap `Proyek/agentcli/`)
+- **Target Workspace**: `Proyek/agentcli-rs/` (workspace aktif utama)
 
 ---
 
@@ -125,7 +125,7 @@ Proyek/agentcli-rs/
 - [x] Implementasi TUI `ratatui` + `crossterm`: header, notice, scrollable history, `StreamingBlock`, live `ActivityPanel` (spinner + fase + ronde + elapsed timer + live reasoning + live `run_bash` output), `ConfirmDialog` (`y`/`n`), `ModelPicker` (↑/↓ + filter live + nomor + literal ID), mode `auto`/`confirm` (`Shift+Tab`), keluar bersih (`Ctrl+C`, `Ctrl+D`, `/quit`, `/exit`, `/q`).
 - [x] Audit batas lapisan DDD (`Tester/test_agentcli_rs_parity.mjs` — 49 file `.rs`, 0 pelanggaran).
 - [x] Uji PTY penuh & cross-verify semua skenario di `Tester/`.
-- [ ] Opsional: relink global binary `agentcli` ke hasil `cargo build --release` setelah dikonfirmasi pengguna.
+- [x] Relink global binary `/opt/homebrew/bin/agentcli` & `/opt/homebrew/bin/agentcli-tui` ke `Proyek/agentcli-rs/target/release/agentcli` dan cabut `npm link` Node.js lama.
 
 ---
 
