@@ -11,8 +11,8 @@ use std::env;
 )]
 pub struct CliArgs {
     /// Provider preset (openai, anthropic, gemini, openrouter, fajriag, groq, deepseek, ollama, lmstudio)
-    #[arg(long, env = "AGENT_PROVIDER", default_value = "fajriag")]
-    pub provider: String,
+    #[arg(long, env = "AGENT_PROVIDER")]
+    pub provider: Option<String>,
 
     /// Override model ID
     #[arg(long)]

@@ -4,7 +4,7 @@
 
 use crate::domain::conversation::message::ChatMessage;
 use crate::domain::conversation::session::validate_session_id;
-use crate::domain::ports::{CheckpointPort, UndoOutcome};
+use crate::domain::ports::{CheckpointPort, CheckpointSummary, UndoOutcome};
 use crate::infrastructure::config::paths::checkpoints_dir;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -242,6 +242,19 @@ impl CheckpointPort for FileCheckpointStore {
             deleted: deleted.into_iter().collect(),
             skipped: skipped.into_iter().collect(),
         }
+    }
+
+    fn list_summaries(&self, cwd: &Path) -> Vec<CheckpointSummary> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, cp)| CheckpointSummary {
+                index: i + 1,
+                label: cp.label.clone(),
+                created_at: cp.created_at,
+                files: cp.files.keys().map(|f| rel_display(cwd, f)).collect(),
+            })
+            .collect()
     }
 
     fn format_list(&self, cwd: &Path) -> String {

@@ -73,7 +73,7 @@ try {
   assert.match(h.stdout, /--sandbox/);
   const v = spawnSync(RS_BIN, ['--version'], { encoding: 'utf8', env: cleanEnv });
   assert.equal(v.status, 0);
-  assert.match(v.stdout, /agentcli 0\.1\.0/);
+  assert.match(v.stdout, /agentcli \d+\.\d+\.\d+/);
 
   // ── 3. Fake MCP stdio server + stub OpenAI SSE server ──────────────────────
   const fakeMcp = path.join(tmp, 'fake-mcp.mjs');
@@ -96,6 +96,7 @@ rl.on('line', (line) => {
   }));
 
   let sawBodies = [];
+  let retryHits = 0;
   const server = http.createServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -109,6 +110,14 @@ rl.on('line', (line) => {
       sawBodies.push(parsed);
       const last = parsed.messages.at(-1);
       const text = String(last?.content ?? '');
+
+      // Simulasi HTTP 429 transient error (harus auto-retry dan pulih pada percobaan ke-2)
+      if (text.includes('uji-retry-429') && retryHits === 0) {
+        retryHits += 1;
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'rate limited temporarily' } }));
+        return;
+      }
 
       if (parsed.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -156,7 +165,7 @@ rl.on('line', (line) => {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
-  const env = { ...process.env, AGENTCLI_HOME: tmp, OPENAI_API_KEY: 'k' };
+  const env = { ...process.env, AGENTCLI_HOME: tmp, OPENAI_API_KEY: 'k', AGENTCLI_RETRY_BASE_MS: '40' };
   const baseArgs = ['--provider', 'openai', '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'openai/gpt-4o-mini'];
 
   try {
@@ -165,6 +174,12 @@ rl.on('line', (line) => {
     assert.equal(hl.status, 0, hl.stderr);
     assert.match(hl.stdout, /hasil-mcp=42/);
     assert.match(hl.stderr, /mcp__calc__add/);
+
+    // 4b. E2E Auto-Retry HTTP 429: percobaan pertama 429 → retry otomatis berhasil
+    const retryRun = await runChild(RS_BIN, [...baseArgs, '-p', 'uji-retry-429'], { cwd: proj, env });
+    assert.equal(retryRun.status, 0, retryRun.stderr);
+    assert.match(retryRun.stdout, /echo\(\d+\): uji-retry-429/);
+    assert.match(retryRun.stderr, /429/, 'Stderr harus melaporkan status retry 429');
 
     // 5. E2E REPL Rust: buat file → /checkpoints → /undo → chat multi-turn → /stats → /compact → /quit
     const replRs = await runChild(RS_BIN, [...baseArgs, '--repl'], {
@@ -190,15 +205,16 @@ rl.on('line', (line) => {
     assert.match(replNode.stdout, /sesi dimuat:/, 'Node.js harus bisa membaca sesi JSON buatan Rust');
     assert.match(replNode.stdout, /echo\(\d+\): lanjut-di-node/);
 
-    // 6b. Cross-language interop (Node → Rust): sesi yang baru saja diperbarui Node.js dibaca kembali oleh Rust!
+    // 6b. Cross-language interop (Node → Rust) + verifikasi config.json persisten (`/sandbox on` tetap ingat!)
     const replBackRs = await runChild(RS_BIN, [...baseArgs, '--repl', '--resume'], {
       cwd: proj,
       env,
-      input: 'kembali-ke-rust\n/stats\n/quit\n',
+      input: 'kembali-ke-rust\n/config\n/stats\n/quit\n',
     });
     assert.equal(replBackRs.status, 0, replBackRs.stderr);
     assert.match(replBackRs.stdout, /sesi dimuat:/, 'Rust harus bisa membaca sesi JSON buatan Node.js');
     assert.match(replBackRs.stdout, /echo\(\d+\): kembali-ke-rust/);
+    assert.match(replBackRs.stdout, /sandbox\s*:\s*AKTIF/, 'Preferensi sandbox=true di config.json harus tetap diingat antar sesi');
 
     const stripAnsi = (s) =>
       s
@@ -254,7 +270,24 @@ rl.on('line', (line) => {
     assert.match(ptyEscPlain, /Dihentikan\s+\(Esc\)|Proses\s+dihentikan/, 'TUI harus menampilkan notifikasi penghentian Esc');
     assert.match(ptyEscPlain, /echo\(\d+\):\s+lanjut-setelah-esc/, 'Setelah Esc, sesi tetap utuh dan bisa lanjut chat');
 
-    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node interop + PTY TUI /quit, Ctrl+C & Esc-interrupt verified)`);
+    // 7d. Real PTY TUI maturity features: @file popup, bracketed paste multi-baris, & picker interaktif /resume
+    writeFileSync(path.join(proj, 'README_TEST.md'), 'hello workspace\n');
+    const ptyMature = await runChild(
+      'bash',
+      [
+        '-c',
+        `{ sleep 0.35; printf "@README"; sleep 0.3; printf "\\t"; sleep 0.25; printf "\\x1b[200~baris-satu\\nbaris-dua\\x1b[201~"; sleep 0.3; printf "\\r"; sleep 0.5; printf "/resume\\r"; sleep 0.35; printf "\\033"; sleep 0.2; printf "/q\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 110 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+      ],
+      { cwd: proj, env },
+    );
+    assert.equal(ptyMature.status, 0, `PTY Mature stderr: ${ptyMature.stderr}`);
+    const ptyMaturePlain = stripAnsi(ptyMature.stdout);
+    assert.match(ptyMaturePlain, /@\s*File\s+Workspace/, 'Popup @file autocomplete harus muncul saat mengetik @');
+    assert.match(ptyMaturePlain, /2\s+baris/, 'Bracketed paste multi-baris harus membuka input multi-baris tanpa submit prematur');
+    assert.match(ptyMaturePlain, /@README_TEST\.md/, 'Tab pada popup @file harus menyisipkan path file ke prompt');
+    assert.match(ptyMaturePlain, /Lanjutkan\s+Sesi/, 'Perintah /resume di TUI harus membuka picker sesi interaktif');
+
+    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node interop + 429 retry + config persist + PTY /, @file, paste, pickers, Esc verified)`);
   } finally {
     server.close();
   }

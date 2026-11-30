@@ -6,7 +6,7 @@ use crate::application::run_turn::run_turn;
 use crate::application::slash_commands::{dispatch_slash_command, SlashAction, Surface, Tone};
 use crate::domain::ports::{LlmPort, TurnEvent};
 use crate::interfaces::cli::container::create_agent_session;
-use crate::interfaces::{build_exit_summary, print_exit_session_summary};
+use crate::interfaces::{build_exit_summary, copy_to_clipboard, print_exit_session_summary};
 use anyhow::Result;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -186,7 +186,23 @@ pub async fn run_repl(
         match dispatch_slash_command(&mut session, trimmed, Surface::Repl).await {
             SlashAction::Exit => break,
             SlashAction::Model { arg } => {
+                let before = client.model();
                 handle_repl_model(client.as_ref(), &reader, &arg).await;
+                let after = client.model();
+                if after != before {
+                    session.persist_model(&after);
+                }
+                continue;
+            }
+            SlashAction::Copy { text } => {
+                match copy_to_clipboard(&text) {
+                    Ok(()) => println!("{GREEN}disalin ke clipboard ({} karakter){RESET}", text.chars().count()),
+                    Err(err) => println!("{RED}gagal menyalin: {err}{RESET}"),
+                }
+                continue;
+            }
+            SlashAction::UndoPrompt { output, .. } | SlashAction::SkillsPrompt { output, .. } => {
+                println!("{output}");
                 continue;
             }
             SlashAction::ResumePrompt { sessions, output } => {
@@ -251,6 +267,9 @@ pub async fn run_repl(
                 showed_thinking = false;
                 announced_tools.clear();
                 println!("{DIM}  … ronde {round}/{max_rounds}: menghubungi model…{RESET}");
+            }
+            TurnEvent::Status(msg) => {
+                println!("{YELLOW}  ↻ {msg}{RESET}");
             }
             TurnEvent::ReasoningDelta(chunk) => {
                 if !showed_thinking {

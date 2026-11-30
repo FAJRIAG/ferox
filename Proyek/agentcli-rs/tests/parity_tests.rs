@@ -7,16 +7,19 @@ use agentcli::domain::conversation::message::{
     messages_to_blocks, rollback_failed_turn, ChatMessage, ToolCall, ToolFunction,
 };
 use agentcli::domain::conversation::session::{create_session_id, validate_session_id};
-use agentcli::domain::conversation::usage::{estimate_cost, UsageRecord, UsageTracker};
+use agentcli::domain::conversation::usage::{
+    context_pressure, estimate_context_window, estimate_cost, UsageRecord, UsageTracker,
+};
 use agentcli::domain::policy::diff::diff_text;
 use agentcli::domain::policy::glob::glob_to_regex;
 use agentcli::domain::policy::html::{html_to_text, parse_duckduckgo_html};
 use agentcli::domain::policy::security::{
-    check_sandbox_policy, is_private_host, is_risky_command, sanitized_env, validate_url,
+    check_sandbox_policy, evaluate_bash_permission, is_private_host, is_risky_command,
+    matches_command_pattern, sanitized_env, validate_url, PermissionDecision, PermissionRules,
 };
 use agentcli::domain::ports::{
-    CheckpointPort, EventCallback, FsToolsPort, LlmPort, ProjectContextPort, SessionRepoPort,
-    ShellRunnerPort, SkillRepoPort, TurnEvent, WebClientPort,
+    CheckpointPort, ConfigStorePort, EventCallback, FsToolsPort, LlmPort, ProjectContextPort,
+    SessionRepoPort, ShellRunnerPort, SkillRepoPort, TurnEvent, UserPreferences, WebClientPort,
 };
 use agentcli::domain::skill::parse_frontmatter;
 use agentcli::infrastructure::llm::openai_client::OpenAiClient;
@@ -398,10 +401,27 @@ impl WebClientPort for StubWeb {
     async fn fetch(&self, _: &str, _: usize, _: bool) -> String { "ok".into() }
     async fn search(&self, _: &str, _: usize, _: bool) -> String { "ok".into() }
 }
+struct StubConfig(Mutex<UserPreferences>);
+impl ConfigStorePort for StubConfig {
+    fn load_preferences(&self) -> UserPreferences {
+        self.0.lock().unwrap().clone()
+    }
+    fn save_preferences(&self, prefs: &UserPreferences) {
+        *self.0.lock().unwrap() = prefs.clone();
+    }
+    fn load_permissions(&self, _cwd: &Path) -> PermissionRules {
+        PermissionRules::default()
+    }
+    fn load_history(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn append_history(&self, _entry: &str) {}
+}
 
 #[tokio::test]
 async fn application_in_memory_di_turn_and_slash_commands() {
     let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
+    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
     let mut session = AgentSession::new(
         Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
         "/virtual".into(),
@@ -413,6 +433,7 @@ async fn application_in_memory_di_turn_and_slash_commands() {
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
+            config: cfg.clone(),
         },
         None,
         None,
@@ -456,4 +477,161 @@ async fn application_in_memory_di_turn_and_slash_commands() {
     assert_eq!(mo[0].name, "/model");
     let ch = filter_slash_commands("/ch");
     assert_eq!(ch[0].name, "/checkpoints");
+    assert_eq!(filter_slash_commands("/di")[0].name, "/diff");
+    assert!(filter_slash_commands("/co").iter().any(|s| s.name == "/copy"));
+    assert_eq!(cfg.load_preferences().sandbox, Some(true));
+}
+
+#[tokio::test]
+async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
+    // 1. Permission rules (deny selalu menang atas allow + wildcard)
+    let rules = PermissionRules {
+        allow: vec!["cargo *".into(), "git push origin main".into()],
+        deny: vec!["rm -rf *".into(), "git push --force*".into()],
+    };
+    assert!(matches_command_pattern("cargo test --lib", "cargo *"));
+    assert_eq!(evaluate_bash_permission("cargo test", &rules), PermissionDecision::Allow);
+    assert!(matches!(
+        evaluate_bash_permission("rm -rf /tmp/foo", &rules),
+        PermissionDecision::Deny(_)
+    ));
+    assert!(matches!(
+        evaluate_bash_permission("git push --force origin main", &rules),
+        PermissionDecision::Deny(_)
+    ));
+    assert_eq!(evaluate_bash_permission("sudo id", &rules), PermissionDecision::Ask);
+
+    // 2. Context window & pressure gauge
+    assert_eq!(estimate_context_window("gemini-2.5-flash"), 1_000_000);
+    assert_eq!(estimate_context_window("claude-sonnet-4-5"), 200_000);
+    let (_, win, pct) = context_pressure(&[ChatMessage::user("halo")], "gpt-4o-mini");
+    assert_eq!(win, 128_000);
+    assert!(pct <= 1);
+
+    // 3. `.gitignore`-aware glob/grep/list_workspace_files + whitespace-tolerant edit_file
+    let tmp = std::env::temp_dir().join(format!("agentcli-rs-mature-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".git")).unwrap();
+    fs::write(tmp.join(".gitignore"), "ignored.log\nbuild_out/\n").unwrap();
+    fs::write(tmp.join("ignored.log"), "rahasia-diabaikan\n").unwrap();
+    fs::create_dir_all(tmp.join("build_out")).unwrap();
+    fs::write(tmp.join("build_out/out.txt"), "rahasia-build\n").unwrap();
+    fs::write(
+        tmp.join("sample.rs"),
+        "fn main() {\n    let x = 1;\n    let y = 2;\n}\n",
+    )
+    .unwrap();
+
+    let fs_tools = StdFsTools;
+    let listed = fs_tools.list_workspace_files(&tmp, 100);
+    assert!(listed.iter().any(|f| f == "sample.rs"), "listed={listed:?}");
+    assert!(!listed.iter().any(|f| f.contains("ignored.log")));
+    assert!(!listed.iter().any(|f| f.contains("build_out")));
+
+    let grep_out = fs_tools.grep(&json!({"pattern": "rahasia"}), &tmp).unwrap();
+    assert_eq!(grep_out, "(no matches)");
+
+    // Fuzzy whitespace edit (indent berbeda 2 spasi vs 4 spasi tapi unik)
+    let mut yes_confirm = |_: String| Box::pin(async { true }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+    let edit_res = fs_tools
+        .edit_file(
+            &json!({
+                "path": "sample.rs",
+                "old_string": "  let x = 1;\n  let y = 2;",
+                "new_string": "  let x = 10;\n  let y = 20;"
+            }),
+            &tmp,
+            &mut yes_confirm,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(edit_res.contains("whitespace-tolerant match"), "edit_res={edit_res}");
+    let after = fs::read_to_string(tmp.join("sample.rs")).unwrap();
+    assert!(after.contains("    let x = 10;\n    let y = 20;"), "after={after}");
+
+    // 4. Parallel read-only tool calls (>1 read_file dalam 1 ronde)
+    struct ParallelLlm;
+    #[async_trait]
+    impl LlmPort for ParallelLlm {
+        fn base_url(&self) -> &str { "http://fake" }
+        fn model(&self) -> String { "gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _: Option<&[Value]>,
+            _: bool,
+            _: Option<EventCallback<'_>>,
+        ) -> Result<(ChatMessage, UsageRecord)> {
+            let tool_results: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            if tool_results.len() >= 2 {
+                return Ok((
+                    ChatMessage::assistant(Some(tool_results.join("+")), None),
+                    UsageRecord::default(),
+                ));
+            }
+            Ok((
+                ChatMessage::assistant(
+                    None,
+                    Some(vec![
+                        ToolCall {
+                            id: "p1".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "read_file".into(),
+                                arguments: "{\"path\":\"a.txt\"}".into(),
+                            },
+                        },
+                        ToolCall {
+                            id: "p2".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "read_file".into(),
+                                arguments: "{\"path\":\"b.txt\"}".into(),
+                            },
+                        },
+                    ]),
+                ),
+                UsageRecord::default(),
+            ))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+
+    let mut par_session = AgentSession::new(
+        Arc::new(ParallelLlm),
+        tmp.clone(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(StubSkills),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+        },
+        None,
+        None,
+    );
+    let mut saw_parallel_status = false;
+    let mut final_msg = String::new();
+    let mut on_ev = |ev: TurnEvent| match ev {
+        TurnEvent::Status(s) if s.contains("paralel") => saw_parallel_status = true,
+        TurnEvent::AssistantMessage { content: Some(t), .. } => final_msg = t,
+        _ => {}
+    };
+    let out = run_turn(&mut par_session, "baca 2 file", false, false, &mut yes_confirm, &mut on_ev)
+        .await
+        .unwrap();
+    assert!(out.converged);
+    assert!(saw_parallel_status, "harus memicu eksekusi paralel untuk >1 read-only tool");
+    assert_eq!(final_msg, "isi(a.txt)+isi(b.txt)");
+
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -2,9 +2,79 @@
 //! sanitasi env rahasia, dan validasi URL anti-SSRF).
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use url::Url;
+
+/// Aturan izin granular per proyek/global (`permissions.json`).
+/// Pola mendukung exact/prefix (mis. `"git status"`) atau wildcard `*` (mis. `"cargo *"`, `"rm -rf *"`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionRules {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow,
+    Ask,
+    Deny(String),
+}
+
+pub fn matches_command_pattern(command: &str, pattern: &str) -> bool {
+    let cmd = command.trim();
+    let pat = pattern.trim();
+    if cmd.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        let p = prefix.trim_end();
+        if p.is_empty() {
+            return true;
+        }
+        return cmd == p || cmd.starts_with(prefix);
+    }
+    if pat.contains('*') {
+        let mut regex_str = String::from("^");
+        for ch in pat.chars() {
+            if ch == '*' {
+                regex_str.push_str(".*");
+            } else {
+                regex_str.push_str(&regex::escape(&ch.to_string()));
+            }
+        }
+        regex_str.push('$');
+        return Regex::new(&regex_str).map(|r| r.is_match(cmd)).unwrap_or(false);
+    }
+    cmd == pat || cmd.starts_with(&format!("{pat} "))
+}
+
+/// Evaluasi kebijakan izin perintah bash (`deny` selalu menang atas `allow`).
+pub fn evaluate_bash_permission(command: &str, rules: &PermissionRules) -> PermissionDecision {
+    for pat in &rules.deny {
+        if matches_command_pattern(command, pat) {
+            return PermissionDecision::Deny(format!(
+                "BLOCKED by permission rule (deny: \"{pat}\")"
+            ));
+        }
+    }
+    for pat in &rules.allow {
+        if matches_command_pattern(command, pat) {
+            return PermissionDecision::Allow;
+        }
+    }
+    if is_risky_command(command) {
+        PermissionDecision::Ask
+    } else {
+        PermissionDecision::Allow
+    }
+}
 
 fn risky_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

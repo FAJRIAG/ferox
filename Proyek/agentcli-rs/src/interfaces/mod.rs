@@ -6,6 +6,41 @@ pub mod repl;
 pub mod tui;
 
 use crate::application::agent_session::AgentSession;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Salin teks ke clipboard OS (macOS `pbcopy`, Linux `wl-copy`/`xclip`/`xsel`).
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("tidak menemukan utilitas clipboard (pbcopy/wl-copy/xclip)".to_string())
+}
 
 /// Ringkasan sesi yang dicetak saat keluar (`/q`, `/quit`, `/exit`, `Ctrl+C`, `Ctrl+D`)
 /// agar pengguna bisa langsung melanjutkan sesi dengan copy-paste perintah `--resume`.

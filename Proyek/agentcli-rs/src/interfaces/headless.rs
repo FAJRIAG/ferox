@@ -38,6 +38,9 @@ pub async fn run_headless(
         TurnEvent::RoundStart { round, max_rounds } => {
             eprintln!("\x1b[2m  … ronde {round}/{max_rounds}\x1b[0m");
         }
+        TurnEvent::Status(msg) => {
+            eprintln!("\x1b[33m  ↻ {msg}\x1b[0m");
+        }
         TurnEvent::ContentDelta(t) => {
             streamed = true;
             let _ = io::stdout().write_all(t.as_bytes());

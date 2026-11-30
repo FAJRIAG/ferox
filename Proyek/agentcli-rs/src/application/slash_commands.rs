@@ -3,6 +3,8 @@
 use crate::application::agent_session::AgentSession;
 use crate::domain::conversation::session::{format_sessions, SessionSummary};
 use crate::domain::conversation::usage::format_token_count;
+use crate::domain::ports::CheckpointSummary;
+use crate::domain::skill::SkillInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
@@ -24,6 +26,9 @@ pub enum SlashAction {
     Exit,
     Model { arg: String },
     ResumePrompt { sessions: Vec<SessionSummary>, output: String },
+    UndoPrompt { checkpoints: Vec<CheckpointSummary>, output: String },
+    SkillsPrompt { skills: Vec<SkillInfo>, output: String },
+    Copy { text: String },
     SandboxChanged { output: String },
     Cleared { output: String },
     HistoryReplaced { output: String, tone: Tone },
@@ -125,6 +130,27 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: true,
     },
     SlashCommandSpec {
+        name: "/diff",
+        args: "[staged]",
+        description: "Lihat git status & diff perubahan workspace",
+        category: "Git",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/copy",
+        args: "",
+        description: "Salin jawaban asisten terakhir ke clipboard",
+        category: "Umum",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/config",
+        args: "",
+        description: "Tampilkan preferensi & aturan izin tersimpan",
+        category: "Umum",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
         name: "/clear",
         args: "",
         description: "Reset riwayat percakapan (mulai sesi baru)",
@@ -181,15 +207,21 @@ pub fn format_help(surface: Surface) -> String {
         "/undo [no]        kembalikan file & percakapan ke sebelum checkpoint",
         "/stats (/cost)    statistik token & estimasi biaya sesi",
         "/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan",
+        "/diff [staged]    lihat git status & diff perubahan workspace",
+        "/copy             salin jawaban asisten terakhir ke clipboard",
+        "/config           tampilkan preferensi & aturan izin tersimpan",
         "/clear            reset riwayat percakapan (mulai sesi baru)",
         "/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)",
     ];
     match surface {
         Surface::Tui => {
             let mut lines: Vec<String> = common.iter().map(|s| s.to_string()).collect();
+            lines.push("@<file>           autocomplete & sisipkan path file".to_string());
+            lines.push("shift+enter       baris baru (multi-line input & paste)".to_string());
+            lines.push("↑ / ↓             riwayat prompt sebelumnya".to_string());
             lines.push("shift+tab         ganti mode auto/confirm".to_string());
-            lines.push("pgup / pgdn       scroll riwayat percakapan".to_string());
-            lines.push("esc               tutup notice / batal dialog".to_string());
+            lines.push("pgup/pgdn / wheel scroll riwayat percakapan".to_string());
+            lines.push("esc               hentikan proses / tutup popup".to_string());
             lines.push("ctrl+c / ctrl+d   keluar kapan saja".to_string());
             lines.join("\n")
         }
@@ -246,6 +278,12 @@ pub async fn dispatch_slash_command(
                 .collect::<Vec<_>>()
                 .join("\n\n")
                 + "\n\nmuat isi penuh: /skills <nama>";
+            if surface == Surface::Tui {
+                return SlashAction::SkillsPrompt {
+                    skills,
+                    output: list_text,
+                };
+            }
             return SlashAction::Message {
                 output: list_text,
                 tone: Tone::Info,
@@ -295,8 +333,14 @@ pub async fn dispatch_slash_command(
         let arg = text["/sandbox".len()..].trim().to_lowercase();
         match arg.as_str() {
             "" => {}
-            "on" | "1" | "true" => session.sandbox = true,
-            "off" | "0" | "false" => session.sandbox = false,
+            "on" | "1" | "true" => {
+                session.sandbox = true;
+                session.persist_sandbox(true);
+            }
+            "off" | "0" | "false" => {
+                session.sandbox = false;
+                session.persist_sandbox(false);
+            }
             _ => {
                 return SlashAction::Message {
                     output: format!("argumen tidak dikenal \"{arg}\" — gunakan: /sandbox on | /sandbox off"),
@@ -355,6 +399,20 @@ pub async fn dispatch_slash_command(
 
     if text == "/undo" || text.starts_with("/undo ") {
         let arg = text["/undo".len()..].trim();
+        if arg.is_empty() && surface == Surface::Tui {
+            let summaries = session.checkpoint_summaries();
+            if !summaries.is_empty() {
+                let output = session
+                    .checkpoints
+                    .as_deref()
+                    .map(|c| c.format_list(&session.cwd))
+                    .unwrap_or_default();
+                return SlashAction::UndoPrompt {
+                    checkpoints: summaries,
+                    output,
+                };
+            }
+        }
         let ref_opt = if arg.is_empty() { None } else { Some(arg) };
         let res = session.undo(ref_opt);
         if !res.ok {
@@ -371,6 +429,54 @@ pub async fn dispatch_slash_command(
         return SlashAction::HistoryReplaced {
             output,
             tone: Tone::Success,
+        };
+    }
+
+    if text == "/diff" || text.starts_with("/diff ") {
+        let arg = text["/diff".len()..].trim();
+        let cmd = if arg == "staged" || arg == "--staged" || arg == "--cached" {
+            "git status -sb && echo '---' && git diff --staged --stat && git diff --staged"
+        } else {
+            "git status -sb && echo '---' && git diff --stat && git diff"
+        };
+        let out = session
+            .ports
+            .shell
+            .exec_direct(cmd, &session.cwd, 15_000, 128 * 1024, None)
+            .await;
+        let clipped: String = out.chars().take(8_000).collect();
+        return SlashAction::Message {
+            output: clipped,
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/copy" {
+        return match session.last_assistant_text() {
+            Some(content) => SlashAction::Copy { text: content },
+            None => SlashAction::Message {
+                output: "belum ada jawaban asisten untuk disalin".to_string(),
+                tone: Tone::Warn,
+            },
+        };
+    }
+
+    if text == "/config" {
+        let prefs = session.ports.config.load_preferences();
+        let perms = &session.permissions;
+        let lines = [
+            format!("model aktif  : {}", session.client.model()),
+            format!("model saved  : {}", prefs.model.as_deref().unwrap_or("(default preset)")),
+            format!("sandbox      : {} (saved: {:?})", if session.sandbox { "AKTIF" } else { "MATI" }, prefs.sandbox),
+            format!("mode saved   : {}", prefs.mode.as_deref().unwrap_or("auto")),
+            format!("auto-compact : >= {}% context window", session.auto_compact_pct),
+            format!("perm allow   : {} aturan ({})", perms.allow.len(), if perms.allow.is_empty() { "-".to_string() } else { perms.allow.join(", ") }),
+            format!("perm deny    : {} aturan ({})", perms.deny.len(), if perms.deny.is_empty() { "-".to_string() } else { perms.deny.join(", ") }),
+            "lokasi file  : ~/.config/agentcli/config.json & permissions.json (+ .agentcli/permissions.json)".to_string(),
+        ];
+        return SlashAction::Message {
+            output: lines.join("\n"),
+            tone: Tone::Info,
         };
     }
 

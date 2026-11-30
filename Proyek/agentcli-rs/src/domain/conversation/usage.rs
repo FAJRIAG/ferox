@@ -21,6 +21,41 @@ const MODEL_RATES: &[(&str, f64, f64)] = &[
     ("llama-3.3-70b", 0.59, 0.79),
 ];
 
+/// Kapasitas context window (token) berdasarkan keluarga model.
+const MODEL_WINDOWS: &[(&str, u64)] = &[
+    ("gemini-2.5", 1_000_000),
+    ("gemini-2.0", 1_000_000),
+    ("gemini-1.5", 1_000_000),
+    ("gpt-4.1", 1_000_000),
+    ("claude-", 200_000),
+    ("gpt-4o", 128_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+    ("deepseek", 128_000),
+    ("llama-3.3", 128_000),
+    ("qwen", 128_000),
+];
+
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
+pub fn estimate_context_window(model: &str) -> u64 {
+    let lower = model.to_lowercase();
+    for (pat, win) in MODEL_WINDOWS {
+        if lower.contains(pat) {
+            return *win;
+        }
+    }
+    DEFAULT_CONTEXT_WINDOW
+}
+
+/// Mengembalikan `(estimasi_token_konteks, kapasitas_window, persen_0_sampai_100)`.
+pub fn context_pressure(messages: &[ChatMessage], model: &str) -> (u64, u64, u8) {
+    let used = estimate_messages_tokens(messages);
+    let win = estimate_context_window(model).max(1);
+    let pct = ((used.saturating_mul(100)) / win).min(100) as u8;
+    (used, win, pct)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UsageRecord {
     pub prompt_tokens: u64,
@@ -124,7 +159,7 @@ impl UsageTracker {
     }
 
     pub fn format_summary(&self, messages: &[ChatMessage], model: &str) -> String {
-        let ctx_tokens = estimate_messages_tokens(messages);
+        let (ctx_tokens, ctx_win, ctx_pct) = context_pressure(messages, model);
         let est_mark = if self.has_estimated { " (estimasi)" } else { "" };
         let cost_str = if self.has_cost {
             format_usd(self.cost_usd)
@@ -155,8 +190,9 @@ impl UsageTracker {
                 est_mark
             ),
             format!(
-                "konteks aktif: ~{} tok ({} pesan)",
+                "konteks aktif: ~{} / {} ({ctx_pct}%, {} pesan)",
                 format_token_count(ctx_tokens),
+                format_token_count(ctx_win),
                 messages.len()
             ),
             format!("estimasi $   : {cost_str}"),

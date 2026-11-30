@@ -1,13 +1,13 @@
 //! Interface TUI — renderer presentasional berbasis `ratatui`.
 //!
 //! Komponen utama:
-//!   - Top status bar persisten (brand, provider/model, mode/sandbox/tools/ctx)
-//!   - Welcome hero dashboard 2-kolom saat riwayat kosong (hilang otomatis saat chat mulai)
-//!   - Riwayat percakapan dengan markdown highlighter ringan & tool card berwarna diff
+//!   - Top status bar persisten dengan context-window pressure gauge (hijau/kuning/merah)
+//!   - Welcome hero dashboard 2-kolom saat riwayat kosong
+//!   - Riwayat percakapan dengan markdown + syntax highlighting blok kode & tool card berwarna diff
 //!   - Live ActivityPanel berbingkai (spinner, fase, ronde, timer, reasoning, run_bash stdout)
-//!   - Interactive Slash Command Popup saat mengetik `/` (filter live, ↑↓, Tab, Enter, Esc)
-//!   - Rounded input box dengan padding lega & posisi kursor akurat + footer keybind
-//!   - Overlay modal ConfirmDialog & ModelPicker
+//!   - Popup autocomplete `/` (Slash Commands) dan `@` (Workspace Files patuh `.gitignore`)
+//!   - Input box multi-baris dinamis (Shift+Enter / bracketed paste) dengan kursor akurat
+//!   - Overlay modal ConfirmDialog & Unified Interactive Picker (`/model`, `/resume`, `/undo`, `/skills`)
 
 use crate::application::slash_commands::SlashCommandSpec;
 use crate::domain::conversation::message::RenderBlock;
@@ -42,22 +42,45 @@ pub struct ActivityState {
     pub live_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Model,
+    Resume,
+    Undo,
+    Skill,
+}
+
 #[derive(Debug, Clone)]
-pub struct ModelPickerState {
-    pub models: Vec<String>,
+pub struct PickerItem {
+    pub id: String,
+    pub primary: String,
+    pub secondary: String,
+    pub badge: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListPickerState {
+    pub kind: PickerKind,
+    pub title: String,
+    pub allow_literal: bool,
+    pub items: Vec<PickerItem>,
     pub filter: String,
     pub index: usize,
 }
 
-impl ModelPickerState {
-    pub fn filtered(&self) -> Vec<&String> {
+impl ListPickerState {
+    pub fn filtered(&self) -> Vec<&PickerItem> {
         if self.filter.is_empty() {
-            self.models.iter().collect()
+            self.items.iter().collect()
         } else {
             let f = self.filter.to_lowercase();
-            self.models
+            self.items
                 .iter()
-                .filter(|m| m.to_lowercase().contains(&f))
+                .filter(|it| {
+                    it.primary.to_lowercase().contains(&f)
+                        || it.secondary.to_lowercase().contains(&f)
+                        || it.id.to_lowercase().contains(&f)
+                })
                 .collect()
         }
     }
@@ -71,11 +94,20 @@ pub struct DashboardMeta {
     pub skill_count: usize,
     pub saved_sessions: usize,
     pub recent_session_preview: Option<String>,
+    pub perm_rules_count: usize,
+    pub ctx_label: String,
+    pub ctx_pct: u8,
 }
 
 pub struct SlashPopupSnapshot<'a> {
     pub query: &'a str,
     pub items: &'a [&'static SlashCommandSpec],
+    pub selected: usize,
+}
+
+pub struct FilePopupSnapshot<'a> {
+    pub query: &'a str,
+    pub items: &'a [String],
     pub selected: usize,
 }
 
@@ -94,8 +126,9 @@ pub struct UiSnapshot<'a> {
     pub elapsed_ms: u64,
     pub activity: &'a ActivityState,
     pub confirm_question: Option<&'a str>,
-    pub model_picker: Option<&'a ModelPickerState>,
+    pub list_picker: Option<&'a ListPickerState>,
     pub slash_popup: Option<SlashPopupSnapshot<'a>>,
+    pub file_popup: Option<FilePopupSnapshot<'a>>,
     pub input: &'a str,
     pub cursor: usize,
     pub scroll_from_bottom: u16,
@@ -120,7 +153,11 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
     }
 
     let top_h: u16 = if area.height >= 12 { 2 } else { 0 };
-    let input_h: u16 = 4;
+
+    // Tinggi dinamis kotak input multi-baris (1..=6 baris teks + 2 border + 1 footer)
+    let input_line_count = state.input.split('\n').count().clamp(1, 6) as u16;
+    let input_box_h = input_line_count + 2;
+    let input_h = (input_box_h + 1).min(area.height.saturating_sub(top_h + 3).max(4));
 
     let activity_h: u16 = if state.busy {
         let mut h = 3u16;
@@ -140,9 +177,16 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
     let avail_above_input = area
         .height
         .saturating_sub(top_h + input_h + activity_h + 3);
-    let slash_h: u16 = if let Some(ref popup) = state.slash_popup {
+    let popup_h: u16 = if let Some(ref popup) = state.slash_popup {
         let rows = popup.items.len().clamp(1, 8) as u16;
-        (rows + 2).min(avail_above_input).max(if avail_above_input >= 3 { 3 } else { 0 })
+        (rows + 2)
+            .min(avail_above_input)
+            .max(if avail_above_input >= 3 { 3 } else { 0 })
+    } else if let Some(ref fpop) = state.file_popup {
+        let rows = fpop.items.len().clamp(1, 8) as u16;
+        (rows + 2)
+            .min(avail_above_input)
+            .max(if avail_above_input >= 3 { 3 } else { 0 })
     } else {
         0
     };
@@ -153,7 +197,7 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
             Constraint::Length(top_h),
             Constraint::Min(3),
             Constraint::Length(activity_h),
-            Constraint::Length(slash_h),
+            Constraint::Length(popup_h),
             Constraint::Length(input_h),
         ])
         .split(area);
@@ -172,19 +216,21 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
         render_activity(frame, chunks[2], state);
     }
 
-    if let Some(ref popup) = state.slash_popup {
-        if slash_h >= 3 {
+    if popup_h >= 3 {
+        if let Some(ref popup) = state.slash_popup {
             render_slash_popup(frame, chunks[3], popup);
+        } else if let Some(ref fpop) = state.file_popup {
+            render_file_popup(frame, chunks[3], fpop);
         }
     }
 
     render_input_and_footer(frame, chunks[4], state);
 
-    // Overlay modal (ConfirmDialog atau ModelPicker)
+    // Overlay modal (ConfirmDialog atau Unified ListPicker)
     if let Some(question) = state.confirm_question {
         render_confirm_overlay(frame, area, question);
-    } else if let Some(picker) = state.model_picker {
-        render_model_picker_overlay(frame, area, picker, state.model);
+    } else if let Some(picker) = state.list_picker {
+        render_list_picker_overlay(frame, area, picker);
     }
 }
 
@@ -241,10 +287,19 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             Style::default().fg(TEXT_MUTED),
         ));
     }
-    right_spans.push(Span::styled(
-        format!(" · {} ", state.footer_usage),
-        Style::default().fg(TEXT_SOFT),
-    ));
+    let ctx_color = if state.meta.ctx_pct >= 80 {
+        ACCENT_RED
+    } else if state.meta.ctx_pct >= 60 {
+        ACCENT_AMBER
+    } else {
+        TEXT_SOFT
+    };
+    let ctx_text = if state.meta.ctx_label.is_empty() {
+        format!(" · {} ", state.footer_usage)
+    } else {
+        format!(" · {} ", state.meta.ctx_label)
+    };
+    right_spans.push(Span::styled(ctx_text, Style::default().fg(ctx_color)));
 
     let right_line = Line::from(right_spans);
     let right_w = (right_line.width() as u16 + 1).min(area.width.saturating_sub(12));
@@ -267,13 +322,13 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
 }
 
 fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
-    // Bungkus konten welcome dengan margin horizontal ringan dan diposisikan rapi
     let pad_x: u16 = if area.width >= 96 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).min(118);
     let start_x = area.x + area.width.saturating_sub(inner_w) / 2;
 
-    let wide = inner_w >= 78 && area.height >= 15;
-    let total_h: u16 = if wide { 17 } else { 14 };
+    let any_popup = state.slash_popup.is_some() || state.file_popup.is_some();
+    let wide = inner_w >= 78 && area.height >= 15 && !any_popup;
+    let total_h: u16 = if wide { 17 } else { 10 };
     let start_y = if area.height > total_h + 2 {
         area.y + (area.height - total_h) / 3
     } else {
@@ -292,7 +347,6 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
         .constraints([Constraint::Length(banner_h), Constraint::Min(0)])
         .split(canvas);
 
-    // 1. Hero Banner Card
     let banner_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -337,25 +391,30 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             Span::styled(" ██    ██ ", Style::default().fg(ACCENT_CYAN)),
             Span::raw("  "),
             Span::styled("Tips: ", Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD)),
-            Span::styled("Ketik ", Style::default().fg(TEXT_MUTED)),
             Span::styled("/", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-            Span::styled(" untuk menu perintah interaktif · ", Style::default().fg(TEXT_MUTED)),
-            Span::styled("Shift+Tab", Style::default().fg(ACCENT_GREEN)),
-            Span::styled(" ganti mode", Style::default().fg(TEXT_MUTED)),
+            Span::styled(" perintah · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("@", Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD)),
+            Span::styled(" sisipkan file · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Shift+Enter", Style::default().fg(ACCENT_GREEN)),
+            Span::styled(" baris baru · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("↑↓", Style::default().fg(TEXT_SOFT)),
+            Span::styled(" riwayat", Style::default().fg(TEXT_MUTED)),
         ]),
     ];
     frame.render_widget(Paragraph::new(banner_lines).block(banner_block), sections[0]);
 
-    // 2. Two-column Info Cards (Status Lingkungan + Mulai Cepat)
     if sections[1].height >= 7 && wide {
         let card_h = sections[1].height.min(11);
         let cards_area = Rect::new(sections[1].x, sections[1].y, sections[1].width, card_h);
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Length(1), Constraint::Percentage(52)])
+            .constraints([
+                Constraint::Percentage(48),
+                Constraint::Length(1),
+                Constraint::Percentage(52),
+            ])
             .split(cards_area);
 
-        // Kiri: Status Lingkungan
         let status_block = Block::default()
             .title(Span::styled(
                 " ● Status Lingkungan ",
@@ -391,6 +450,11 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             }
             _ => format!("{} tersimpan", state.meta.saved_sessions),
         };
+        let perms_txt = if state.meta.perm_rules_count > 0 {
+            format!("{} aturan aktif (/config)", state.meta.perm_rules_count)
+        } else {
+            "default aman (/config)".to_string()
+        };
 
         let status_lines = vec![
             kv_line("Model", short_model(state.model), ACCENT_BLUE),
@@ -402,8 +466,17 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                 &format!("{} skill siap dimuat (/skills)", state.meta.skill_count),
                 if state.meta.skill_count > 0 { ACCENT_PURPLE } else { TEXT_MUTED },
             ),
+            kv_line("Izin", &perms_txt, TEXT_SOFT),
             kv_line("Riwayat", &sessions_txt, TEXT_SOFT),
-            kv_line("Konteks", state.footer_usage, ACCENT_AMBER),
+            kv_line(
+                "Konteks",
+                if state.meta.ctx_label.is_empty() {
+                    state.footer_usage
+                } else {
+                    &state.meta.ctx_label
+                },
+                ACCENT_AMBER,
+            ),
         ];
         frame.render_widget(
             Paragraph::new(status_lines)
@@ -412,10 +485,9 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             cols[0],
         );
 
-        // Kanan: Mulai Cepat (Perintah Slash)
         let quick_block = Block::default()
             .title(Span::styled(
-                " ◆ Mulai Cepat (ketik /) ",
+                " ◆ Mulai Cepat (ketik / atau @) ",
                 Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -424,13 +496,13 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             .padding(Padding::horizontal(1));
 
         let quick_rows = [
-            ("/model", "Pilih / ganti model LLM (picker)"),
-            ("/resume", "Lanjutkan sesi percakapan sebelumnya"),
-            ("/skills", "Lihat daftar skill & muat panduan"),
-            ("/mcp", "Cek server MCP & tool eksternal"),
+            ("/model", "Pilih / ganti model LLM (tersimpan)"),
+            ("/resume", "Buka picker sesi percakapan sebelumnya"),
+            ("/undo", "Buka picker checkpoint untuk rollback"),
+            ("/diff", "Lihat git status & diff workspace"),
+            ("/copy", "Salin jawaban asisten ke clipboard"),
+            ("/skills", "Buka picker skill & panduan proyek"),
             ("/sandbox", "Aktif/matikan sandbox OS run_bash"),
-            ("/undo", "Kembalikan file ke checkpoint"),
-            ("/stats", "Statistik token & estimasi biaya"),
             ("/help", "Tampilkan seluruh perintah & shortcut"),
         ];
         let quick_lines: Vec<Line<'static>> = quick_rows
@@ -451,30 +523,27 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                 .block(quick_block),
             cols[2],
         );
-    } else if sections[1].height >= 3 && state.slash_popup.is_none() {
-        // Fallback kompak untuk terminal sempit (sembunyikan saat popup `/` sudah terbuka)
+    } else if sections[1].height >= 3 && !any_popup {
         let compact_area = Rect::new(sections[1].x, sections[1].y, sections[1].width, 3);
         let compact_block = Block::default()
             .title(Span::styled(
-                " ◆ Ketik / untuk Menu Perintah ",
+                " ◆ Ketik / Perintah atau @ File ",
                 Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(BORDER_MUTED))
             .padding(Padding::horizontal(1));
-        let lines = vec![
-            Line::from(vec![
-                Span::styled("/model ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled("ganti model · ", Style::default().fg(TEXT_MUTED)),
-                Span::styled("/resume ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled("sesi · ", Style::default().fg(TEXT_MUTED)),
-                Span::styled("/undo ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled("pulihkan · ", Style::default().fg(TEXT_MUTED)),
-                Span::styled("/help ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled("bantuan", Style::default().fg(TEXT_MUTED)),
-            ]),
-        ];
+        let lines = vec![Line::from(vec![
+            Span::styled("/model ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled("model · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("/resume ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled("sesi · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("/diff ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled("git · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("/help ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled("bantuan", Style::default().fg(TEXT_MUTED)),
+        ])];
         frame.render_widget(Paragraph::new(lines).block(compact_block), compact_area);
     }
 }
@@ -575,7 +644,6 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
         }
     }
 
-    // Streaming live jawaban di bagian bawah riwayat
     if state.busy && !state.activity.live_text.is_empty() {
         push_markdown_lines(&mut lines, &state.activity.live_text, true);
         lines.push(Line::raw(""));
@@ -611,23 +679,25 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
     };
     let last_idx = raw_lines.len().saturating_sub(1);
     let mut in_code = false;
+    let mut code_lang = String::new();
 
     for (i, line) in raw_lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             in_code = !in_code;
             if in_code {
-                let lang = rest.trim();
-                let header = if lang.is_empty() {
+                code_lang = rest.trim().to_lowercase();
+                let header = if code_lang.is_empty() {
                     "┌─ code ────────────────────────".to_string()
                 } else {
-                    format!("┌─ {lang} ────────────────────────")
+                    format!("┌─ {code_lang} ────────────────────────")
                 };
                 out.push(Line::from(vec![
                     Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
                     Span::styled(header, Style::default().fg(BORDER_MUTED)),
                 ]));
             } else {
+                code_lang.clear();
                 out.push(Line::from(vec![
                     Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
                     Span::styled("└───────────────────────────────", Style::default().fg(BORDER_MUTED)),
@@ -639,10 +709,7 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
         let mut spans: Vec<Span<'static>> = vec![Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN))];
         if in_code {
             spans.push(Span::styled("│ ", Style::default().fg(BORDER_MUTED)));
-            spans.push(Span::styled(
-                (*line).to_string(),
-                Style::default().fg(Color::Rgb(214, 228, 248)).bg(SURFACE_CODE),
-            ));
+            spans.extend(highlight_code_line(&code_lang, line));
         } else if let Some(h) = trimmed
             .strip_prefix("### ")
             .or_else(|| trimmed.strip_prefix("## "))
@@ -662,6 +729,12 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
             }
             spans.push(Span::styled("• ", Style::default().fg(ACCENT_CYAN)));
             spans.extend(parse_inline_spans(bullet));
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            spans.push(Span::styled((*line).to_string(), Style::default().fg(ACCENT_GREEN)));
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            spans.push(Span::styled((*line).to_string(), Style::default().fg(ACCENT_RED)));
+        } else if line.starts_with("@@") {
+            spans.push(Span::styled((*line).to_string(), Style::default().fg(ACCENT_CYAN)));
         } else {
             spans.extend(parse_inline_spans(line));
         }
@@ -671,6 +744,209 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
         }
         out.push(Line::from(spans));
     }
+}
+
+/// Syntax highlighter ringan berbasis lexer karakter untuk Rust, JS/TS, Python, Bash, JSON, TOML/YAML, Go, SQL.
+fn highlight_code_line(lang: &str, line: &str) -> Vec<Span<'static>> {
+    let base_fg = Color::Rgb(214, 228, 248);
+    let comment_style = Style::default()
+        .fg(Color::Rgb(112, 128, 152))
+        .bg(SURFACE_CODE)
+        .add_modifier(Modifier::ITALIC);
+    let string_style = Style::default().fg(ACCENT_GREEN).bg(SURFACE_CODE);
+    let kw_style = Style::default()
+        .fg(ACCENT_PURPLE)
+        .bg(SURFACE_CODE)
+        .add_modifier(Modifier::BOLD);
+    let type_style = Style::default().fg(ACCENT_CYAN).bg(SURFACE_CODE);
+    let num_style = Style::default().fg(ACCENT_AMBER).bg(SURFACE_CODE);
+    let plain_style = Style::default().fg(base_fg).bg(SURFACE_CODE);
+
+    let hash_comment = matches!(
+        lang,
+        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml" | "yml"
+    );
+    let dash_comment = lang == "sql";
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        // Komentar baris penuh (`//`, `#`, `--`)
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, comment_style));
+            break;
+        }
+        if hash_comment && chars[i] == '#' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, comment_style));
+            break;
+        }
+        if dash_comment && i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] == '-' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, comment_style));
+            break;
+        }
+
+        // String literal (`"..."` atau `'...'`)
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let s: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(s, string_style));
+            continue;
+        }
+
+        // Angka literal
+        if chars[i].is_ascii_digit()
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+        {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            {
+                i += 1;
+            }
+            let s: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(s, num_style));
+            continue;
+        }
+
+        // Identifier / keyword / tipe
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let style = if is_code_keyword(&word) {
+                kw_style
+            } else if word
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+                && word.chars().any(|c| c.is_ascii_lowercase())
+            {
+                type_style
+            } else {
+                plain_style
+            };
+            spans.push(Span::styled(word, style));
+            continue;
+        }
+
+        // Karakter lain dikelompokkan
+        let start = i;
+        i += 1;
+        while i < chars.len()
+            && !chars[i].is_ascii_alphanumeric()
+            && chars[i] != '_'
+            && chars[i] != '"'
+            && chars[i] != '\''
+            && chars[i] != '/'
+            && !(hash_comment && chars[i] == '#')
+            && !(dash_comment && chars[i] == '-')
+        {
+            i += 1;
+        }
+        let s: String = chars[start..i].iter().collect();
+        spans.push(Span::styled(s, plain_style));
+    }
+
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), plain_style));
+    }
+    spans
+}
+
+fn is_code_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "fn" | "pub"
+            | "let"
+            | "mut"
+            | "const"
+            | "static"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "use"
+            | "mod"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "in"
+            | "break"
+            | "continue"
+            | "return"
+            | "async"
+            | "await"
+            | "move"
+            | "where"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "null"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "function"
+            | "var"
+            | "class"
+            | "import"
+            | "export"
+            | "from"
+            | "default"
+            | "try"
+            | "catch"
+            | "throw"
+            | "new"
+            | "def"
+            | "elif"
+            | "pass"
+            | "with"
+            | "as"
+            | "yield"
+            | "lambda"
+            | "func"
+            | "package"
+            | "defer"
+            | "go"
+            | "chan"
+            | "interface"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "JOIN"
+            | "LIMIT"
+            | "ORDER"
+            | "GROUP"
+    )
 }
 
 /// Parser inline markdown sederhana untuk `code` dan **bold** tanpa alokasi berat.
@@ -875,7 +1151,6 @@ fn render_slash_popup(frame: &mut Frame<'_>, area: Rect, popup: &SlashPopupSnaps
             let args_col = format!("{:<10}", spec.args);
             let cat_col = format!("[{}]", spec.category);
 
-            // Hitung ruang deskripsi agar kategori sejajar rapi di kanan
             let used = 2 + 13 + 10 + cat_col.len() + 2;
             let desc_max = inner_w.saturating_sub(used);
             let desc_text = if desc_max > 3 {
@@ -931,16 +1206,103 @@ fn render_slash_popup(frame: &mut Frame<'_>, area: Rect, popup: &SlashPopupSnaps
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn render_file_popup(frame: &mut Frame<'_>, area: Rect, popup: &FilePopupSnapshot<'_>) {
+    frame.render_widget(Clear, area);
+
+    let max_rows = area.height.saturating_sub(2) as usize;
+    let total = popup.items.len();
+    let idx = popup.selected.min(total.saturating_sub(1));
+
+    let counter = if total == 0 {
+        "0 file".to_string()
+    } else {
+        format!("{}/{}", idx + 1, total)
+    };
+
+    let title_top = Line::from(vec![
+        Span::styled(
+            " @ File Workspace ",
+            Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("({counter}) "), Style::default().fg(TEXT_MUTED)),
+    ]);
+    let title_bottom = Line::from(vec![Span::styled(
+        " ↑↓ pilih · Tab/Enter sisipkan path · Esc tutup ",
+        Style::default().fg(TEXT_MUTED),
+    )]);
+
+    let block = Block::default()
+        .title(title_top)
+        .title_bottom(title_bottom)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_PURPLE))
+        .padding(Padding::horizontal(1));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if total == 0 {
+        lines.push(Line::from(vec![
+            Span::styled("  Tidak ada file cocok dengan ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                format!("@{}", popup.query),
+                Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        let visible_n = max_rows.max(1);
+        let start = idx
+            .saturating_sub(visible_n / 2)
+            .min(total.saturating_sub(visible_n));
+        let end = (start + visible_n).min(total);
+        let inner_w = area.width.saturating_sub(4) as usize;
+
+        for (offset, file_path) in popup.items[start..end].iter().enumerate() {
+            let real_idx = start + offset;
+            let selected = real_idx == idx;
+            let row_bg = if selected { SURFACE_SELECT } else { Color::Reset };
+            let marker = if selected { "▸ " } else { "  " };
+            let shown = truncate_chars(file_path, inner_w.saturating_sub(4));
+            let pad = inner_w.saturating_sub(2 + shown.chars().count());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    marker.to_string(),
+                    Style::default()
+                        .fg(ACCENT_PURPLE)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(if selected { Color::White } else { TEXT_SOFT })
+                        .bg(row_bg)
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+            ]));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
+    let box_h = area.height.saturating_sub(1).max(3);
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(1)])
+        .constraints([Constraint::Length(box_h), Constraint::Length(1)])
         .split(area);
 
     let border_color = if state.busy {
         BORDER_MUTED
     } else if state.slash_popup.is_some() {
         ACCENT_CYAN
+    } else if state.file_popup.is_some() {
+        ACCENT_PURPLE
     } else {
         ACCENT_BLUE
     };
@@ -951,6 +1313,7 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
         ACCENT_AMBER
     };
 
+    let total_input_lines = state.input.split('\n').count();
     let top_left = if state.busy {
         Line::from(vec![Span::styled(
             " ● Agent sedang bekerja… (Esc hentikan · /quit atau Ctrl+C keluar) ",
@@ -961,13 +1324,29 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
             " / Mode Perintah ",
             Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
         )])
+    } else if state.file_popup.is_some() {
+        Line::from(vec![Span::styled(
+            " @ Sisipkan File ",
+            Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+        )])
+    } else if total_input_lines > 1 {
+        Line::from(vec![
+            Span::styled(" ❯ ", Style::default().fg(ACCENT_CYAN)),
+            Span::styled(
+                format!("Pesan ({total_input_lines} baris) "),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· Enter kirim · Shift+Enter baris baru ", Style::default().fg(TEXT_MUTED)),
+        ])
     } else {
         Line::from(vec![
             Span::styled(" ❯ ", Style::default().fg(ACCENT_CYAN)),
             Span::styled("Pesan", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            Span::styled(" · ketik ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
             Span::styled("/", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-            Span::styled(" untuk perintah ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(" perintah · ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("@", Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD)),
+            Span::styled(" file ", Style::default().fg(TEXT_MUTED)),
         ])
     };
 
@@ -987,50 +1366,32 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
         .border_style(Style::default().fg(border_color))
         .padding(Padding::horizontal(1));
 
-    let input_line = if !state.input.is_empty() {
-        let chars: Vec<char> = state.input.chars().collect();
-        let cur = state.cursor.min(chars.len());
-        let before: String = chars[..cur].iter().collect();
-        let at_cur: String = if cur < chars.len() {
-            chars[cur].to_string()
-        } else {
-            " ".to_string()
-        };
-        let after: String = if cur < chars.len() {
-            chars[cur + 1..].iter().collect()
-        } else {
-            String::new()
-        };
-        let mut spans = vec![
-            Span::styled("❯ ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
-            Span::styled(before, Style::default().fg(Color::White)),
-            Span::styled(at_cur, Style::default().bg(ACCENT_CYAN).fg(Color::Black)),
-        ];
-        if !after.is_empty() {
-            spans.push(Span::styled(after, Style::default().fg(Color::White)));
-        }
-        Line::from(spans)
+    let inner_h = box_h.saturating_sub(2).max(1) as usize;
+    let input_lines: Vec<Line<'static>> = if !state.input.is_empty() {
+        render_multiline_input_lines(state.input, state.cursor, inner_h)
     } else {
-        let placeholder = if state.confirm_question.is_some() || state.model_picker.is_some() {
+        let placeholder = if state.confirm_question.is_some() || state.list_picker.is_some() {
             "pilih opsi pada dialog di atas…"
         } else {
-            "Ketik pesan atau / untuk daftar perintah…"
+            "Ketik pesan, / perintah, atau @ file…"
         };
-        Line::from(vec![
+        vec![Line::from(vec![
             Span::styled("❯ ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
             Span::styled(placeholder, Style::default().fg(TEXT_MUTED)),
-        ])
+        ])]
     };
-    frame.render_widget(Paragraph::new(input_line).block(input_block), rows[0]);
+    frame.render_widget(Paragraph::new(input_lines).block(input_block), rows[0]);
 
-    // Footer kiri & kanan (lebar dinamis agar tidak saling menimpa pada model panjang)
+    // Footer kiri & kanan dengan lebar dinamis
     let left = Line::from(vec![
         Span::styled(" /", Style::default().fg(ACCENT_CYAN)),
-        Span::styled(" perintah · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled("Shift+Tab", Style::default().fg(TEXT_SOFT)),
-        Span::styled(" mode · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled("PgUp/PgDn", Style::default().fg(TEXT_SOFT)),
-        Span::styled(" scroll · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(" cmd · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("@", Style::default().fg(ACCENT_PURPLE)),
+        Span::styled(" file · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Shift+Enter", Style::default().fg(TEXT_SOFT)),
+        Span::styled(" baris · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("↑↓", Style::default().fg(TEXT_SOFT)),
+        Span::styled(" riwayat · ", Style::default().fg(TEXT_MUTED)),
         Span::styled("Ctrl+C", Style::default().fg(TEXT_SOFT)),
         Span::styled(" keluar", Style::default().fg(TEXT_MUTED)),
     ]);
@@ -1060,10 +1421,81 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
     );
 }
 
+fn render_multiline_input_lines(input: &str, cursor: usize, max_visible: usize) -> Vec<Line<'static>> {
+    let chars: Vec<char> = input.chars().collect();
+    let cur = cursor.min(chars.len());
+
+    // Pecah ke baris per `\n` sambil mencatat indeks baris & kolom kursor
+    let mut raw_lines: Vec<Vec<char>> = vec![Vec::new()];
+    let mut cur_row = 0usize;
+    let mut cur_col = 0usize;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx == cur {
+            cur_row = raw_lines.len() - 1;
+            cur_col = raw_lines[cur_row].len();
+        }
+        if ch == '\n' {
+            raw_lines.push(Vec::new());
+        } else {
+            raw_lines.last_mut().unwrap().push(ch);
+        }
+    }
+    if cur == chars.len() {
+        cur_row = raw_lines.len() - 1;
+        cur_col = raw_lines[cur_row].len();
+    }
+
+    let total = raw_lines.len();
+    let start = if total <= max_visible || cur_row < max_visible {
+        0
+    } else {
+        cur_row + 1 - max_visible
+    };
+    let end = (start + max_visible).min(total);
+
+    let mut out = Vec::new();
+    for (row_idx, row_chars) in raw_lines.iter().enumerate().take(end).skip(start) {
+        let prefix = if row_idx == 0 { "❯ " } else { "· " };
+        let prefix_color = if row_idx == 0 { ACCENT_CYAN } else { BORDER_MUTED };
+        let mut spans = vec![Span::styled(
+            prefix.to_string(),
+            Style::default().fg(prefix_color).add_modifier(Modifier::BOLD),
+        )];
+        if row_idx == cur_row {
+            let before: String = row_chars[..cur_col].iter().collect();
+            let at_cur: String = if cur_col < row_chars.len() {
+                row_chars[cur_col].to_string()
+            } else {
+                " ".to_string()
+            };
+            let after: String = if cur_col < row_chars.len() {
+                row_chars[cur_col + 1..].iter().collect()
+            } else {
+                String::new()
+            };
+            if !before.is_empty() {
+                spans.push(Span::styled(before, Style::default().fg(Color::White)));
+            }
+            spans.push(Span::styled(
+                at_cur,
+                Style::default().bg(ACCENT_CYAN).fg(Color::Black),
+            ));
+            if !after.is_empty() {
+                spans.push(Span::styled(after, Style::default().fg(Color::White)));
+            }
+        } else {
+            let line_str: String = row_chars.iter().collect();
+            spans.push(Span::styled(line_str, Style::default().fg(Color::White)));
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let h = height.min(area.height.saturating_sub(2)).max(3);
     let y = area.y + area.height.saturating_sub(h) / 2;
-    let w = (area.width * percent_x / 100).max(34).min(area.width);
+    let w = (area.width * percent_x / 100).max(38).min(area.width);
     let x = area.x + area.width.saturating_sub(w) / 2;
     Rect::new(x, y, w, h)
 }
@@ -1090,18 +1522,24 @@ fn render_confirm_overlay(frame: &mut Frame<'_>, area: Rect, question: &str) {
     lines.push(Line::from(vec![
         Span::styled(
             " y / Enter ",
-            Style::default().bg(ACCENT_GREEN).fg(Color::Black).add_modifier(Modifier::BOLD),
+            Style::default()
+                .bg(ACCENT_GREEN)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" lanjutkan   ", Style::default().fg(TEXT_SOFT)),
         Span::styled(
             " n / Esc ",
-            Style::default().bg(ACCENT_RED).fg(Color::Black).add_modifier(Modifier::BOLD),
+            Style::default()
+                .bg(ACCENT_RED)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" batalkan", Style::default().fg(TEXT_SOFT)),
     ]));
     let block = Block::default()
         .title(Span::styled(
-            " ⚠ Konfirmasi Eksekusi ",
+            " ● Konfirmasi Eksekusi ",
             Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -1114,12 +1552,7 @@ fn render_confirm_overlay(frame: &mut Frame<'_>, area: Rect, question: &str) {
     );
 }
 
-fn render_model_picker_overlay(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    picker: &ModelPickerState,
-    active_model: &str,
-) {
+fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPickerState) {
     const MAX_VISIBLE: usize = 10;
     let filtered = picker.filtered();
     let idx = picker.index.min(filtered.len().saturating_sub(1));
@@ -1128,15 +1561,22 @@ fn render_model_picker_overlay(
         .min(filtered.len().saturating_sub(MAX_VISIBLE));
     let visible = &filtered[start..(start + MAX_VISIBLE).min(filtered.len())];
 
-    let rect = centered_rect(82, (visible.len() as u16).max(2) + 6, area);
+    let rect = centered_rect(84, (visible.len() as u16).max(2) + 6, area);
     frame.render_widget(Clear, rect);
+
+    let border_col = match picker.kind {
+        PickerKind::Model => ACCENT_CYAN,
+        PickerKind::Resume => ACCENT_BLUE,
+        PickerKind::Undo => ACCENT_AMBER,
+        PickerKind::Skill => ACCENT_PURPLE,
+    };
 
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(TEXT_MUTED)),
             Span::styled(
                 if picker.filter.is_empty() {
-                    "(ketik nama model atau nomor)".to_string()
+                    "(ketik untuk menyaring atau nomor)".to_string()
                 } else {
                     picker.filter.clone()
                 },
@@ -1151,34 +1591,56 @@ fn render_model_picker_overlay(
     ];
 
     if visible.is_empty() {
-        lines.push(Line::styled(
+        let msg = if picker.allow_literal && !picker.filter.trim().is_empty() {
             format!(
                 "  Tidak ada yang cocok — Enter untuk memakai \"{}\" sebagai ID literal",
                 picker.filter
-            ),
-            Style::default().fg(ACCENT_AMBER),
-        ));
+            )
+        } else {
+            "  Tidak ada item yang cocok".to_string()
+        };
+        lines.push(Line::styled(msg, Style::default().fg(ACCENT_AMBER)));
     } else {
-        for (i, m) in visible.iter().enumerate() {
+        let inner_w = rect.width.saturating_sub(4) as usize;
+        for (i, item) in visible.iter().enumerate() {
             let real_idx = start + i;
             let selected = real_idx == idx;
             let row_bg = if selected { SURFACE_SELECT } else { Color::Reset };
             let marker = if selected { "▸ " } else { "  " };
-            let active_badge = if m.as_str() == active_model {
-                "  ★ aktif"
+            let num = format!("{marker}{:>2}. ", real_idx + 1);
+            let badge_str = if item.badge.is_empty() {
+                String::new()
             } else {
-                ""
+                format!("  {}", item.badge)
             };
+            let sec_str = if item.secondary.is_empty() {
+                String::new()
+            } else {
+                format!("  — {}", item.secondary)
+            };
+            let avail_sec = inner_w
+                .saturating_sub(num.chars().count() + item.primary.chars().count() + badge_str.chars().count());
+            let clipped_sec = if avail_sec > 4 && !sec_str.is_empty() {
+                truncate_chars(&sec_str, avail_sec)
+            } else {
+                String::new()
+            };
+            let used = num.chars().count()
+                + item.primary.chars().count()
+                + clipped_sec.chars().count()
+                + badge_str.chars().count();
+            let pad = inner_w.saturating_sub(used);
+
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{marker}{:>2}. ", real_idx + 1),
+                    num,
                     Style::default()
-                        .fg(if selected { ACCENT_CYAN } else { TEXT_MUTED })
+                        .fg(if selected { border_col } else { TEXT_MUTED })
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    (*m).clone(),
+                    item.primary.clone(),
                     Style::default()
                         .fg(if selected { Color::White } else { TEXT_SOFT })
                         .bg(row_bg)
@@ -1189,9 +1651,13 @@ fn render_model_picker_overlay(
                         }),
                 ),
                 Span::styled(
-                    active_badge.to_string(),
-                    Style::default().fg(ACCENT_GREEN).bg(row_bg),
+                    clipped_sec,
+                    Style::default()
+                        .fg(if selected { TEXT_SOFT } else { TEXT_MUTED })
+                        .bg(row_bg),
                 ),
+                Span::styled(badge_str, Style::default().fg(ACCENT_GREEN).bg(row_bg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
             ]));
         }
     }
@@ -1199,29 +1665,29 @@ fn render_model_picker_overlay(
     lines.push(Line::raw(""));
     lines.push(Line::styled(
         format!(
-            "↑/↓ geser · Enter pilih · Esc batal ({} model)",
+            "↑/↓ atau scroll geser · Enter pilih · Esc batal ({} item)",
             filtered.len()
         ),
         Style::default().fg(TEXT_MUTED),
     ));
 
-    let title = format!(" ◆ Pilih Model (aktif: {}) ", short_model(active_model));
     let block = Block::default()
         .title(Span::styled(
-            title,
-            Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
+            format!(" ◆ {} ", picker.title),
+            Style::default().fg(border_col).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT_CYAN))
+        .border_style(Style::default().fg(border_col))
         .padding(Padding::horizontal(1));
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
+    let total = s.chars().count();
     for (i, ch) in s.chars().enumerate() {
-        if i + 1 >= max_chars && s.chars().count() > max_chars {
+        if i + 1 >= max_chars && total > max_chars {
             out.push('…');
             break;
         }

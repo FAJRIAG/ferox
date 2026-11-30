@@ -5,11 +5,11 @@ use crate::domain::policy::glob::glob_to_regex;
 use crate::domain::ports::{BeforeWriteFn, ConfirmFn, FsToolsPort};
 use anyhow::Result;
 use async_trait::async_trait;
+use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const MAX_READ_BYTES: u64 = 256 * 1024;
 const MAX_WALK_FILES: usize = 5000;
@@ -26,35 +26,126 @@ fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn walk_files(root: &Path) -> Vec<String> {
+/// Pemindaian file mematuhi `.gitignore`, `.git/info/exclude`, dan melewati direktori build/VCS.
+fn walk_files(root: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let iter = WalkDir::new(root)
+    let max_files = limit.min(MAX_WALK_FILES);
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
         .follow_links(false)
-        .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
             }
-            if e.file_type().is_dir() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let name = e.file_name().to_string_lossy();
-                if matches!(name.as_ref(), "node_modules" | ".git" | "target") || name.starts_with('.') {
+                if matches!(name.as_ref(), "node_modules" | ".git" | "target" | ".next" | "dist") {
                     return false;
                 }
             }
             true
         });
 
-    for entry in iter.flatten() {
-        if out.len() >= MAX_WALK_FILES {
+    for entry in builder.build().flatten() {
+        if out.len() >= max_files {
             break;
         }
-        if entry.file_type().is_file() {
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             if let Ok(rel) = entry.path().strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
     out
+}
+
+/// Fallback pencocokan unik berbasis baris (mengabaikan perbedaan spasi/indentasi tipis)
+/// hanya bila tepat 1 blok yang cocok agar edit tidak pernah ambigu.
+fn apply_unique_trimmed_edit(src: &str, old_str: &str, new_str: &str) -> Option<String> {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    if old_lines.is_empty() {
+        return None;
+    }
+    let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
+    if old_trimmed.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+
+    // Kumpulkan rentang byte tiap baris (termasuk line ending `\n` / `\r\n`)
+    let mut line_spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for seg in src.split_inclusive('\n') {
+        let end = pos + seg.len();
+        let body = seg.trim_end_matches(['\r', '\n']);
+        line_spans.push((pos, end, body));
+        pos = end;
+    }
+    if pos < src.len() {
+        line_spans.push((pos, src.len(), &src[pos..]));
+    }
+    if line_spans.len() < old_trimmed.len() {
+        return None;
+    }
+
+    let mut matches: Vec<(usize, usize, String)> = Vec::new();
+    let n = old_trimmed.len();
+    for i in 0..=(line_spans.len() - n) {
+        let mut ok = true;
+        for j in 0..n {
+            if line_spans[i + j].2.trim() != old_trimmed[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let start_b = line_spans[i].0;
+            let end_b = line_spans[i + n - 1].1;
+            let file_indent: String = line_spans[i]
+                .2
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            matches.push((start_b, end_b, file_indent));
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+
+    let (start_b, end_b, file_indent) = matches.pop()?;
+    let old_indent: String = old_lines[0]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    let trailing_nl = src[start_b..end_b].ends_with('\n');
+
+    let mut adjusted = String::new();
+    let new_lines: Vec<&str> = new_str.lines().collect();
+    for (idx, line) in new_lines.iter().enumerate() {
+        if idx > 0 {
+            adjusted.push('\n');
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let stripped = line.strip_prefix(&old_indent).unwrap_or(line);
+        adjusted.push_str(&file_indent);
+        adjusted.push_str(stripped);
+    }
+    if trailing_nl && !adjusted.ends_with('\n') {
+        adjusted.push('\n');
+    }
+
+    let mut next = String::with_capacity(src.len() + adjusted.len());
+    next.push_str(&src[..start_b]);
+    next.push_str(&adjusted);
+    next.push_str(&src[end_b..]);
+    Some(next)
 }
 
 #[async_trait]
@@ -142,22 +233,32 @@ impl FsToolsPort for StdFsTools {
         let p = resolve_path(cwd, raw);
         let src = fs::read_to_string(&p)?;
         let count = src.matches(old_str).count();
-        if count == 0 {
-            return Ok(format!(
-                "ERROR: old_string not found in {raw}. Read the file again and copy the text exactly, including whitespace."
-            ));
-        }
-        if count > 1 && !replace_all {
+        let (next, effective_count, fuzzy_used) = if count == 0 {
+            if !replace_all {
+                if let Some(patched) = apply_unique_trimmed_edit(&src, old_str, new_str) {
+                    (patched, 1usize, true)
+                } else {
+                    return Ok(format!(
+                        "ERROR: old_string not found in {raw}. Read the file again and copy the text exactly, including whitespace."
+                    ));
+                }
+            } else {
+                return Ok(format!(
+                    "ERROR: old_string not found in {raw}. Read the file again and copy the text exactly, including whitespace."
+                ));
+            }
+        } else if count > 1 && !replace_all {
             return Ok(format!(
                 "ERROR: old_string occurs {count} times in {raw}. Add surrounding context to make it unique, or set replace_all=true."
             ));
-        }
-
-        // Rust `str::replace` / `str::replacen` adalah literal 100% (tidak mengkorupsi `$&`/`$$`/`$1`).
-        let next = if replace_all && count > 1 {
-            src.replace(old_str, new_str)
         } else {
-            src.replacen(old_str, new_str, 1)
+            // Rust `str::replace` / `str::replacen` adalah literal 100% (tidak mengkorupsi `$&`/`$$`/`$1`).
+            let replaced = if replace_all && count > 1 {
+                src.replace(old_str, new_str)
+            } else {
+                src.replacen(old_str, new_str, 1)
+            };
+            (replaced, count, false)
         };
 
         let diff = diff_text(&src, &next, 40).unwrap_or_else(|| {
@@ -174,9 +275,10 @@ impl FsToolsPort for StdFsTools {
             cb(&p);
         }
         fs::write(&p, &next)?;
+        let fuzzy_note = if fuzzy_used { " (whitespace-tolerant match)" } else { "" };
         Ok(format!(
-            "edited {raw} ({count} occurrence{} replaced)",
-            if count > 1 { "s" } else { "" }
+            "edited {raw} ({effective_count} occurrence{} replaced{fuzzy_note})",
+            if effective_count > 1 { "s" } else { "" }
         ))
     }
 
@@ -211,7 +313,7 @@ impl FsToolsPort for StdFsTools {
         let base_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let base = resolve_path(cwd, base_raw);
         let re = glob_to_regex(pat)?;
-        let hits: Vec<String> = walk_files(&base)
+        let hits: Vec<String> = walk_files(&base, MAX_WALK_FILES)
             .into_iter()
             .filter(|f| re.is_match(f))
             .collect();
@@ -251,7 +353,7 @@ impl FsToolsPort for StdFsTools {
                 });
             vec![(display, target.clone())]
         } else {
-            walk_files(&target)
+            walk_files(&target, MAX_WALK_FILES)
                 .into_iter()
                 .map(|rel| {
                     let full = target.join(&rel);
@@ -298,5 +400,11 @@ impl FsToolsPort for StdFsTools {
         } else {
             Ok(lines.join("\n"))
         }
+    }
+
+    fn list_workspace_files(&self, cwd: &Path, limit: usize) -> Vec<String> {
+        let mut files = walk_files(cwd, limit);
+        files.sort();
+        files
     }
 }

@@ -1,6 +1,8 @@
 //! Application Service — definisi 10 tool bawaan (`tool_defs`) & dispatcher eksekusi berbasis Ports.
 
-use crate::domain::policy::security::is_risky_command;
+use crate::domain::policy::security::{
+    evaluate_bash_permission, PermissionDecision, PermissionRules,
+};
 use crate::domain::ports::{
     BeforeWriteFn, ConfirmFn, FsToolsPort, McpGatewayPort, OutputFn, ShellRunnerPort,
     SkillRepoPort, WebClientPort,
@@ -164,54 +166,28 @@ pub fn builtin_tool_defs() -> Vec<Value> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_tool(
+/// Mengembalikan `true` jika tool murni read-only sehingga aman dijalankan paralel.
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "glob" | "grep" | "skill" | "web_fetch" | "web_search"
+    )
+}
+
+/// Eksekusi khusus tool read-only (tanpa kebutuhan `confirm` atau `before_write`),
+/// sehingga beberapa tool call dalam satu ronde dapat berjalan paralel via `join_all`.
+pub async fn execute_read_only_tool(
     name: &str,
     args: &Value,
     cwd: &Path,
-    sandbox: bool,
     allow_private_web: bool,
     adapters: &ToolAdapters<'_>,
-    confirm: ConfirmFn<'_>,
-    on_before_write: Option<BeforeWriteFn<'_>>,
-    on_output: Option<OutputFn<'_>>,
 ) -> Result<String, String> {
     match name {
         "read_file" => adapters.fs.read_file(args, cwd).map_err(|e| e.to_string()),
-        "write_file" => adapters
-            .fs
-            .write_file(args, cwd, confirm, on_before_write)
-            .await
-            .map_err(|e| e.to_string()),
-        "edit_file" => adapters
-            .fs
-            .edit_file(args, cwd, confirm, on_before_write)
-            .await
-            .map_err(|e| e.to_string()),
         "list_dir" => adapters.fs.list_dir(args, cwd).map_err(|e| e.to_string()),
         "glob" => adapters.fs.glob(args, cwd).map_err(|e| e.to_string()),
         "grep" => adapters.fs.grep(args, cwd).map_err(|e| e.to_string()),
-        "run_bash" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            if cmd.trim().is_empty() {
-                return Ok("ERROR: command must be a non-empty string".to_string());
-            }
-            if is_risky_command(cmd) && !confirm(format!("Run risky command?\n  $ {cmd}")).await {
-                return Ok("CANCELLED by user".to_string());
-            }
-            let out = if sandbox {
-                adapters
-                    .shell
-                    .exec_sandboxed(cmd, cwd, 60_000, 1024 * 1024, on_output)
-                    .await
-            } else {
-                adapters
-                    .shell
-                    .exec_direct(cmd, cwd, 60_000, 1024 * 1024, on_output)
-                    .await
-            };
-            Ok(out)
-        }
         "skill" => {
             let skill_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             match adapters.skills.load(cwd, skill_name) {
@@ -256,6 +232,64 @@ pub async fn execute_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
             Ok(adapters.web.search(query, max_results, allow_private_web).await)
+        }
+        _ => Ok(format!("ERROR: {name} is not a read-only tool")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_tool(
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    sandbox: bool,
+    allow_private_web: bool,
+    permissions: &PermissionRules,
+    adapters: &ToolAdapters<'_>,
+    confirm: ConfirmFn<'_>,
+    on_before_write: Option<BeforeWriteFn<'_>>,
+    on_output: Option<OutputFn<'_>>,
+) -> Result<String, String> {
+    if is_read_only_tool(name) {
+        return execute_read_only_tool(name, args, cwd, allow_private_web, adapters).await;
+    }
+    match name {
+        "write_file" => adapters
+            .fs
+            .write_file(args, cwd, confirm, on_before_write)
+            .await
+            .map_err(|e| e.to_string()),
+        "edit_file" => adapters
+            .fs
+            .edit_file(args, cwd, confirm, on_before_write)
+            .await
+            .map_err(|e| e.to_string()),
+        "run_bash" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if cmd.trim().is_empty() {
+                return Ok("ERROR: command must be a non-empty string".to_string());
+            }
+            match evaluate_bash_permission(cmd, permissions) {
+                PermissionDecision::Deny(reason) => return Ok(reason),
+                PermissionDecision::Ask => {
+                    if !confirm(format!("Run risky command?\n  $ {cmd}")).await {
+                        return Ok("CANCELLED by user".to_string());
+                    }
+                }
+                PermissionDecision::Allow => {}
+            }
+            let out = if sandbox {
+                adapters
+                    .shell
+                    .exec_sandboxed(cmd, cwd, 60_000, 1024 * 1024, on_output)
+                    .await
+            } else {
+                adapters
+                    .shell
+                    .exec_direct(cmd, cwd, 60_000, 1024 * 1024, on_output)
+                    .await
+            };
+            Ok(out)
         }
         _ => {
             if let Some(mcp) = adapters.mcp {

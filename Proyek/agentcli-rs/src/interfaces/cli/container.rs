@@ -1,7 +1,8 @@
 //! Composition Root — satu-satunya titik yang merakit adapter `infrastructure/` ke `application/`.
 
 use crate::application::agent_session::{AgentSession, SessionPorts};
-use crate::domain::ports::{CheckpointPort, LlmPort, McpGatewayPort};
+use crate::domain::ports::{CheckpointPort, ConfigStorePort, LlmPort, McpGatewayPort, UserPreferences};
+use crate::infrastructure::config::file_config_store::FileConfigStore;
 use crate::infrastructure::config::providers::resolve_provider;
 use crate::infrastructure::llm::openai_client::OpenAiClient;
 use crate::infrastructure::mcp::stdio_mcp_manager::StdioMcpManager;
@@ -25,13 +26,33 @@ pub fn create_default_ports() -> SessionPorts {
         fs_tools: Arc::new(StdFsTools),
         shell: Arc::new(OsShellRunner),
         web: Arc::new(ReqwestWebClient::new()),
+        config: Arc::new(FileConfigStore),
     }
 }
 
-pub fn create_llm_client(args: &CliArgs) -> Result<Arc<dyn LlmPort>> {
+pub fn load_user_preferences() -> UserPreferences {
+    FileConfigStore.load_preferences()
+}
+
+pub fn create_llm_client(args: &CliArgs, prefs: &UserPreferences) -> Result<Arc<dyn LlmPort>> {
+    let provider_name = args
+        .provider
+        .as_deref()
+        .or(prefs.provider.as_deref())
+        .unwrap_or("fajriag");
+
+    // Pakai saved model hanya bila provider tidak diubah lewat flag eksplisit yang berbeda
+    let saved_model = if args.model.is_some() {
+        None
+    } else if args.provider.is_none() || prefs.provider.as_deref() == Some(provider_name) {
+        prefs.model.as_deref()
+    } else {
+        None
+    };
+
     let cfg = resolve_provider(
-        &args.provider,
-        args.model.as_deref(),
+        provider_name,
+        args.model.as_deref().or(saved_model),
         args.api_key.as_deref(),
         args.base_url.as_deref(),
     )?;

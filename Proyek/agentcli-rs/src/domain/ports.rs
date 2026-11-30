@@ -3,13 +3,40 @@
 use crate::domain::conversation::message::ChatMessage;
 use crate::domain::conversation::session::{SessionRecord, SessionSummary};
 use crate::domain::conversation::usage::UsageRecord;
+use crate::domain::policy::security::PermissionRules;
 use crate::domain::skill::SkillInfo;
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+
+/// Preferensi persisten pengguna (`~/.config/agentcli/config.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_pct: Option<u8>,
+}
+
+/// Ringkasan satu checkpoint untuk picker interaktif `/undo`.
+#[derive(Debug, Clone)]
+pub struct CheckpointSummary {
+    pub index: usize,
+    pub label: String,
+    pub created_at: i64,
+    pub files: Vec<String>,
+}
 
 /// Event live dari satu giliran agent (`run_turn`) ke delivery interface (TUI/REPL/Headless).
 #[derive(Debug, Clone)]
@@ -18,6 +45,8 @@ pub enum TurnEvent {
         round: usize,
         max_rounds: usize,
     },
+    /// Pesan status transien (mis. HTTP retry/backoff, auto-compact, eksekusi paralel).
+    Status(String),
     ReasoningDelta(String),
     ToolCallDelta {
         index: usize,
@@ -95,8 +124,19 @@ pub trait CheckpointPort: Send + Sync {
     fn capture_file(&mut self, abs_path: &Path);
     fn commit_turn(&mut self) -> bool;
     fn undo(&mut self, reference: Option<&str>, messages: &mut Vec<ChatMessage>) -> UndoOutcome;
+    fn list_summaries(&self, _cwd: &Path) -> Vec<CheckpointSummary> {
+        Vec::new()
+    }
     fn format_list(&self, cwd: &Path) -> String;
     fn format_undo_result(&self, res: &UndoOutcome, cwd: &Path) -> String;
+}
+
+pub trait ConfigStorePort: Send + Sync {
+    fn load_preferences(&self) -> UserPreferences;
+    fn save_preferences(&self, prefs: &UserPreferences);
+    fn load_permissions(&self, cwd: &Path) -> PermissionRules;
+    fn load_history(&self) -> Vec<String>;
+    fn append_history(&self, entry: &str);
 }
 
 pub trait SkillRepoPort: Send + Sync {
@@ -168,4 +208,8 @@ pub trait FsToolsPort: Send + Sync {
     fn list_dir(&self, args: &Value, cwd: &Path) -> Result<String>;
     fn glob(&self, args: &Value, cwd: &Path) -> Result<String>;
     fn grep(&self, args: &Value, cwd: &Path) -> Result<String>;
+    /// Daftar file relatif workspace (mematuhi `.gitignore`) untuk autocomplete `@file`.
+    fn list_workspace_files(&self, _cwd: &Path, _limit: usize) -> Vec<String> {
+        Vec::new()
+    }
 }

@@ -2,7 +2,7 @@
 
 use crate::infrastructure::config::providers::known_provider_names;
 use crate::interfaces::cli::args::CliArgs;
-use crate::interfaces::cli::container::create_llm_client;
+use crate::interfaces::cli::container::{create_llm_client, load_user_preferences};
 use crate::interfaces::headless::run_headless;
 use crate::interfaces::repl::run_repl;
 use crate::interfaces::tui::app::run_tui;
@@ -13,9 +13,10 @@ use std::process;
 
 pub async fn run() {
     let args = CliArgs::parse();
-    let sandbox = args.effective_sandbox();
+    let prefs = load_user_preferences();
+    let sandbox = args.effective_sandbox() || prefs.sandbox.unwrap_or(false);
 
-    let client = match create_llm_client(&args) {
+    let client = match create_llm_client(&args, &prefs) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("\x1b[31m{err}\x1b[0m");

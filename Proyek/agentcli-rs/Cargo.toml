@@ -1,6 +1,6 @@
 [package]
 name = "agentcli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Universal agentic CLI (Rust Clean Architecture + DDD) - any OpenAI-compatible provider"
 license = "MIT"
@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
+ignore = "0.4"
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"

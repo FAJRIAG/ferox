@@ -15,8 +15,26 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::RwLock;
+use std::time::Duration;
 
 const MAX_MODEL_LIST: usize = 30;
+const MAX_HTTP_RETRIES: usize = 3;
+
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.clamp(1, 15));
+    }
+    let base_ms: u64 = std::env::var("AGENTCLI_RETRY_BASE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(450);
+    let mult = 1u64 << attempt.min(3);
+    Duration::from_millis((base_ms.saturating_mul(mult)).min(8_000))
+}
 
 pub struct OpenAiClient {
     http: Client,
@@ -27,8 +45,12 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new(base_url: String, api_key: Option<String>, model: String) -> Self {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            http: Client::new(),
+            http,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model: RwLock::new(model),
@@ -191,18 +213,58 @@ impl LlmPort for OpenAiClient {
             body["stream"] = Value::Bool(true);
         }
 
-        let res = self
-            .build_request(reqwest::Method::POST, "/chat/completions")
-            .json(&body)
-            .send()
-            .await?;
-
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
-            let clip: String = text.chars().take(500).collect();
-            return Err(anyhow!("LLM API {status}: {clip}"));
-        }
+        // Kirim request dengan auto-retry + exponential backoff untuk 429/5xx/error jaringan
+        let res = {
+            let mut attempt = 0usize;
+            loop {
+                match self
+                    .build_request(reqwest::Method::POST, "/chat/completions")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => break resp,
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let retry_after = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        let text = resp.text().await.unwrap_or_default();
+                        if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
+                            let wait = retry_delay(attempt, retry_after);
+                            attempt += 1;
+                            if let Some(cb) = on_event.as_mut() {
+                                cb(TurnEvent::Status(format!(
+                                    "API {status} — mencoba ulang ({attempt}/{MAX_HTTP_RETRIES}) dalam {:.1}s…",
+                                    wait.as_secs_f64()
+                                )));
+                            }
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        let clip: String = text.chars().take(500).collect();
+                        return Err(anyhow!("LLM API {status}: {clip}"));
+                    }
+                    Err(err) => {
+                        if attempt < MAX_HTTP_RETRIES && (err.is_connect() || err.is_timeout() || err.is_request()) {
+                            let wait = retry_delay(attempt, None);
+                            attempt += 1;
+                            if let Some(cb) = on_event.as_mut() {
+                                cb(TurnEvent::Status(format!(
+                                    "Koneksi terganggu — mencoba ulang ({attempt}/{MAX_HTTP_RETRIES}) dalam {:.1}s…",
+                                    wait.as_secs_f64()
+                                )));
+                            }
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+        };
 
         if !stream {
             let text = res.text().await?;

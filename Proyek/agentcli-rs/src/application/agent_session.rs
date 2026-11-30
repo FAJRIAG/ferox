@@ -8,9 +8,11 @@ use crate::application::tool_registry::builtin_tool_defs;
 use crate::domain::conversation::message::{count_user_turns, ChatMessage};
 use crate::domain::conversation::session::{create_session_id, SessionRecord, SessionSummary};
 use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
+use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
-    CheckpointPort, FsToolsPort, LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort,
-    ShellRunnerPort, SkillRepoPort, UndoOutcome, WebClientPort,
+    CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort, LlmPort, McpGatewayPort,
+    ProjectContextPort, SessionRepoPort, ShellRunnerPort, SkillRepoPort, UndoOutcome,
+    WebClientPort,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -25,6 +27,7 @@ pub struct SessionPorts {
     pub fs_tools: Arc<dyn FsToolsPort>,
     pub shell: Arc<dyn ShellRunnerPort>,
     pub web: Arc<dyn WebClientPort>,
+    pub config: Arc<dyn ConfigStorePort>,
 }
 
 pub struct ResumeResult {
@@ -44,6 +47,8 @@ pub struct AgentSession {
     pub checkpoints: Option<Box<dyn CheckpointPort>>,
     pub mcp: Option<Box<dyn McpGatewayPort>>,
     pub sandbox: bool,
+    pub permissions: PermissionRules,
+    pub auto_compact_pct: u8,
 }
 
 impl AgentSession {
@@ -57,6 +62,9 @@ impl AgentSession {
     ) -> Self {
         let id = create_session_id();
         let system = build_system(&cwd, ports.project_context.as_ref(), ports.skills.as_ref());
+        let permissions = ports.config.load_permissions(&cwd);
+        let prefs = ports.config.load_preferences();
+        let auto_compact_pct = prefs.auto_compact_pct.unwrap_or(80).clamp(50, 95);
         let mut s = Self {
             id,
             cwd,
@@ -67,11 +75,48 @@ impl AgentSession {
             checkpoints,
             mcp,
             sandbox,
+            permissions,
+            auto_compact_pct,
         };
         if let Some(cp) = s.checkpoints.as_mut() {
             cp.reset(&s.id);
         }
         s
+    }
+
+    pub fn persist_model(&self, model: &str) {
+        let mut prefs = self.ports.config.load_preferences();
+        prefs.model = Some(model.to_string());
+        self.ports.config.save_preferences(&prefs);
+    }
+
+    pub fn persist_sandbox(&self, enabled: bool) {
+        let mut prefs = self.ports.config.load_preferences();
+        prefs.sandbox = Some(enabled);
+        self.ports.config.save_preferences(&prefs);
+    }
+
+    pub fn persist_mode(&self, mode: &str) {
+        let mut prefs = self.ports.config.load_preferences();
+        prefs.mode = Some(mode.to_string());
+        self.ports.config.save_preferences(&prefs);
+    }
+
+    pub fn checkpoint_summaries(&self) -> Vec<CheckpointSummary> {
+        self.checkpoints
+            .as_deref()
+            .map(|cp| cp.list_summaries(&self.cwd))
+            .unwrap_or_default()
+    }
+
+    pub fn last_assistant_text(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .and_then(|m| m.content.as_deref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn build_system_prompt(&self) -> String {
