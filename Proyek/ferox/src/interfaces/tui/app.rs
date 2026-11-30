@@ -98,6 +98,7 @@ enum BgMessage {
         result: Result<Vec<String>, String>,
     },
     ModelsCancelled,
+    UpdateChecked(Option<String>),
 }
 
 fn provider_host(base_url: &str) -> String {
@@ -192,6 +193,18 @@ pub async fn run_tui(
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_cancel: Option<oneshot::Sender<()>> = None;
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
+    let mut latest_update: Option<String> = None;
+
+    // Cek rilis terbaru secara non-blocking (0ms delay startup)
+    if let Some(sess) = session_slot.as_deref() {
+        let upd = sess.ports.updater.clone();
+        let tx = bg_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(info) = upd.check_update(false).await {
+                let _ = tx.send(BgMessage::UpdateChecked(info.map(|i| i.latest_version)));
+            }
+        });
+    }
 
     let mut input = initial_prompt.unwrap_or_default();
     let mut cursor: usize = input.chars().count();
@@ -280,6 +293,7 @@ pub async fn run_tui(
             input: &input,
             cursor,
             scroll_from_bottom,
+            update_available: latest_update.as_deref(),
         };
         terminal.draw(|f| render_ui(f, &snap))?;
 
@@ -622,6 +636,9 @@ pub async fn run_tui(
                                     session_slot = Some(session);
                                 }
                                 SlashAction::Message { output, .. } => {
+                                    if output.starts_with("✓ Berhasil memperbarui ferox") {
+                                        latest_update = None;
+                                    }
                                     blocks.push(RenderBlock::Assistant { text: output });
                                     scroll_from_bottom = 0;
                                     session_slot = Some(session);
@@ -630,6 +647,9 @@ pub async fn run_tui(
                                     session_slot = Some(session);
                                 }
                             }
+                        }
+                        BgMessage::UpdateChecked(found) => {
+                            latest_update = found;
                         }
                         BgMessage::ModelsCancelled => {
                             active_task = None;

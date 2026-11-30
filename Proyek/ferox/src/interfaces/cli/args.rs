@@ -54,6 +54,10 @@ pub struct CliArgs {
     #[arg(long = "setup")]
     pub setup: bool,
 
+    /// Check and self-update ferox to the latest GitHub release
+    #[arg(long = "update")]
+    pub update: bool,
+
     /// Reset all saved config, sessions, checkpoints, and prompt history, then run setup
     #[arg(long = "reset")]
     pub reset: bool,

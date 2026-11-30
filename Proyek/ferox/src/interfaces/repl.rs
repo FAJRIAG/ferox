@@ -169,6 +169,15 @@ pub async fn run_repl(
     }
     println!("{DIM}type your request; /help commands, /clear reset, /quit quit{RESET}\n");
 
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        if let Ok(Some(info)) = session.ports.updater.check_update(false).await {
+            println!(
+                "{YELLOW}⬆ Update tersedia: ferox v{} → v{} — ketik /update atau `ferox --update`{RESET}\n",
+                info.current_version, info.latest_version
+            );
+        }
+    }
+
     let mut did_reset = false;
     loop {
         let input = {

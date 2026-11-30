@@ -3,7 +3,8 @@
 use crate::infrastructure::config::providers::known_provider_names;
 use crate::interfaces::cli::args::CliArgs;
 use crate::interfaces::cli::container::{
-    create_llm_client, load_user_preferences, reset_all_config, save_user_preferences,
+    create_llm_client, create_updater, load_user_preferences, reset_all_config,
+    save_user_preferences,
 };
 use crate::interfaces::cli::setup::run_setup_wizard;
 use crate::interfaces::headless::run_headless;
@@ -17,6 +18,24 @@ use std::process;
 pub async fn run() {
     let args = CliArgs::parse();
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+
+    if args.update {
+        println!("\x1b[36m◆ Memeriksa versi terbaru ferox di GitHub Releases…\x1b[0m");
+        match create_updater().self_update().await {
+            Ok(outcome) => {
+                if outcome.updated {
+                    println!("\x1b[32m{}\x1b[0m", outcome.message);
+                } else {
+                    println!("{}", outcome.message);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("\x1b[31mgagal memperbarui ferox: {err}\x1b[0m");
+                process::exit(1);
+            }
+        }
+    }
 
     if args.reset {
         if let Err(err) = reset_all_config() {
@@ -61,7 +80,7 @@ pub async fn run() {
             eprintln!("\x1b[31m{err}\x1b[0m");
             eprintln!("providers: {}, custom", known_provider_names());
             eprintln!("tips: jalankan `ferox --setup` untuk konfigurasi interaktif");
-            eprintln!("usage: ferox [--provider p] [--model m] [-p \"prompt\" | TUI/REPL] [--yes] [--no-stream] [--repl] [--resume [id]] [--sandbox] [--setup] [--reset]");
+            eprintln!("usage: ferox [--provider p] [--model m] [-p \"prompt\" | TUI/REPL] [--yes] [--no-stream] [--repl] [--resume [id]] [--sandbox] [--setup] [--update] [--reset]");
             process::exit(1);
         }
     };

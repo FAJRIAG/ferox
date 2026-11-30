@@ -66,11 +66,12 @@ function runChild(cmd, args, { cwd, env, input = null }) {
 }
 
 try {
-  const cleanEnv = { PATH: process.env.PATH, HOME: tmp, FEROX_HOME: path.join(tmp, 'empty-home') };
+  const cleanEnv = { PATH: process.env.PATH, HOME: tmp, FEROX_HOME: path.join(tmp, 'empty-home'), FEROX_NO_UPDATE_CHECK: '1' };
   const h = spawnSync(RS_BIN, ['--help'], { encoding: 'utf8', env: cleanEnv });
   assert.equal(h.status, 0);
   assert.match(h.stdout, /--sandbox/);
   assert.match(h.stdout, /--setup/);
+  assert.match(h.stdout, /--update/);
   assert.match(h.stdout, /--reset/);
   const v = spawnSync(RS_BIN, ['--version'], { encoding: 'utf8', env: cleanEnv });
   assert.equal(v.status, 0);
@@ -171,7 +172,7 @@ rl.on('line', (line) => {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
-  const env = { ...process.env, FEROX_HOME: tmp, OPENAI_API_KEY: 'k', FEROX_RETRY_BASE_MS: '40' };
+  const env = { ...process.env, FEROX_HOME: tmp, OPENAI_API_KEY: 'k', FEROX_RETRY_BASE_MS: '40', FEROX_NO_UPDATE_CHECK: '1' };
   const baseArgs = ['--provider', 'openai', '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'openai/gpt-4o-mini'];
 
   try {
@@ -285,7 +286,7 @@ rl.on('line', (line) => {
 
     // 8. Uji Setup Wizard (`--setup` dengan custom URL + live /models) → auto-load tanpa flag → `--reset` hapus total
     const setupHome = path.join(tmp, 'setup-home');
-    const setupEnv = { PATH: process.env.PATH, HOME: setupHome, FEROX_HOME: setupHome };
+    const setupEnv = { PATH: process.env.PATH, HOME: setupHome, FEROX_HOME: setupHome, FEROX_NO_UPDATE_CHECK: '1' };
     const setupRes = await runChild(RS_BIN, ['--setup', '-p', 'halo-dari-setup'], {
       cwd: proj,
       env: setupEnv,

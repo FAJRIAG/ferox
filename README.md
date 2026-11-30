@@ -75,7 +75,12 @@ gh release download v0.2.1 -R FAJRIAG/ferox -p "*$(uname -m)*"
 ```
 
 ### Update & Uninstall
-- **Update ke versi terbaru**: jalankan ulang perintah installer di atas (binary lama langsung tertimpa versi terbaru, konfigurasi di `~/.config/ferox/` tetap aman).
+- **Notifikasi Update Otomatis**: setiap kali pengguna membuka `ferox`, rilis terbaru GitHub dicek otomatis di background (non-blocking 0ms, di-cache 2 jam) dan menampilkan badge `[⬆ vX.Y.Z · /update]` di TUI/REPL bila ada versi baru.
+- **Update ke versi terbaru (1 perintah)**: ketik `/update` di dalam TUI/REPL atau jalankan di terminal:
+  ```bash
+  ferox --update
+  ```
+  (`ferox` otomatis mengunduh binary yang sesuai dengan OS/CPU, memverifikasi **SHA256**, dan mengganti binary lama secara atomik).
 - **Uninstall bersih**:
   - macOS / Linux:
     ```bash
@@ -172,6 +177,7 @@ ferox --reset
 | `-r, --resume [no\|id]` | — | Lanjutkan sesi terakhir (`-r`), nomor urutan (`-r 2`), atau ID sesi spesifik |
 | `--sandbox` | `FEROX_SANDBOX=1` | Aktifkan OS sandbox & penyaringan env rahasia untuk `run_bash` |
 | `--setup` | — | Jalankan Interactive Setup Wizard |
+| `--update` | — | Cek rilis terbaru di GitHub & perbarui binary `ferox` secara otomatis |
 | `--reset` | — | Hapus total config, sesi, checkpoint, dan riwayat prompt (di TTY lanjut Setup Awal) |
 | `-h, --help` | — | Tampilkan bantuan CLI |
 | `-V, --version` | — | Tampilkan versi `ferox` |
@@ -226,6 +232,7 @@ ferox --reset
 | **Umum** | `/copy` | Salin jawaban asisten terakhir langsung ke clipboard OS |
 | **Umum** | `/config` | Tampilkan konfigurasi aktif, lokasi file, preferensi, dan aturan izin (`allow`/`deny`) |
 | **Umum** | `/clear` | Mulai sesi percakapan baru & muat ulang system prompt (membaca ulang `AGENTS.md` & skill terbaru) |
+| **Umum** | `/update [check]` | Cek ketersediaan versi baru atau langsung perbarui binary `ferox` otomatis |
 | **Umum** | `/reset` | Hapus total config, sesi, checkpoint, dan riwayat prompt |
 | **Umum** | `/help` | Tampilkan ringkasan seluruh perintah dan shortcut |
 | **Umum** | `/quit`, `/exit`, `/q` | Keluar dari `ferox` dan tampilkan perintah `ferox --resume <id>` |

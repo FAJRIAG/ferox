@@ -12,7 +12,7 @@ use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
     CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort, LlmPort, McpGatewayPort,
     ProjectContextPort, SessionRepoPort, ShellRunnerPort, SkillRegistryPort, SkillRepoPort,
-    UndoOutcome, WebClientPort,
+    UndoOutcome, UpdaterPort, WebClientPort,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -29,6 +29,7 @@ pub struct SessionPorts {
     pub shell: Arc<dyn ShellRunnerPort>,
     pub web: Arc<dyn WebClientPort>,
     pub config: Arc<dyn ConfigStorePort>,
+    pub updater: Arc<dyn UpdaterPort>,
 }
 
 pub struct ResumeResult {

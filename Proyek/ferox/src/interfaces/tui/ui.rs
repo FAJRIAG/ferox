@@ -141,6 +141,7 @@ pub struct UiSnapshot<'a> {
     pub input: &'a str,
     pub cursor: usize,
     pub scroll_from_bottom: u16,
+    pub update_available: Option<&'a str>,
 }
 
 pub fn short_model(m: &str) -> &str {
@@ -265,6 +266,12 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
     ]);
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if let Some(ver) = state.update_available {
+        right_spans.push(Span::styled(
+            format!("[⬆ v{ver} · /update] "),
+            Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
+        ));
+    }
     let (mode_label, mode_color) = if state.mode == "auto" {
         ("AUTO", ACCENT_GREEN)
     } else {
@@ -376,6 +383,14 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                 Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ·  Fe₂O₃ · Rust Native", Style::default().fg(ACCENT_RED)),
+            if let Some(ver) = state.update_available {
+                Span::styled(
+                    format!("  ·  ⬆ Update v{ver} tersedia (/update)"),
+                    Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("")
+            },
         ]),
         Line::from(vec![
             Span::styled(" ██       ", Style::default().fg(Color::Rgb(240, 134, 86))),

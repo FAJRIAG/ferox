@@ -5,6 +5,7 @@ use crate::domain::conversation::session::{SessionRecord, SessionSummary};
 use crate::domain::conversation::usage::UsageRecord;
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::skill::SkillInfo;
+use crate::domain::update::{UpdateInfo, UpdateOutcome};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -261,4 +262,12 @@ pub trait FsToolsPort: Send + Sync {
     fn resolve_dir(&self, cwd: &Path, raw: &str) -> Result<PathBuf> {
         Ok(cwd.join(raw))
     }
+}
+
+#[async_trait]
+pub trait UpdaterPort: Send + Sync {
+    /// Cek versi terbaru di GitHub Releases (`force=false` memakai cache lokal agar 0ms & hemat kuota).
+    async fn check_update(&self, force: bool) -> Result<Option<UpdateInfo>>;
+    /// Unduh rilis terbaru sesuai OS/CPU, verifikasi SHA-256, dan timpa binary aktif secara atomik.
+    async fn self_update(&self) -> Result<UpdateOutcome>;
 }

@@ -6,3 +6,4 @@ pub mod mcp;
 pub mod persistence;
 pub mod skills;
 pub mod tools;
+pub mod updater;

@@ -1,7 +1,9 @@
 //! Composition Root — satu-satunya titik yang merakit adapter `infrastructure/` ke `application/`.
 
 use crate::application::agent_session::{AgentSession, SessionPorts};
-use crate::domain::ports::{CheckpointPort, ConfigStorePort, LlmPort, McpGatewayPort, UserPreferences};
+use crate::domain::ports::{
+    CheckpointPort, ConfigStorePort, LlmPort, McpGatewayPort, UpdaterPort, UserPreferences,
+};
 use crate::infrastructure::config::file_config_store::FileConfigStore;
 use crate::infrastructure::config::providers::resolve_provider;
 use crate::infrastructure::llm::openai_client::OpenAiClient;
@@ -14,6 +16,7 @@ use crate::infrastructure::skills::skills_sh_registry::SkillsShRegistry;
 use crate::infrastructure::tools::fs_tools::StdFsTools;
 use crate::infrastructure::tools::os_sandbox::OsShellRunner;
 use crate::infrastructure::tools::web_client::ReqwestWebClient;
+use crate::infrastructure::updater::github_updater::GithubUpdater;
 use crate::interfaces::cli::args::CliArgs;
 use anyhow::Result;
 use std::path::PathBuf;
@@ -29,7 +32,12 @@ pub fn create_default_ports() -> SessionPorts {
         shell: Arc::new(OsShellRunner),
         web: Arc::new(ReqwestWebClient::new()),
         config: Arc::new(FileConfigStore),
+        updater: Arc::new(GithubUpdater::new()),
     }
+}
+
+pub fn create_updater() -> Arc<dyn UpdaterPort> {
+    Arc::new(GithubUpdater::new())
 }
 
 pub fn load_user_preferences() -> UserPreferences {

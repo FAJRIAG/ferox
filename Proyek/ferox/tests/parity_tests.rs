@@ -20,9 +20,12 @@ use ferox::domain::policy::security::{
 use ferox::domain::ports::{
     CheckpointPort, ConfigStorePort, EventCallback, FsToolsPort, LlmPort, ProjectContextPort,
     RemoteSkillEntry, SessionRepoPort, ShellRunnerPort, SkillInstallOutcome, SkillRegistryPort,
-    SkillRepoPort, TurnEvent, UserPreferences, WebClientPort,
+    SkillRepoPort, TurnEvent, UpdaterPort, UserPreferences, WebClientPort,
 };
 use ferox::domain::skill::parse_frontmatter;
+use ferox::domain::update::{
+    extract_expected_sha256, is_newer_version, sha256_hex, UpdateInfo, UpdateOutcome,
+};
 use ferox::infrastructure::llm::openai_client::OpenAiClient;
 use ferox::infrastructure::persistence::file_checkpoint_repo::FileCheckpointStore;
 use ferox::infrastructure::tools::fs_tools::StdFsTools;
@@ -474,6 +477,27 @@ impl ConfigStorePort for StubConfig {
     }
     fn append_history(&self, _entry: &str) {}
 }
+struct StubUpdater;
+#[async_trait]
+impl UpdaterPort for StubUpdater {
+    async fn check_update(&self, _force: bool) -> Result<Option<UpdateInfo>> {
+        Ok(Some(UpdateInfo {
+            current_version: "0.2.3".into(),
+            latest_version: "9.9.9".into(),
+            tag_name: "v9.9.9".into(),
+            release_url: "https://github.com/FAJRIAG/ferox/releases/tag/v9.9.9".into(),
+        }))
+    }
+    async fn self_update(&self) -> Result<UpdateOutcome> {
+        Ok(UpdateOutcome {
+            updated: true,
+            from_version: "0.2.3".into(),
+            to_version: "9.9.9".into(),
+            binary_path: "/tmp/ferox".into(),
+            message: "✓ Berhasil memperbarui ferox v0.2.3 → v9.9.9".into(),
+        })
+    }
+}
 
 #[tokio::test]
 async fn application_in_memory_di_turn_and_slash_commands() {
@@ -492,6 +516,7 @@ async fn application_in_memory_di_turn_and_slash_commands() {
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
             config: cfg.clone(),
+            updater: Arc::new(StubUpdater),
         },
         None,
         None,
@@ -674,6 +699,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
         },
         None,
         None,
@@ -771,6 +797,33 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     match dispatch_slash_command(&mut par_session, "/skills add vercel-labs/agent-skills", Surface::Repl).await {
         SlashAction::Message { output, .. } => assert!(output.contains("terpasang")),
         other => panic!("expected install success message, got {other:?}"),
+    }
+
+    // 7. Auto-update notifier & self-update: SemVer, NIST SHA-256, `/update check`, & `/update`
+    assert!(is_newer_version("0.2.2", "v0.2.3"));
+    assert!(is_newer_version("0.2.9", "v0.10.0"));
+    assert!(!is_newer_version("0.2.3", "v0.2.3"));
+    assert!(!is_newer_version("0.2.3", "v0.3.0-beta.1"));
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ferox-aarch64-apple-darwin.tar.gz\n";
+    assert_eq!(
+        extract_expected_sha256(sums, "ferox-aarch64-apple-darwin.tar.gz").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    match dispatch_slash_command(&mut par_session, "/update check", Surface::Tui).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("v9.9.9")),
+        other => panic!("expected /update check message, got {other:?}"),
+    }
+    match dispatch_slash_command(&mut par_session, "/update", Surface::Tui).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("Berhasil memperbarui ferox")),
+        other => panic!("expected /update outcome, got {other:?}"),
     }
 
     let _ = fs::remove_dir_all(&tmp);

@@ -171,6 +171,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: false,
     },
     SlashCommandSpec {
+        name: "/update",
+        args: "[check]",
+        description: "Cek & perbarui ferox otomatis ke versi terbaru",
+        category: "Umum",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/reset",
         args: "",
         description: "Reset total config, sesi, checkpoint & riwayat",
@@ -232,6 +239,7 @@ pub fn format_help(surface: Surface) -> String {
         "/cd [path]        lihat atau pindah direktori workspace aktif",
         "/config           tampilkan preferensi & aturan izin tersimpan",
         "/clear            reset riwayat percakapan (mulai sesi baru)",
+        "/update [check]   cek rilis baru atau perbarui binary ferox otomatis",
         "/reset            reset total semua config, sesi, checkpoint & riwayat",
         "/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)",
     ];
@@ -301,6 +309,39 @@ pub async fn dispatch_slash_command(
             }
             Err(e) => SlashAction::Message {
                 output: format!("gagal pindah direktori: {e}"),
+                tone: Tone::Error,
+            },
+        };
+    }
+
+    if text == "/update" || text.starts_with("/update ") {
+        let arg = text["/update".len()..].trim();
+        if arg == "check" {
+            return match session.ports.updater.check_update(true).await {
+                Ok(Some(info)) => SlashAction::Message {
+                    output: format!(
+                        "⬆ Update tersedia: ferox v{} → v{}\nJalankan `/update` (atau `ferox --update`) untuk memperbarui otomatis.\nRilis: {}",
+                        info.current_version, info.latest_version, info.release_url
+                    ),
+                    tone: Tone::Warn,
+                },
+                Ok(None) => SlashAction::Message {
+                    output: format!("ferox v{} sudah versi paling baru ✓", env!("CARGO_PKG_VERSION")),
+                    tone: Tone::Success,
+                },
+                Err(e) => SlashAction::Message {
+                    output: format!("gagal memeriksa update: {e}"),
+                    tone: Tone::Error,
+                },
+            };
+        }
+        return match session.ports.updater.self_update().await {
+            Ok(outcome) => SlashAction::Message {
+                output: outcome.message,
+                tone: if outcome.updated { Tone::Success } else { Tone::Info },
+            },
+            Err(e) => SlashAction::Message {
+                output: format!("gagal memperbarui ferox: {e}"),
                 tone: Tone::Error,
             },
         };

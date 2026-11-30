@@ -4,3 +4,4 @@ pub mod conversation;
 pub mod policy;
 pub mod ports;
 pub mod skill;
+pub mod update;
