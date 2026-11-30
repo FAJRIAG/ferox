@@ -538,6 +538,7 @@ pub async fn run_setup_wizard() -> Result<UserPreferences> {
         sandbox: Some(false),
         mode: Some("auto".to_string()),
         auto_compact_pct: Some(80),
+        max_rounds: None,
     };
 
     println!();

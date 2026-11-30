@@ -374,7 +374,9 @@ pub async fn run_tui(
                             }
                             TurnEvent::MaxRounds(max) => {
                                 blocks.push(RenderBlock::Assistant {
-                                    text: format!("stopped after {max} tool rounds"),
+                                    text: format!(
+                                        "⏸ Mencapai batas {max} langkah tool dalam 1 giliran — ketik `lanjutkan` untuk meneruskan."
+                                    ),
                                 });
                             }
                             TurnEvent::Usage(_) => {}

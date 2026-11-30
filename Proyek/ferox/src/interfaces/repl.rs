@@ -367,7 +367,9 @@ pub async fn run_repl(
                 }
             }
             TurnEvent::MaxRounds(max) => {
-                println!("{RED}stopped after {max} tool rounds{RESET}");
+                println!(
+                    "{YELLOW}⏸ Mencapai batas {max} langkah tool dalam 1 giliran — ketik 'lanjutkan' untuk meneruskan.{RESET}"
+                );
             }
             TurnEvent::Usage(_) => {}
         };

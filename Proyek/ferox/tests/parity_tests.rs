@@ -874,5 +874,110 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     assert_eq!(filtered_items.len(), 1);
     assert_eq!(filtered_items[0].id, "__skills_sh_find__:soft");
 
+    // 9. Giliran panjang >25 ronde (30 ronde produktif) berjalan tuntas tanpa terputus di 25,
+    //    sedangkan error identik 4x berturut-turut dihentikan otomatis lebih awal.
+    assert_eq!(par_session.max_rounds, 200);
+    struct LongProductiveLlm(Mutex<usize>);
+    #[async_trait]
+    impl LlmPort for LongProductiveLlm {
+        fn base_url(&self) -> &str { "memory://long" }
+        fn model(&self) -> String { "openai/gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(&self, _: &[ChatMessage], _: Option<&[Value]>, _: bool, _: Option<EventCallback<'_>>) -> Result<(ChatMessage, UsageRecord)> {
+            let mut step = self.0.lock().unwrap();
+            *step += 1;
+            if *step <= 30 {
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![ToolCall {
+                            id: format!("c{}", *step),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "read_file".into(),
+                                arguments: format!("{{\"path\":\"file_{}.txt\"}}", *step),
+                            },
+                        }]),
+                    ),
+                    UsageRecord::default(),
+                ));
+            }
+            Ok((ChatMessage::assistant(Some("selesai 30 ronde!".into()), None), UsageRecord::default()))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+    let mut long_session = AgentSession::new(
+        Arc::new(LongProductiveLlm(Mutex::new(0))),
+        tmp.clone(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
+        },
+        None,
+        None,
+    );
+    let mut noop_ev = |_: TurnEvent| {};
+    let long_out = run_turn(&mut long_session, "buat 30 file", false, false, &mut yes_confirm, &mut noop_ev)
+        .await
+        .unwrap();
+    assert!(long_out.converged, "30 ronde produktif harus selesai tuntas tanpa terpotong di 25");
+    assert_eq!(long_out.rounds, 31);
+
+    struct StuckErrorLlm;
+    #[async_trait]
+    impl LlmPort for StuckErrorLlm {
+        fn base_url(&self) -> &str { "memory://stuck" }
+        fn model(&self) -> String { "openai/gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(&self, _: &[ChatMessage], _: Option<&[Value]>, _: bool, _: Option<EventCallback<'_>>) -> Result<(ChatMessage, UsageRecord)> {
+            Ok((
+                ChatMessage::assistant(
+                    None,
+                    Some(vec![ToolCall {
+                        id: "err".into(),
+                        call_type: "function".into(),
+                        function: ToolFunction {
+                            name: "skill".into(),
+                            arguments: "{\"name\":\"skill-tidak-ada\"}".into(),
+                        },
+                    }]),
+                ),
+                UsageRecord::default(),
+            ))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+    let mut stuck_session = AgentSession::new(
+        Arc::new(StuckErrorLlm),
+        tmp.clone(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
+        },
+        None,
+        None,
+    );
+    let stuck_out = run_turn(&mut stuck_session, "loop rusak", false, false, &mut yes_confirm, &mut noop_ev)
+        .await
+        .unwrap();
+    assert!(!stuck_out.converged);
+    assert_eq!(stuck_out.rounds, 4, "error identik 4x beruntun harus dihentikan di ronde ke-4");
+
     let _ = fs::remove_dir_all(&tmp);
 }

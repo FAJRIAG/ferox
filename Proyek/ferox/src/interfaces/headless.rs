@@ -77,7 +77,7 @@ pub async fn run_headless(
             }
         }
         TurnEvent::MaxRounds(max) => {
-            eprintln!("\x1b[31mstopped after {max} tool rounds\x1b[0m");
+            eprintln!("\x1b[33m⏸ Mencapai batas {max} langkah tool dalam 1 giliran\x1b[0m");
         }
         _ => {}
     };

@@ -29,7 +29,41 @@ pub async fn compact_messages(
         .filter_map(|(i, m)| if m.role == "user" { Some(i) } else { None })
         .collect();
 
-    if user_indices.len() <= keep_turns || messages.len() <= 4 {
+    // Tentukan batas potong:
+    //  - Multi-turn normal: simpan `keep_turns` pesan user terakhir utuh.
+    //  - Single-turn raksasa (>24 pesan, mis. 60+ ronde tool call): simpan 8 ronde assistant+tool terakhir utuh.
+    let mut mid_turn_user_goal: Option<String> = None;
+    let split_idx = if user_indices.len() > keep_turns && messages.len() > 4 {
+        user_indices[user_indices.len() - keep_turns]
+    } else if messages.len() > 24 {
+        let asst_tool_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, m)| {
+                if m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty()) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if asst_tool_indices.len() <= 8 {
+            return Ok(CompactOutcome {
+                compacted: false,
+                reason: "riwayat masih pendek, belum perlu dipadatkan".to_string(),
+                before_count: messages.len(),
+                after_count: messages.len(),
+                before_tokens: 0,
+                after_tokens: 0,
+                usage: None,
+            });
+        }
+        mid_turn_user_goal = user_indices
+            .last()
+            .and_then(|&idx| messages[idx].content.clone());
+        asst_tool_indices[asst_tool_indices.len() - 8]
+    } else {
         return Ok(CompactOutcome {
             compacted: false,
             reason: "riwayat masih pendek, belum perlu dipadatkan".to_string(),
@@ -39,9 +73,8 @@ pub async fn compact_messages(
             after_tokens: 0,
             usage: None,
         });
-    }
+    };
 
-    let split_idx = user_indices[user_indices.len() - keep_turns];
     let head = messages[0].clone();
     let old_msgs = &messages[1..split_idx];
     let tail = messages[split_idx..].to_vec();
@@ -116,13 +149,19 @@ pub async fn compact_messages(
 
     let mut next = Vec::with_capacity(3 + tail.len());
     next.push(head);
-    next.push(ChatMessage::user(format!(
-        "[Ringkasan percakapan sebelumnya]\n{summary}"
-    )));
-    next.push(ChatMessage::assistant(
-        Some("Dipahami. Konteks sebelumnya sudah diringkas, saya lanjutkan.".to_string()),
-        None,
-    ));
+    if let Some(goal) = mid_turn_user_goal {
+        next.push(ChatMessage::user(format!(
+            "[Tugas pengguna & ringkasan progres sejauh ini]\nTugas asli: {goal}\n\nProgres yang sudah selesai:\n{summary}\n\nLanjutkan sisa pekerjaan sampai tuntas dari langkah terakhir di bawah."
+        )));
+    } else {
+        next.push(ChatMessage::user(format!(
+            "[Ringkasan percakapan sebelumnya]\n{summary}"
+        )));
+        next.push(ChatMessage::assistant(
+            Some("Dipahami. Konteks sebelumnya sudah diringkas, saya lanjutkan.".to_string()),
+            None,
+        ));
+    }
     next.extend(tail);
     *messages = next;
 

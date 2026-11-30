@@ -13,7 +13,8 @@ use anyhow::Result;
 use futures_util::future::join_all;
 use std::time::Instant;
 
-pub const MAX_TOOL_ROUNDS: usize = 25;
+pub const MAX_TOOL_ROUNDS: usize = 200;
+const MAX_IDENTICAL_ERROR_STREAK: usize = 4;
 const MAX_TOOL_RESULT_CHARS: usize = 40_000;
 
 pub struct TurnOutcome {
@@ -69,11 +70,35 @@ async fn run_turn_inner(
         }
     }
 
-    for round in 0..MAX_TOOL_ROUNDS {
+    let max_rounds = session.max_rounds.max(1);
+    let mut last_err_sig = String::new();
+    let mut same_err_streak: usize = 0;
+
+    for round in 0..max_rounds {
         let round_no = round + 1;
+
+        // Auto-compact di tengah giliran panjang (mis. ronde ke-40+) bila konteks mendekati batas model
+        if round > 0 {
+            let (_, _, mid_pct) = context_pressure(&session.messages, &session.client.model());
+            if mid_pct >= session.auto_compact_pct && session.messages.len() > 24 {
+                on_event(TurnEvent::Status(format!(
+                    "Konteks {mid_pct}% penuh di ronde {round_no} — memadatkan riwayat otomatis…"
+                )));
+                if let Ok(res) = session.compact("").await {
+                    if res.compacted {
+                        on_event(TurnEvent::Status(format!(
+                            "Auto-compact selesai (~{} → ~{} tok)",
+                            format_token_count(res.before_tokens),
+                            format_token_count(res.after_tokens)
+                        )));
+                    }
+                }
+            }
+        }
+
         on_event(TurnEvent::RoundStart {
             round: round_no,
-            max_rounds: MAX_TOOL_ROUNDS,
+            max_rounds,
         });
 
         let tools = session.all_tools();
@@ -132,6 +157,13 @@ async fn run_turn_inner(
             });
         }
 
+        let round_sig: String = valid_calls
+            .iter()
+            .map(|c| format!("{}:{}", c.function.name, c.function.arguments))
+            .collect::<Vec<_>>()
+            .join("|");
+        let mut round_all_errored = true;
+
         // Jalankan secara paralel bila semua tool dalam ronde ini murni read-only (>1 call)
         let all_read_only = valid_calls.len() > 1
             && valid_calls
@@ -183,6 +215,9 @@ async fn run_turn_inner(
                     }
                     Err(e) => (format!("ERROR: {e}"), true),
                 };
+                if !error {
+                    round_all_errored = false;
+                }
                 on_event(TurnEvent::ToolResult {
                     name,
                     summary,
@@ -193,10 +228,8 @@ async fn run_turn_inner(
                 let clipped: String = result_str.chars().take(MAX_TOOL_RESULT_CHARS).collect();
                 session.messages.push(ChatMessage::tool(call_id, clipped));
             }
-            continue;
-        }
-
-        for call in valid_calls {
+        } else {
+            for call in valid_calls {
             let name = call.function.name.clone();
             let args = parse_tool_arguments(&call.function.arguments);
             let summary = summarize_tool_args(&name, &args);
@@ -252,25 +285,53 @@ async fn run_turn_inner(
                 Err(e) => (format!("ERROR: {e}"), true),
             };
 
-            on_event(TurnEvent::ToolResult {
-                name,
-                summary,
-                result: result_str.clone(),
-                error,
-                duration_ms,
-            });
+                if !error {
+                    round_all_errored = false;
+                }
+                on_event(TurnEvent::ToolResult {
+                    name,
+                    summary,
+                    result: result_str.clone(),
+                    error,
+                    duration_ms,
+                });
 
-            let clipped: String = result_str.chars().take(MAX_TOOL_RESULT_CHARS).collect();
-            session.messages.push(ChatMessage::tool(call.id, clipped));
+                let clipped: String = result_str.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+                session.messages.push(ChatMessage::tool(call.id, clipped));
+            }
+        }
+
+        if round_all_errored {
+            if round_sig == last_err_sig {
+                same_err_streak += 1;
+            } else {
+                last_err_sig = round_sig;
+                same_err_streak = 1;
+            }
+            if same_err_streak >= MAX_IDENTICAL_ERROR_STREAK {
+                on_event(TurnEvent::Status(format!(
+                    "Dihentikan otomatis: tool gagal {same_err_streak}x berturut-turut dengan argumen identik"
+                )));
+                if auto_save {
+                    session.save(false);
+                }
+                return Ok(TurnOutcome {
+                    converged: false,
+                    rounds: round_no,
+                });
+            }
+        } else {
+            last_err_sig.clear();
+            same_err_streak = 0;
         }
     }
 
     if auto_save {
         session.save(false);
     }
-    on_event(TurnEvent::MaxRounds(MAX_TOOL_ROUNDS));
+    on_event(TurnEvent::MaxRounds(max_rounds));
     Ok(TurnOutcome {
         converged: false,
-        rounds: MAX_TOOL_ROUNDS,
+        rounds: max_rounds,
     })
 }

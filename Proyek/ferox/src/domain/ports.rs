@@ -32,6 +32,8 @@ pub struct UserPreferences {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<usize>,
 }
 
 impl UserPreferences {

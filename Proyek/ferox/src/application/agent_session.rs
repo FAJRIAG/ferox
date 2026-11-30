@@ -51,6 +51,7 @@ pub struct AgentSession {
     pub sandbox: bool,
     pub permissions: PermissionRules,
     pub auto_compact_pct: u8,
+    pub max_rounds: usize,
     pub active_skills: Vec<String>,
 }
 
@@ -68,6 +69,11 @@ impl AgentSession {
         let permissions = ports.config.load_permissions(&cwd);
         let prefs = ports.config.load_preferences();
         let auto_compact_pct = prefs.auto_compact_pct.unwrap_or(80).clamp(50, 95);
+        let max_rounds = match prefs.max_rounds {
+            Some(0) => 10_000,
+            Some(n) => n.clamp(5, 10_000),
+            None => 200,
+        };
         let mut s = Self {
             id,
             cwd,
@@ -80,6 +86,7 @@ impl AgentSession {
             sandbox,
             permissions,
             auto_compact_pct,
+            max_rounds,
             active_skills: Vec::new(),
         };
         if let Some(cp) = s.checkpoints.as_mut() {
