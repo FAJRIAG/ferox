@@ -760,6 +760,10 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
 
     let block = Block::default()
         .title(title)
+        .title_bottom(
+            Line::styled(" Esc hentikan proses ", Style::default().fg(TEXT_MUTED))
+                .alignment(Alignment::Right),
+        )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT_CYAN))
@@ -949,7 +953,7 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
 
     let top_left = if state.busy {
         Line::from(vec![Span::styled(
-            " ⏳ Agent sedang bekerja… (/quit atau Ctrl+C keluar) ",
+            " ● Agent sedang bekerja… (Esc hentikan · /quit atau Ctrl+C keluar) ",
             Style::default().fg(ACCENT_AMBER),
         )])
     } else if state.slash_popup.is_some() {

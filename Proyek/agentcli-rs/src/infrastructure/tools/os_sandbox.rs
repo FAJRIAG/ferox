@@ -120,6 +120,22 @@ fn kill_process_group(pid: u32, sig: i32) {
     let _ = (pid, sig);
 }
 
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    finished: bool,
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(p) = self.pid {
+                kill_process_group(p, libc::SIGTERM);
+                kill_process_group(p, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 async fn run_spawned(
     bin: &str,
     args: &[String],
@@ -134,7 +150,8 @@ async fn run_spawned(
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if let Some(env_map) = env_override {
         cmd.env_clear();
@@ -154,6 +171,10 @@ async fn run_spawned(
         Err(e) => return format!("ERROR: {e}"),
     };
     let pid = child.id();
+    let mut pg_guard = ProcessGroupGuard {
+        pid,
+        finished: false,
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(bool, Vec<u8>)>();
 
@@ -237,6 +258,9 @@ async fn run_spawned(
         .await
         .ok()
         .and_then(|r| r.ok());
+    if status.is_some() {
+        pg_guard.finished = true;
+    }
     let code = status.and_then(|s| s.code());
 
     if let Some(reason) = killed_reason {

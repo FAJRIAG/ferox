@@ -15,8 +15,11 @@ use crate::application::agent_session::AgentSession;
 use crate::application::run_turn::run_turn;
 use crate::application::slash_commands::{
     dispatch_slash_command, filter_slash_commands, is_known_slash_command, SlashAction, Surface,
+    Tone,
 };
-use crate::domain::conversation::message::{messages_to_blocks, RenderBlock};
+use crate::domain::conversation::message::{
+    messages_to_blocks, rollback_failed_turn, RenderBlock,
+};
 use crate::domain::ports::{LlmPort, TurnEvent};
 use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
@@ -67,6 +70,7 @@ enum BgMessage {
     TurnDone {
         session: Box<AgentSession>,
         error: Option<String>,
+        cancelled: bool,
     },
     SlashDone {
         session: Box<AgentSession>,
@@ -76,6 +80,7 @@ enum BgMessage {
         arg: String,
         result: Result<Vec<String>, String>,
     },
+    ModelsCancelled,
 }
 
 fn provider_host(base_url: &str) -> String {
@@ -143,6 +148,7 @@ pub async fn run_tui(
 
     let mut session_slot: Option<Box<AgentSession>> = Some(Box::new(session));
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_cancel: Option<oneshot::Sender<()>> = None;
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
 
     let mut input = initial_prompt.unwrap_or_default();
@@ -306,17 +312,33 @@ pub async fn run_tui(
                                 pending_confirm = Some((question, reply));
                             }
                         }
-                        BgMessage::TurnDone { session, error } => {
+                        BgMessage::TurnDone {
+                            session,
+                            error,
+                            cancelled,
+                        } => {
                             active_task = None;
+                            active_cancel = None;
                             busy = false;
                             busy_started = None;
+                            let partial_text = std::mem::take(&mut activity.live_text);
                             activity = ActivityState::default();
                             footer_usage = session.usage.format_footer(&session.messages);
                             current_sandbox = session.sandbox;
                             meta = collect_meta(&session);
                             exit_summary = build_exit_summary(&session);
                             session_slot = Some(session);
-                            if let Some(err) = error {
+                            if cancelled {
+                                if !partial_text.trim().is_empty() {
+                                    blocks.push(RenderBlock::Assistant {
+                                        text: format!("{partial_text}\n\n⏹ Dihentikan (Esc)"),
+                                    });
+                                } else {
+                                    blocks.push(RenderBlock::Assistant {
+                                        text: "⏹ Proses dihentikan (Esc)".to_string(),
+                                    });
+                                }
+                            } else if let Some(err) = error {
                                 blocks.push(RenderBlock::Assistant {
                                     text: format!("error: {err}"),
                                 });
@@ -325,6 +347,7 @@ pub async fn run_tui(
                         }
                         BgMessage::SlashDone { session, action } => {
                             active_task = None;
+                            active_cancel = None;
                             busy = false;
                             busy_started = None;
                             activity = ActivityState::default();
@@ -344,10 +367,20 @@ pub async fn run_tui(
                                     activity.phase = "Memuat daftar model…".to_string();
                                     let c = client.clone();
                                     let tx = bg_tx.clone();
+                                    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                                    active_cancel = Some(cancel_tx);
                                     active_task = Some(tokio::spawn(async move {
                                         let filter = if arg.is_empty() { None } else { Some(arg.as_str()) };
-                                        let result = c.fetch_models(filter).await.map_err(|e| e.to_string());
-                                        let _ = tx.send(BgMessage::ModelsFetched { arg, result });
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel_rx => {
+                                                let _ = tx.send(BgMessage::ModelsCancelled);
+                                            }
+                                            res = c.fetch_models(filter) => {
+                                                let result = res.map_err(|e| e.to_string());
+                                                let _ = tx.send(BgMessage::ModelsFetched { arg, result });
+                                            }
+                                        }
                                     }));
                                 }
                                 SlashAction::SandboxChanged { output } => {
@@ -376,8 +409,20 @@ pub async fn run_tui(
                                 }
                             }
                         }
+                        BgMessage::ModelsCancelled => {
+                            active_task = None;
+                            active_cancel = None;
+                            busy = false;
+                            busy_started = None;
+                            activity = ActivityState::default();
+                            blocks.push(RenderBlock::Assistant {
+                                text: "⏹ Memuat daftar model dibatalkan (Esc)".to_string(),
+                            });
+                            scroll_from_bottom = 0;
+                        }
                         BgMessage::ModelsFetched { arg, result } => {
                             active_task = None;
+                            active_cancel = None;
                             busy = false;
                             busy_started = None;
                             activity = ActivityState::default();
@@ -517,7 +562,14 @@ pub async fn run_tui(
                     // 4. Input utama & shortcut global
                     match key.code {
                         KeyCode::Esc => {
-                            slash_dismissed = true;
+                            if busy {
+                                if let Some(cancel_tx) = active_cancel.take() {
+                                    let _ = cancel_tx.send(());
+                                    activity.phase = "Menghentikan proses…".to_string();
+                                }
+                            } else {
+                                slash_dismissed = true;
+                            }
                         }
                         KeyCode::BackTab | KeyCode::Tab => {
                             mode = if mode == "auto" { "confirm" } else { "auto" };
@@ -611,9 +663,17 @@ pub async fn run_tui(
                                         ..Default::default()
                                     };
                                     let tx = bg_tx.clone();
+                                    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                                    active_cancel = Some(cancel_tx);
                                     active_task = Some(tokio::spawn(async move {
-                                        let action =
-                                            dispatch_slash_command(&mut sess, &text, Surface::Tui).await;
+                                        let action = tokio::select! {
+                                            biased;
+                                            _ = cancel_rx => SlashAction::Message {
+                                                output: "⏹ Perintah dibatalkan (Esc)".to_string(),
+                                                tone: Tone::Warn,
+                                            },
+                                            act = dispatch_slash_command(&mut sess, &text, Surface::Tui) => act,
+                                        };
                                         let _ = tx.send(BgMessage::SlashDone {
                                             session: sess,
                                             action,
@@ -633,6 +693,8 @@ pub async fn run_tui(
                                 ..Default::default()
                             };
                             let tx = bg_tx.clone();
+                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                            active_cancel = Some(cancel_tx);
                             active_task = Some(tokio::spawn(async move {
                                 let tx_confirm = tx.clone();
                                 let mut confirm = |q: String| {
@@ -655,11 +717,32 @@ pub async fn run_tui(
                                 let mut on_ev = |ev: TurnEvent| {
                                     let _ = tx_ev.send(BgMessage::TurnEv(ev));
                                 };
-                                let err = run_turn(&mut sess, &text, stream, true, &mut confirm, &mut on_ev)
-                                    .await
-                                    .err()
-                                    .map(|e| e.to_string());
-                                let _ = tx.send(BgMessage::TurnDone { session: sess, error: err });
+                                let (error, cancelled) = {
+                                    let turn_fut = run_turn(
+                                        &mut sess,
+                                        &text,
+                                        stream,
+                                        true,
+                                        &mut confirm,
+                                        &mut on_ev,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_rx => (None, true),
+                                        res = turn_fut => (res.err().map(|e| e.to_string()), false),
+                                    }
+                                };
+                                if cancelled {
+                                    rollback_failed_turn(&mut sess.messages);
+                                    if let Some(cp) = sess.checkpoints.as_mut() {
+                                        cp.commit_turn();
+                                    }
+                                }
+                                let _ = tx.send(BgMessage::TurnDone {
+                                    session: sess,
+                                    error,
+                                    cancelled,
+                                });
                             }));
                         }
                         KeyCode::Char(ch)

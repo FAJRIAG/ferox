@@ -112,6 +112,18 @@ rl.on('line', (line) => {
 
       if (parsed.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (text.includes('slow-stream')) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'mulai-pelan ' } }] }) + '\n\n');
+          const timer = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'selesai-lambat' } }] }) + '\n\n');
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+          }, 10000);
+          req.on('close', () => clearTimeout(timer));
+          return;
+        }
         if (last.role === 'tool') {
           res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: `hasil-mcp=${last.content}` } }] }) + '\n\n');
         } else if (text.includes('hitung-mcp')) {
@@ -225,7 +237,24 @@ rl.on('line', (line) => {
     );
     assert.equal(ptyCtrlC.status, 0, `PTY Ctrl+C stderr: ${ptyCtrlC.stderr}`);
 
-    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node bidirectional interop + PTY TUI /quit & Ctrl+C verified)`);
+    // 7c. Real PTY TUI Esc interrupt saat agent sedang streaming (10s stream harus putus seketika & lanjut chat)
+    const tEsc0 = Date.now();
+    const ptyEsc = await runChild(
+      'bash',
+      [
+        '-c',
+        `{ sleep 0.35; printf "slow-stream\\r"; sleep 0.45; printf "\\033"; sleep 0.4; printf "lanjut-setelah-esc\\r"; sleep 0.5; printf "/q\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 100 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+      ],
+      { cwd: proj, env },
+    );
+    const escElapsed = Date.now() - tEsc0;
+    assert.equal(ptyEsc.status, 0, `PTY Esc stderr: ${ptyEsc.stderr}`);
+    assert.ok(escElapsed < 6000, `Esc harus langsung memutus stream 10s, tapi butuh ${escElapsed}ms`);
+    const ptyEscPlain = stripAnsi(ptyEsc.stdout);
+    assert.match(ptyEscPlain, /Dihentikan\s+\(Esc\)|Proses\s+dihentikan/, 'TUI harus menampilkan notifikasi penghentian Esc');
+    assert.match(ptyEscPlain, /echo\(\d+\):\s+lanjut-setelah-esc/, 'Setelah Esc, sesi tetap utuh dan bisa lanjut chat');
+
+    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node interop + PTY TUI /quit, Ctrl+C & Esc-interrupt verified)`);
   } finally {
     server.close();
   }
