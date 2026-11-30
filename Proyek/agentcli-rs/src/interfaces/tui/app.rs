@@ -1,20 +1,27 @@
 //! Interface TUI — controller async berbasis `ratatui` + `crossterm`.
 //!
 //! Fitur penuh:
+//!   - Welcome hero dashboard & top status bar persisten
+//!   - Interactive Slash Command Popup saat mengetik `/` (`↑`/`↓`, `Tab`, `Enter`, `Esc`)
 //!   - Live ActivityPanel (spinner + fase + ronde + elapsed timer + live reasoning + live run_bash stdout)
 //!   - StreamingBlock untuk jawaban live
 //!   - Interactive ModelPicker (`↑`/`↓`, filter live, nomor, ID literal, `Esc`)
 //!   - Interactive ConfirmDialog (`y`/`n`/`Esc`) + mode `auto`/`confirm` (`Shift+Tab`)
+//!   - Input box dengan navigasi kursor penuh (`←`/`→`/`Home`/`End`/`Ctrl+A`/`Ctrl+E`/`Ctrl+U`/`Ctrl+W`)
 //!   - Scroll riwayat (`PgUp`/`PgDn`)
 //!   - Keluar bersih kapan saja: `/quit`, `/exit`, `/q`, `Ctrl+C`, `Ctrl+D` (input kosong) + RAII terminal guard
 
 use crate::application::agent_session::AgentSession;
 use crate::application::run_turn::run_turn;
-use crate::application::slash_commands::{dispatch_slash_command, SlashAction, Surface};
+use crate::application::slash_commands::{
+    dispatch_slash_command, filter_slash_commands, is_known_slash_command, SlashAction, Surface,
+};
 use crate::domain::conversation::message::{messages_to_blocks, RenderBlock};
 use crate::domain::ports::{LlmPort, TurnEvent};
 use crate::interfaces::cli::container::create_agent_session;
-use crate::interfaces::tui::ui::{render_ui, ActivityState, ModelPickerState, UiSnapshot};
+use crate::interfaces::tui::ui::{
+    render_ui, ActivityState, DashboardMeta, ModelPickerState, SlashPopupSnapshot, UiSnapshot,
+};
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -30,6 +37,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
+
+const BUILTIN_TOOL_COUNT: usize = 10;
 
 struct TerminalGuard;
 
@@ -75,6 +84,25 @@ fn provider_host(base_url: &str) -> String {
         .unwrap_or_else(|| base_url.to_string())
 }
 
+fn collect_meta(session: &AgentSession) -> DashboardMeta {
+    let cwd_str = session.cwd.to_string_lossy();
+    let total_tools = session.all_tools().len();
+    let skills = session.ports.skills.discover(&session.cwd);
+    let saved = session.ports.sessions.list(Some(&cwd_str), 20);
+    let recent_preview = saved
+        .first()
+        .map(|s| s.preview.clone())
+        .filter(|p| !p.trim().is_empty());
+    DashboardMeta {
+        session_id: session.id.clone(),
+        builtin_tools: BUILTIN_TOOL_COUNT,
+        mcp_tools: total_tools.saturating_sub(BUILTIN_TOOL_COUNT),
+        skill_count: skills.len(),
+        saved_sessions: saved.len(),
+        recent_session_preview: recent_preview,
+    }
+}
+
 pub async fn run_tui(
     client: Arc<dyn LlmPort>,
     cwd: PathBuf,
@@ -99,6 +127,9 @@ pub async fn run_tui(
         }
     }
 
+    let mut meta = collect_meta(&session);
+    let mut footer_usage = session.usage.format_footer(&session.messages);
+
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -113,19 +144,17 @@ pub async fn run_tui(
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
 
     let mut input = initial_prompt.unwrap_or_default();
+    let mut cursor: usize = input.chars().count();
     let mut mode = "auto";
     let mut current_sandbox = sandbox;
-    let mut footer_usage = session_slot
-        .as_deref()
-        .map(|s| s.usage.format_footer(&s.messages))
-        .unwrap_or_default();
-    let mut show_notice = true;
     let mut busy = false;
     let mut busy_started: Option<Instant> = None;
     let mut spinner_tick: usize = 0;
     let mut activity = ActivityState::default();
     let mut pending_confirm: Option<(String, oneshot::Sender<bool>)> = None;
     let mut model_picker: Option<ModelPickerState> = None;
+    let mut slash_index: usize = 0;
+    let mut slash_dismissed = false;
     let mut scroll_from_bottom: u16 = 0;
 
     let mut events = EventStream::new();
@@ -135,6 +164,31 @@ pub async fn run_tui(
     while !should_quit {
         let elapsed_ms = busy_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
         let model_now = client.model();
+
+        let slash_open = !busy
+            && pending_confirm.is_none()
+            && model_picker.is_none()
+            && !slash_dismissed
+            && input.starts_with('/')
+            && !input.contains(' ');
+        let slash_items = if slash_open {
+            filter_slash_commands(&input)
+        } else {
+            Vec::new()
+        };
+        if !slash_items.is_empty() && slash_index >= slash_items.len() {
+            slash_index = slash_items.len() - 1;
+        }
+        let slash_popup = if slash_open {
+            Some(SlashPopupSnapshot {
+                query: &input,
+                items: &slash_items,
+                selected: slash_index,
+            })
+        } else {
+            None
+        };
+
         let snap = UiSnapshot {
             version,
             host: &host,
@@ -143,7 +197,7 @@ pub async fn run_tui(
             mode,
             sandbox: current_sandbox,
             footer_usage: &footer_usage,
-            show_notice,
+            meta: &meta,
             blocks: &blocks,
             busy,
             spinner_tick,
@@ -151,7 +205,9 @@ pub async fn run_tui(
             activity: &activity,
             confirm_question: pending_confirm.as_ref().map(|(q, _)| q.as_str()),
             model_picker: model_picker.as_ref(),
+            slash_popup,
             input: &input,
+            cursor,
             scroll_from_bottom,
         };
         terminal.draw(|f| render_ui(f, &snap))?;
@@ -255,6 +311,7 @@ pub async fn run_tui(
                             activity = ActivityState::default();
                             footer_usage = session.usage.format_footer(&session.messages);
                             current_sandbox = session.sandbox;
+                            meta = collect_meta(&session);
                             session_slot = Some(session);
                             if let Some(err) = error {
                                 blocks.push(RenderBlock::Assistant {
@@ -270,6 +327,7 @@ pub async fn run_tui(
                             activity = ActivityState::default();
                             current_sandbox = session.sandbox;
                             footer_usage = session.usage.format_footer(&session.messages);
+                            meta = collect_meta(&session);
                             match action {
                                 SlashAction::Exit => {
                                     session_slot = Some(session);
@@ -399,10 +457,63 @@ pub async fn run_tui(
                         continue;
                     }
 
-                    // 3. Input utama
+                    // 3. Navigasi Slash Command Popup saat aktif
+                    let popup_active = !busy
+                        && !slash_dismissed
+                        && input.starts_with('/')
+                        && !input.contains(' ');
+                    if popup_active {
+                        let items = filter_slash_commands(&input);
+                        match key.code {
+                            KeyCode::Up
+                            | KeyCode::Char('p')
+                                if key.code == KeyCode::Up
+                                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                if !items.is_empty() {
+                                    slash_index = if slash_index == 0 {
+                                        items.len() - 1
+                                    } else {
+                                        slash_index - 1
+                                    };
+                                }
+                                continue;
+                            }
+                            KeyCode::Down
+                            | KeyCode::Char('n')
+                                if key.code == KeyCode::Down
+                                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                if !items.is_empty() {
+                                    slash_index = (slash_index + 1) % items.len();
+                                }
+                                continue;
+                            }
+                            KeyCode::Tab => {
+                                if let Some(spec) = items.get(slash_index.min(items.len().saturating_sub(1))) {
+                                    input = if spec.takes_arg {
+                                        format!("{} ", spec.name)
+                                    } else {
+                                        slash_dismissed = true;
+                                        spec.name.to_string()
+                                    };
+                                    cursor = input.chars().count();
+                                    slash_index = 0;
+                                }
+                                continue;
+                            }
+                            KeyCode::Esc => {
+                                slash_dismissed = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // 4. Input utama & shortcut global
                     match key.code {
                         KeyCode::Esc => {
-                            show_notice = false;
+                            slash_dismissed = true;
                         }
                         KeyCode::BackTab | KeyCode::Tab => {
                             mode = if mode == "auto" { "confirm" } else { "auto" };
@@ -413,14 +524,60 @@ pub async fn run_tui(
                         KeyCode::PageDown => {
                             scroll_from_bottom = scroll_from_bottom.saturating_sub(6);
                         }
+                        KeyCode::Left => {
+                            cursor = cursor.saturating_sub(1);
+                        }
+                        KeyCode::Right => {
+                            let len = input.chars().count();
+                            if cursor < len {
+                                cursor += 1;
+                            }
+                        }
+                        KeyCode::Home => {
+                            cursor = 0;
+                        }
+                        KeyCode::End => {
+                            cursor = input.chars().count();
+                        }
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            cursor = 0;
+                        }
+                        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            cursor = input.chars().count();
+                        }
                         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             input.clear();
+                            cursor = 0;
+                            slash_index = 0;
+                            slash_dismissed = false;
+                        }
+                        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            delete_prev_word(&mut input, &mut cursor);
+                            slash_index = 0;
+                            slash_dismissed = false;
                         }
                         KeyCode::Backspace => {
-                            input.pop();
+                            if backspace_at(&mut input, &mut cursor) {
+                                slash_index = 0;
+                                slash_dismissed = false;
+                            }
+                        }
+                        KeyCode::Delete => {
+                            if delete_at(&mut input, &mut cursor) {
+                                slash_index = 0;
+                                slash_dismissed = false;
+                            }
                         }
                         KeyCode::Enter => {
-                            let text = input.trim().to_string();
+                            // Jika slash popup aktif & ada item terpilih, langsung gunakan perintah terpilih
+                            let mut text = input.trim().to_string();
+                            if popup_active {
+                                let items = filter_slash_commands(&input);
+                                if !items.is_empty() {
+                                    let idx = slash_index.min(items.len() - 1);
+                                    text = items[idx].name.to_string();
+                                }
+                            }
                             if text.is_empty() {
                                 continue;
                             }
@@ -433,31 +590,30 @@ pub async fn run_tui(
                                 continue;
                             }
                             input.clear();
+                            cursor = 0;
+                            slash_index = 0;
+                            slash_dismissed = false;
                             scroll_from_bottom = 0;
 
                             let Some(mut sess) = session_slot.take() else { continue; };
 
                             if text.starts_with('/') {
-                                let is_known_slash = matches!(
-                                    text.split_whitespace().next().unwrap_or(""),
-                                    "/help" | "/model" | "/skills" | "/mcp" | "/sandbox"
-                                    | "/sessions" | "/resume" | "/checkpoints" | "/undo"
-                                    | "/stats" | "/cost" | "/compact" | "/clear"
-                                );
-                                if is_known_slash {
+                                let cmd_token = text.split_whitespace().next().unwrap_or("");
+                                if is_known_slash_command(cmd_token) {
                                     busy = true;
                                     busy_started = Some(Instant::now());
                                     activity = ActivityState {
-                                        phase: format!(
-                                            "Menjalankan {}…",
-                                            text.split_whitespace().next().unwrap_or("")
-                                        ),
+                                        phase: format!("Menjalankan {cmd_token}…"),
                                         ..Default::default()
                                     };
                                     let tx = bg_tx.clone();
                                     active_task = Some(tokio::spawn(async move {
-                                        let action = dispatch_slash_command(&mut sess, &text, Surface::Tui).await;
-                                        let _ = tx.send(BgMessage::SlashDone { session: sess, action });
+                                        let action =
+                                            dispatch_slash_command(&mut sess, &text, Surface::Tui).await;
+                                        let _ = tx.send(BgMessage::SlashDone {
+                                            session: sess,
+                                            action,
+                                        });
                                     }));
                                     continue;
                                 }
@@ -506,7 +662,9 @@ pub async fn run_tui(
                             if !key.modifiers.contains(KeyModifiers::CONTROL)
                                 && !key.modifiers.contains(KeyModifiers::ALT) =>
                         {
-                            input.push(ch);
+                            insert_char_at(&mut input, &mut cursor, ch);
+                            slash_index = 0;
+                            slash_dismissed = false;
                         }
                         _ => {}
                     }
@@ -591,6 +749,59 @@ fn handle_picker_key(
         }
         _ => true,
     }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn insert_char_at(s: &mut String, cursor: &mut usize, ch: char) {
+    let byte_idx = char_to_byte_idx(s, *cursor);
+    s.insert(byte_idx, ch);
+    *cursor += 1;
+}
+
+fn backspace_at(s: &mut String, cursor: &mut usize) -> bool {
+    if *cursor == 0 {
+        return false;
+    }
+    let start = char_to_byte_idx(s, *cursor - 1);
+    let end = char_to_byte_idx(s, *cursor);
+    s.drain(start..end);
+    *cursor -= 1;
+    true
+}
+
+fn delete_at(s: &mut String, cursor: &mut usize) -> bool {
+    let len = s.chars().count();
+    if *cursor >= len {
+        return false;
+    }
+    let start = char_to_byte_idx(s, *cursor);
+    let end = char_to_byte_idx(s, *cursor + 1);
+    s.drain(start..end);
+    true
+}
+
+fn delete_prev_word(s: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut new_cur = *cursor;
+    while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    let start = char_to_byte_idx(s, new_cur);
+    let end = char_to_byte_idx(s, *cursor);
+    s.drain(start..end);
+    *cursor = new_cur;
 }
 
 fn trim_tail_chars(s: &mut String, max_chars: usize) {

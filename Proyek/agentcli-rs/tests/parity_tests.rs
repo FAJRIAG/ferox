@@ -446,4 +446,14 @@ async fn application_in_memory_di_turn_and_slash_commands() {
         dispatch_slash_command(&mut session, "/q", Surface::Tui).await,
         SlashAction::Exit
     ));
+
+    // Verifikasi katalog & filter slash command autocomplete popup
+    use agentcli::application::slash_commands::{filter_slash_commands, SLASH_COMMANDS};
+    assert_eq!(filter_slash_commands("/").len(), SLASH_COMMANDS.len());
+    assert!(filter_slash_commands("hello").is_empty());
+    assert!(filter_slash_commands("/model flash").is_empty());
+    let mo = filter_slash_commands("/mo");
+    assert_eq!(mo[0].name, "/model");
+    let ch = filter_slash_commands("/ch");
+    assert_eq!(ch[0].name, "/checkpoints");
 }

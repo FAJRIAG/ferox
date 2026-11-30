@@ -30,6 +30,144 @@ pub enum SlashAction {
     Message { output: String, tone: Tone },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+    pub category: &'static str,
+    pub takes_arg: bool,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "/help",
+        args: "",
+        description: "Tampilkan semua perintah & shortcut",
+        category: "Umum",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/model",
+        args: "[f|id]",
+        description: "Pilih / ganti model LLM (picker interaktif)",
+        category: "Model",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/skills",
+        args: "[nama]",
+        description: "Daftar skill atau tampilkan isi skill",
+        category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/mcp",
+        args: "[reload]",
+        description: "Status server MCP & daftar tool eksternal",
+        category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/sandbox",
+        args: "[on|off]",
+        description: "Status / toggle sandbox OS untuk run_bash",
+        category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/sessions",
+        args: "",
+        description: "Daftar sesi percakapan tersimpan",
+        category: "Sesi",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/resume",
+        args: "[no|id]",
+        description: "Lanjutkan sesi percakapan sebelumnya",
+        category: "Sesi",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/checkpoints",
+        args: "",
+        description: "Daftar checkpoint file yang bisa di-undo",
+        category: "Sesi",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/undo",
+        args: "[no]",
+        description: "Pulihkan file & percakapan ke sebelum checkpoint",
+        category: "Sesi",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/stats",
+        args: "",
+        description: "Statistik token & estimasi biaya sesi",
+        category: "Konteks",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/cost",
+        args: "",
+        description: "Alias /stats (biaya & pemakaian token)",
+        category: "Konteks",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/compact",
+        args: "[fokus]",
+        description: "Padatkan riwayat lama menjadi ringkasan",
+        category: "Konteks",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/clear",
+        args: "",
+        description: "Reset riwayat percakapan (mulai sesi baru)",
+        category: "Sesi",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/quit",
+        args: "",
+        description: "Keluar dari agentcli (/exit, /q)",
+        category: "Umum",
+        takes_arg: false,
+    },
+];
+
+/// Menyaring daftar slash command untuk autocomplete popup saat input diawali `/`.
+/// Mengembalikan kosong jika input tidak diawali `/` atau sudah mengandung spasi (argumen).
+pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
+    if !input.starts_with('/') || input.contains(' ') {
+        return Vec::new();
+    }
+    let needle = input.trim_start_matches('/').to_lowercase();
+    if needle.is_empty() {
+        return SLASH_COMMANDS.iter().collect();
+    }
+    let mut prefix: Vec<&'static SlashCommandSpec> = Vec::new();
+    let mut contains: Vec<&'static SlashCommandSpec> = Vec::new();
+    for spec in SLASH_COMMANDS {
+        let cmd = spec.name.trim_start_matches('/');
+        if cmd.starts_with(&needle) {
+            prefix.push(spec);
+        } else if cmd.contains(&needle) || spec.description.to_lowercase().contains(&needle) {
+            contains.push(spec);
+        }
+    }
+    prefix.extend(contains);
+    prefix
+}
+
+pub fn is_known_slash_command(cmd_token: &str) -> bool {
+    matches!(cmd_token, "/exit" | "/q") || SLASH_COMMANDS.iter().any(|s| s.name == cmd_token)
+}
+
 pub fn format_help(surface: Surface) -> String {
     let common = [
         "/help             tampilkan bantuan ini",

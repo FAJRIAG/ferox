@@ -192,21 +192,24 @@ rl.on('line', (line) => {
         .replace(/\x1b\[[0-9;]*[Hf]/g, ' ')
         .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
-    // 7a. Real PTY TUI smoke test (`script` 30x100) pada binary Rust: hello → /help → /quit exit 0
+    // 7a. Real PTY TUI test (`script` 30x100): Welcome Hero + popup `/` + Tab/Enter + chat streaming + /quit
     const ptyRun = await runChild(
       'bash',
       [
         '-c',
-        `{ sleep 0.4; printf "halo-pty\\r"; sleep 0.6; printf "/help\\r"; sleep 0.4; printf "/quit\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 100 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+        `{ sleep 0.35; printf "/"; sleep 0.3; printf "he\\r"; sleep 0.4; printf "halo-pty\\r"; sleep 0.6; printf "/q\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 100 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
       ],
       { cwd: proj, env },
     );
     assert.equal(ptyRun.status, 0, `PTY stderr: ${ptyRun.stderr}`);
     const ptyPlain = stripAnsi(ptyRun.stdout);
-    assert.match(ptyPlain, /agentcli v\d+\.\d+\.\d+/, 'Header TUI ratatui harus me-render di PTY nyata');
+    assert.match(ptyPlain, /agentcli v\d+\.\d+\.\d+/, 'Top bar TUI ratatui harus me-render');
+    assert.match(ptyPlain, /Status\s+Lingkungan/, 'Welcome Hero Dashboard harus tampil saat awal');
+    assert.match(ptyPlain, /\/\s*Perintah/, 'Popup slash command harus muncul otomatis saat mengetik /');
+    assert.match(ptyPlain, /Tab\s+lengkapi/, 'Hint navigasi popup slash command harus tampil');
+    assert.match(ptyPlain, /\/checkpoints/, 'Output /help yang dipilih dari popup /he harus tampil');
     assert.match(ptyPlain, /Menyiapkan konteks|Menulis jawaban/, 'Live ActivityPanel harus tampil di PTY');
     assert.match(ptyPlain, /echo\(\d+\):\s+halo-pty/, 'Jawaban streaming di TUI ratatui harus tampil');
-    assert.match(ptyPlain, /\/checkpoints/, 'Output /help di TUI ratatui harus tampil');
 
     // 7b. Real PTY TUI exit via Ctrl+C (0x03)
     const ptyCtrlC = await runChild(
