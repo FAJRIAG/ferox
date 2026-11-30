@@ -1,0 +1,346 @@
+/**
+ * Modul loop utama agentcli.
+ *
+ * Mengekspor dua entri yang berbagi logika "agent loop" yang sama:
+ *   - runRepl()     mode REPL interaktif: loop readline, dukung /clear, /exit,
+ *                   konfirmasi manual untuk perintah berisiko
+ *   - runHeadless() eksekusi sekali jalan: satu prompt → loop tool → cetak jawaban → exit
+ *
+ * Agent loop-nya sendiri (for loop di dalam kedua fungsi) mengikuti protokol
+ * tool-calling OpenAI:
+ *   1. Kirim riwayat percakapan + definisi tool ke model
+ *   2. Model balas teks murni (loop selesai) atau tool_calls
+ *   3. Eksekusi tool_calls satu per satu, hasilnya di-append ke percakapan
+ *      sebagai message role:"tool"
+ *   4. Kembali ke langkah 1, sampai model kasih jawaban final atau mentok batas ronde
+ *
+ * Hasil tool dipotong seragam ke 40 ribu karakter: mencegah model membaca satu file
+ * raksasa / menjalankan command dengan output ngebut, sehingga konteks membengkak
+ * dan semua request berikutnya kelebihan panjang.
+ */
+
+/**
+ * Batas jumlah model yang ditampilkan di picker /model.
+ * Router seperti fajriag punya 2800+ model — render semuanya di terminal
+ * tidak berguna dan memperlambat render. User tetap bisa filter dengan
+ * `/model <kata kunci>` atau ketik ID manual dengan `/model <ID>`.
+ */
+const MAX_MODEL_LIST = 30;
+import readline from 'node:readline/promises';
+import { LLMClient } from './llm.js';
+import { TOOL_DEFS, executeTool } from './tools.js';
+
+/** System prompt: membatasi perilaku agent — jawab singkat & konkret,
+ *  pakai tool untuk verifikasi jangan menebak, perubahan seminimal mungkin. */
+const SYSTEM = `You are a CLI coding agent working in the user's project directory.
+Be terse and concrete. Use tools to read files, list directories, and run commands
+instead of guessing. Prefer the smallest correct change. Summarize what you did.`;
+
+/**
+ * Batas maksimum ronde tool loop.
+ * Berjaga dari dua hal: model terjebak loop "panggil tool → lihat hasil → panggil lagi"
+ * dan pembakaran biaya tak terkendali kalau router bermasalah.
+ * 25 ronde cukup untuk mayoritas tugas operasi file.
+ */
+const MAX_TOOL_ROUNDS = 25;
+
+// Pembungkus ANSI escape. Mode TUI tidak pakai ini (Ink mengatur warna sendiri),
+// hanya untuk output teks murni.
+const dim = (s) => `\x1b[2m${s}\x1b[0m`;
+const cyan = (s) => `\x1b[36m${s}\x1b[0m`;
+const yellow = (s) => `\x1b[33m${s}\x1b[0m`;
+const green = (s) => `\x1b[32m${s}\x1b[0m`;
+const red = (s) => `\x1b[31m${s}\x1b[0m`;
+
+/**
+ * Mode REPL interaktif.
+ *
+ * @param {LLMClient} client - klien LLM yang sudah terkonfigurasi
+ * @param {string} cwd       - direktori kerja eksekusi tool (direktori saat user menjalankan agentcli)
+ * @param {object} [opts]
+ * @param {boolean} [opts.noStream] - true = jangan pakai SSE, tunggu jawaban penuh
+ *                                    (untuk provider yang belum mendukung stream)
+ */
+export async function runRepl(client, cwd, { noStream = false } = {}) {
+  // Versi readline/promises: rl.question() langsung mengembalikan Promise,
+  // enak di-await di dalam async loop.
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const messages = [{ role: 'system', content: SYSTEM }];
+
+  /**
+   * Callback konfirmasi perintah berisiko (diteruskan ke executeTool).
+   * Mode REPL langsung tanya user di terminal; jawaban y/Y berarti izinkan,
+   * selain itu dibatalkan.
+   */
+  const confirm = (q) => rl.question(yellow(`\n? ${q} (y/N) `)).then((a) => /^y/i.test(a.trim()));
+
+  console.log(dim(`agent ${client.model} @ ${client.baseURL} — cwd ${cwd}`));
+  console.log(dim('type your request; /clear reset context, /exit quit\n'));
+
+  for (;;) {
+    let input = await rl.question(cyan('you> '));
+    if (!input.trim()) continue;
+    if (input === '/model' || input.startsWith('/model ')) {
+      await handleModelCommand(client, rl, input.slice('/model'.length).trim());
+      continue;
+    }
+
+    messages.push({ role: 'user', content: input });
+
+    try {
+      // Agent loop untuk satu input user. Kondisi selesai normal:
+      // model mengembalikan message tanpa tool_calls.
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        // Streaming: delta content dicetak live begitu datang (ala Gemini CLI).
+        // streamed menandai "prefix agent> sudah dicetak" agar penutup baris
+        // dan fallback print non-stream tidak dobel.
+        let streamed = false;
+        const onDelta = noStream ? undefined : (t) => {
+          if (!streamed) { process.stdout.write(green('agent> ')); streamed = true; }
+          process.stdout.write(t);
+        };
+        const msg = await client.chat(messages, TOOL_DEFS, { onDelta });
+        messages.push(msg);
+
+        if (streamed) process.stdout.write('\n');
+        // Model bisa mengembalikan content + tool_calls sekaligus
+        // (jelaskan dulu baru panggil tool), teksnya di-print duluan.
+        else if (msg.content) process.stdout.write(green('agent> ') + msg.content + '\n');
+
+        if (!msg.tool_calls?.length) break;
+
+        for (const call of msg.tool_calls) {
+          const name = call.function.name;
+          let args = {};
+          // arguments berupa string JSON; sesekali model menghasilkan JSON tidak valid —
+          // kalau parse gagal dianggap parameter kosong, biarkan lapisan tool
+          // mengembalikan error yang terbaca, jangan sampai seluruh proses crash.
+          try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* empty */ }
+
+          // Ringkasan status: run_bash menampilkan command-nya,
+          // tool file menampilkan path, sisanya dikosongkan.
+          const showArgs = name === 'run_bash' ? args.command
+            : name === 'write_file' ? args.path
+            : args.path ?? '';
+          console.log(dim(`  ⚙ ${name} ${showArgs}`));
+
+          let result;
+          try {
+            result = executeTool(name, args, { cwd, confirm });
+          } catch (err) {
+            // Tool melempar error (file tidak ada dll) → pesan error dikembalikan
+            // ke model sebagai hasil tool, biarkan dia bisa mengoreksi diri sendiri
+            // (mis. baca ulang dengan path lain), jangan langsung mematikan sesi.
+            result = `ERROR: ${err.message}`;
+            console.log(red(`  ✗ ${err.message}`));
+          }
+          messages.push({ role: 'tool', tool_call_id: call.id, content: String(result).slice(0, 40_000) });
+        }
+      }
+    } catch (err) {
+      // Error network, error API dll: setelah print, pop user message yang baru di-push,
+      // agar array messages tetap valid secara protokol (message user harus selalu
+      // diikuti balasan assistant), user bisa langsung mencoba ulang input yang sama.
+      console.log(red(`error: ${err.message}`));
+      messages.pop(); // buang turn user yang gagal agar sesi bisa lanjut
+    }
+  }
+  rl.close();
+}
+
+/**
+ * Handler perintah /model di REPL.
+ *
+ * Tiga bentuk pemakaian:
+ *   /model            → tampilkan daftar model (maks. MAX_MODEL_LIST) bernomor,
+ *                       user pilih dengan mengetik nomornya
+ *   /model <filter>   → tampilkan daftar yang terfilter substring, pilih via nomor
+ *   /model <ID>       → kalau argumen BUKAN nomor pilihan, anggap sebagai ID model
+ *                       langsung (mis. /model gpt-4o atau /model gemini/gemini-2.5-pro)
+ *
+ * Pemisahan argumen nomor vs ID: kalau argumen murni angka dan ada di rentang
+ * daftar yang ditampilkan → nomor pilihan; selain itu → ID model literal.
+ *
+ * @param {LLMClient} client  - klien aktif (model di-mutasi lewat switchModel)
+ * @param {readline}  rl      - interface readline untuk input pemilihan
+ * @param {string}    arg     - argumen setelah "/model " (bisa kosong)
+ */
+async function handleModelCommand(client, rl, arg) {
+  // 1. Ambil daftar model. Kalau argumen kosong ATAU tidak cocok dengan ID mana pun,
+  //    tampilkan picker. Kalau provider tidak mendukung /models, user masih bisa
+  //    ketik ID manual — error tidak boleh mematikan sesi.
+  let models = [];
+  try {
+    models = await fetchModels(client, arg || undefined);
+  } catch (err) {
+    console.log(red(`${err.message}`));
+    console.log(dim('ketik manual: /model <model-id>'));
+    if (!arg) return;
+  }
+
+  // 2. Argumen diberikan dan provider mendukung /models:
+  //    kalau argumen persis cocok dengan satu ID → langsung ganti tanpa picker.
+  if (arg) {
+    const exact = models.find((m) => m === arg);
+    if (exact || !models.length) {
+      switchModel(client, arg);
+      console.log(green(`model diganti → ${arg}`));
+      return;
+    }
+    // Bukan exact match dan bukan murni angka → perlakukan sebagai filter baru
+    // dan tampilkan hasilnya; user pilih lewat nomor.
+  }
+
+  // 3. Tampilkan daftar bernomor.
+  if (!models.length) {
+    console.log(yellow('tidak ada model yang cocok'));
+    return;
+  }
+  console.log(dim(`model tersedia (filter: "${arg || "semua"}", ${models.length} ditampilkan):`));
+  models.forEach((m, i) => console.log(`  ${cyan(String(i + 1).padStart(2))}. ${m}`));
+
+  // 4. Minta pilihan. Kosong = batal; nomor valid = ganti model; teks lain =
+  //    anggap user mengetik ID model langsung.
+  const pick = await rl.question(yellow('pilih nomor (enter=batal, atau ketik model-id): '));
+  const trimmed = pick.trim();
+  if (!trimmed) { console.log(dim('dibatalkan')); return; }
+
+  const idx = parseInt(trimmed, 10);
+  if (Number.isInteger(idx) && idx >= 1 && idx <= models.length) {
+    switchModel(client, models[idx - 1]);
+    console.log(green(`model diganti → ${models[idx - 1]}`));
+  } else {
+    // Bukan nomor → ID literal. Tidak divalidasi terhadap daftar: router bisa
+    // menerima ID yang tidak ter-listing (mis. alias baru).
+    switchModel(client, trimmed);
+    console.log(green(`model diganti → ${trimmed}`));
+  }
+}
+
+/**
+ * Mode headless sekali jalan (setara `claude -p` / `gemini -p`).
+ *
+ * Perbedaan dengan REPL:
+ *   - Tidak ada readline: callback konfirmasi tidak akan blocking menunggu input,
+ *     perintah berisiko default di-skip (kecuali --yes)
+ *   - Log eksekusi tool ke stderr, jawaban final ke stdout,
+ *     memudahkan pipe di hilir untuk hanya menerima jawaban
+ *   - Setelah selesai satu prompt langsung return, exit code ditentukan pemanggil (main.js)
+ *
+ * @param {LLMClient} client      - klien LLM
+ * @param {string} cwd            - direktori kerja eksekusi tool
+ * @param {string} prompt         - prompt lengkap dari user
+ * @param {object} opts
+ * @param {boolean} [opts.yes]    - true = izinkan semua perintah berisiko otomatis (skenario CI)
+ * @param {boolean} [opts.noStream] - true = jangan pakai SSE, tunggu jawaban penuh
+ */
+export async function runHeadless(client, cwd, prompt, { yes = false, noStream = false } = {}) {
+  const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: prompt }];
+
+  /**
+   * Strategi konfirmasi di mode headless:
+   *   - Tanpa --yes: tidak dieksekusi, stderr memberi tahu alasannya, tool menerima
+   *     "CANCELLED by user", model akan menyesuaikan rencananya
+   *     (mis. ganti ke perintah yang tidak destruktif)
+   *   - Dengan --yes: izinkan tanpa syarat — pemanggil bertanggung jawab atas risikonya
+   */
+  const confirm = (q) => {
+    if (!yes) {
+      console.error(yellow(`SKIPPED (needs --yes): ${q.replace(/\n/g, ' ')}`));
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(true);
+  };
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    // Streaming ke stdout: jawaban final mengalir live, log tool tetap ke stderr.
+    let streamed = false;
+    const onDelta = noStream ? undefined : (t) => { streamed = true; process.stdout.write(t); };
+    const msg = await client.chat(messages, TOOL_DEFS, { onDelta });
+    messages.push(msg);
+
+    // Tidak ada tool call = jawaban final. Di mode streaming teksnya sudah
+    // tercetak incremental, tinggal tutup baris; mode non-streaming print
+    // sekaligus di sini.
+    if (!msg.tool_calls?.length) {
+      if (streamed) process.stdout.write('\n');
+      else if (msg.content) console.log(msg.content);
+      return;
+    }
+    if (streamed) process.stdout.write('\n');
+
+    for (const call of msg.tool_calls) {
+      const name = call.function.name;
+      let args = {};
+      try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* empty */ }
+
+      // Logika ringkasan sama dengan REPL, tapi ke stderr,
+      // agar tidak mencemari output jawaban bersih di stdout.
+      const showArgs = name === 'run_bash' ? args.command
+        : name === 'write_file' ? args.path
+        : args.path ?? '';
+      console.error(dim(`  ⚙ ${name} ${showArgs}`));
+
+      let result;
+      try {
+        result = executeTool(name, args, { cwd, confirm });
+      } catch (err) {
+        result = `ERROR: ${err.message}`;
+      }
+      messages.push({ role: 'tool', tool_call_id: call.id, content: String(result).slice(0, 40_000) });
+    }
+  }
+  // Sudah mentok MAX_TOOL_ROUNDS tapi belum konvergen: beri tahu secara eksplisit,
+  // jangan diam-diam terpotong — bisa jadi tugas terlalu rumit atau model berputar-putar.
+  console.error(red(`stopped after ${MAX_TOOL_ROUNDS} tool rounds`));
+}
+
+/**
+ * Daftar model dari endpoint /v1/models provider.
+ *
+ * Dipakai oleh /model di REPL maupun TUI. Error DILEMPAR bukan ditelan:
+ * pemanggil yang memutuskan strategi fallback (REPL: tampilkan pesan + tetap
+ * bisa ketik manual; headless: tidak relevan karena tak ada picker).
+ *
+ * @param {LLMClient} client - klien aktif (baseURL + apiKey dipakai dari sini)
+ * @param {string} [filter]  - substring case-insensitive untuk memfilter ID model
+ * @returns {Promise<string[]>} daftar ID model (maks. MAX_MODEL_LIST, hasil unik & terurut)
+ * @throws {Error} network gagal, endpoint tidak mendukung /models, atau respons tak valid
+ */
+export async function fetchModels(client, filter) {
+  const res = await fetch(`${client.baseURL}/models`, {
+    headers: client.headers(),
+  });
+  if (!res.ok) {
+    throw new Error(`GET /models ${res.status}: (provider mungkin tidak mendukung listing model)`);
+  }
+  const data = await res.json();
+  // Format OpenAI: { data: [{ id }, ...] }. Beberapa provider pakai array langsung —
+  // dukung keduanya biar tetap "universal".
+  const items = Array.isArray(data) ? data : data.data;
+  if (!Array.isArray(items)) throw new Error('Unexpected /models response shape');
+
+  let ids = items.map((m) => m.id).filter(Boolean);
+  if (filter) {
+    const f = filter.toLowerCase();
+    ids = ids.filter((id) => id.toLowerCase().includes(f));
+  }
+  // Unik + urut A-Z: daftar dari router sering berisi duplikat / urutan tak stabil,
+  // konsisten memudahkan user mencari.
+  return [...new Set(ids)].sort().slice(0, MAX_MODEL_LIST);
+}
+
+/**
+ * Ganti model pada klien aktif (mutasi in-place).
+ *
+ * Sengaja mutasi objek yang sama, bukan membuat LLMClient baru:
+ * REPL/TUI memegang referensi client di banyak closure (submit, confirm, dsb.) —
+ * membuat objek baru berarti harus men-propagasi referensi ke semua closure.
+ * Dengan mutasi, semua closure otomatis pakai model baru pada request berikutnya.
+ *
+ * @param {LLMClient} client - klien aktif, field model-nya diubah
+ * @param {string} model     - ID model baru
+ */
+export function switchModel(client, model) {
+  client.model = model;
+}
