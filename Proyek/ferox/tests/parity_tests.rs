@@ -874,9 +874,9 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     assert_eq!(filtered_items.len(), 1);
     assert_eq!(filtered_items[0].id, "__skills_sh_find__:soft");
 
-    // 9. Giliran panjang >25 ronde (30 ronde produktif) berjalan tuntas tanpa terputus di 25,
-    //    sedangkan error identik 4x berturut-turut dihentikan otomatis lebih awal.
-    assert_eq!(par_session.max_rounds, 200);
+    // 9. Unlimited tool rounds (default max_rounds = 0): 45 ronde produktif selesai tuntas,
+    //    sedangkan batas eksplisit (max_rounds = 3) & error identik 4x berturut-turut tetap bekerja.
+    assert_eq!(par_session.max_rounds, 0, "default max_rounds harus unlimited (0)");
     struct LongProductiveLlm(Mutex<usize>);
     #[async_trait]
     impl LlmPort for LongProductiveLlm {
@@ -886,7 +886,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         async fn chat(&self, _: &[ChatMessage], _: Option<&[Value]>, _: bool, _: Option<EventCallback<'_>>) -> Result<(ChatMessage, UsageRecord)> {
             let mut step = self.0.lock().unwrap();
             *step += 1;
-            if *step <= 30 {
+            if *step <= 45 {
                 return Ok((
                     ChatMessage::assistant(
                         None,
@@ -902,7 +902,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
                     UsageRecord::default(),
                 ));
             }
-            Ok((ChatMessage::assistant(Some("selesai 30 ronde!".into()), None), UsageRecord::default()))
+            Ok((ChatMessage::assistant(Some("selesai 45 ronde!".into()), None), UsageRecord::default()))
         }
         async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
     }
@@ -924,12 +924,57 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         None,
         None,
     );
-    let mut noop_ev = |_: TurnEvent| {};
-    let long_out = run_turn(&mut long_session, "buat 30 file", false, false, &mut yes_confirm, &mut noop_ev)
+    let mut saw_unlimited_round_event = false;
+    let mut long_ev = |ev: TurnEvent| {
+        if let TurnEvent::RoundStart { round: 1, max_rounds: 0 } = ev {
+            saw_unlimited_round_event = true;
+        }
+    };
+    let long_out = run_turn(&mut long_session, "buat 45 file", false, false, &mut yes_confirm, &mut long_ev)
         .await
         .unwrap();
-    assert!(long_out.converged, "30 ronde produktif harus selesai tuntas tanpa terpotong di 25");
-    assert_eq!(long_out.rounds, 31);
+    assert!(long_out.converged, "45 ronde produktif harus selesai tuntas pada mode unlimited");
+    assert_eq!(long_out.rounds, 46);
+    assert!(saw_unlimited_round_event);
+
+    // Batas eksplisit max_rounds = 3 tetap menghormati cap pengguna
+    long_session.max_rounds = 3;
+    let mut capped_hit = 0usize;
+    let mut cap_ev = |ev: TurnEvent| {
+        if let TurnEvent::MaxRounds(m) = ev {
+            capped_hit = m;
+        }
+    };
+    struct AlwaysToolLlm;
+    #[async_trait]
+    impl LlmPort for AlwaysToolLlm {
+        fn base_url(&self) -> &str { "memory://cap" }
+        fn model(&self) -> String { "openai/gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(&self, _: &[ChatMessage], _: Option<&[Value]>, _: bool, _: Option<EventCallback<'_>>) -> Result<(ChatMessage, UsageRecord)> {
+            Ok((
+                ChatMessage::assistant(
+                    None,
+                    Some(vec![ToolCall {
+                        id: "cap".into(),
+                        call_type: "function".into(),
+                        function: ToolFunction {
+                            name: "read_file".into(),
+                            arguments: "{\"path\":\"a.txt\"}".into(),
+                        },
+                    }]),
+                ),
+                UsageRecord::default(),
+            ))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+    long_session.client = Arc::new(AlwaysToolLlm);
+    let cap_out = run_turn(&mut long_session, "uji cap", false, false, &mut yes_confirm, &mut cap_ev)
+        .await
+        .unwrap();
+    assert!(!cap_out.converged);
+    assert_eq!(capped_hit, 3);
 
     struct StuckErrorLlm;
     #[async_trait]
@@ -973,11 +1018,259 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         None,
         None,
     );
+    let mut noop_ev = |_: TurnEvent| {};
     let stuck_out = run_turn(&mut stuck_session, "loop rusak", false, false, &mut yes_confirm, &mut noop_ev)
         .await
         .unwrap();
     assert!(!stuck_out.converged);
     assert_eq!(stuck_out.rounds, 4, "error identik 4x beruntun harus dihentikan di ronde ke-4");
+
+    // 10. Auto-compact tengah giliran pada giliran multi-turn raksasa menjaga urutan role tetap sah
+    let mut big_msgs = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("old turn"),
+        ChatMessage::assistant(Some("ok".into()), None),
+        ChatMessage::user("bangun fitur besar"),
+    ];
+    for i in 0..14 {
+        big_msgs.push(ChatMessage::assistant(
+            None,
+            Some(vec![ToolCall {
+                id: format!("m{i}"),
+                call_type: "function".into(),
+                function: ToolFunction {
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"x.txt\"}".into(),
+                },
+            }]),
+        ));
+        big_msgs.push(ChatMessage::tool(format!("m{i}"), format!("konten langkah {i}")));
+    }
+    struct CompactStubLlm;
+    #[async_trait]
+    impl LlmPort for CompactStubLlm {
+        fn base_url(&self) -> &str { "memory://compact" }
+        fn model(&self) -> String { "gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(&self, _: &[ChatMessage], _: Option<&[Value]>, _: bool, _: Option<EventCallback<'_>>) -> Result<(ChatMessage, UsageRecord)> {
+            Ok((
+                ChatMessage::assistant(Some("Ringkasan progres 0..5 selesai.".into()), None),
+                UsageRecord::default(),
+            ))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+    let compact_res = ferox::application::compact_history::compact_messages(
+        &CompactStubLlm,
+        &mut big_msgs,
+        "",
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(compact_res.compacted);
+    assert!(compact_res.after_count < compact_res.before_count);
+    assert_eq!(big_msgs[0].role, "system");
+    assert_eq!(big_msgs[1].role, "user");
+    assert!(big_msgs[1].content.as_deref().unwrap().contains("bangun fitur besar"));
+    assert_eq!(big_msgs[2].role, "assistant");
+
+    // 11. Subagent (parallel explorer + reviewer, isolated worker with checkpoint, & anti-rekursi)
+    use ferox::application::tool_registry::{builtin_tool_defs, subagent_tool_defs};
+    assert!(builtin_tool_defs()
+        .iter()
+        .any(|d| d["function"]["name"] == "subagent"));
+    assert!(!subagent_tool_defs(true, None)
+        .iter()
+        .any(|d| d["function"]["name"] == "subagent"));
+    assert!(!subagent_tool_defs(false, None)
+        .iter()
+        .any(|d| d["function"]["name"] == "subagent"));
+
+    struct SubagentOrchestratorLlm;
+    #[async_trait]
+    impl LlmPort for SubagentOrchestratorLlm {
+        fn base_url(&self) -> &str { "memory://subagent" }
+        fn model(&self) -> String { "openai/gpt-4o-mini".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: Option<&[Value]>,
+            _: bool,
+            _: Option<EventCallback<'_>>,
+        ) -> Result<(ChatMessage, UsageRecord)> {
+            let sys = messages.first().and_then(|m| m.content.as_deref()).unwrap_or("");
+            let u = UsageRecord {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                estimated: false,
+            };
+            if sys.contains("EXPLORER subagent") {
+                if messages.last().map(|m| m.role.as_str()) == Some("tool") {
+                    return Ok((
+                        ChatMessage::assistant(Some("explorer menemukan kode auth".into()), None),
+                        u,
+                    ));
+                }
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![ToolCall {
+                            id: "ex1".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "read_file".into(),
+                                arguments: "{\"path\":\"a.txt\"}".into(),
+                            },
+                        }]),
+                    ),
+                    u,
+                ));
+            }
+            if sys.contains("REVIEWER subagent") {
+                return Ok((
+                    ChatMessage::assistant(Some("reviewer: aman, 0 bug kritis".into()), None),
+                    u,
+                ));
+            }
+            if sys.contains("WORKER subagent") {
+                if messages.last().map(|m| m.role.as_str()) == Some("tool") {
+                    return Ok((
+                        ChatMessage::assistant(Some("worker membuat sub_out.txt".into()), None),
+                        u,
+                    ));
+                }
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![ToolCall {
+                            id: "wk1".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "write_file".into(),
+                                arguments: "{\"path\":\"sub_out.txt\",\"content\":\"dari worker\"}".into(),
+                            },
+                        }]),
+                    ),
+                    u,
+                ));
+            }
+
+            // Parent orchestrator:
+            // Ronde 1: panggil 2 read-only subagent paralel (explorer + reviewer)
+            // Ronde 2: panggil 1 worker subagent untuk tulis file nyata ke disk
+            // Ronde 3: kembalikan ringkasan final
+            let tool_msgs: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            if tool_msgs.is_empty() {
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![
+                            ToolCall {
+                                id: "p_ex".into(),
+                                call_type: "function".into(),
+                                function: ToolFunction {
+                                    name: "subagent".into(),
+                                    arguments: "{\"role\":\"explorer\",\"task\":\"cari kode auth\"}".into(),
+                                },
+                            },
+                            ToolCall {
+                                id: "p_rv".into(),
+                                call_type: "function".into(),
+                                function: ToolFunction {
+                                    name: "subagent".into(),
+                                    arguments: "{\"role\":\"reviewer\",\"task\":\"audit kode auth\"}".into(),
+                                },
+                            },
+                        ]),
+                    ),
+                    u,
+                ));
+            }
+            if !tool_msgs.iter().any(|t| t.contains("sub_out.txt")) {
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![ToolCall {
+                            id: "p_wk".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "subagent".into(),
+                                arguments: "{\"role\":\"worker\",\"task\":\"tulis sub_out.txt\"}".into(),
+                            },
+                        }]),
+                    ),
+                    u,
+                ));
+            }
+            Ok((
+                ChatMessage::assistant(Some(format!("gabungan: {}", tool_msgs.join(" || "))), None),
+                u,
+            ))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+
+    let sub_dir = tmp.join("sub_ws");
+    let sub_cp_dir = tmp.join("sub_cp");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("a.txt"), "isi auth").unwrap();
+
+    let mut sub_session = AgentSession::new(
+        Arc::new(SubagentOrchestratorLlm),
+        sub_dir.clone(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(ferox::infrastructure::skills::file_skill_repo::FileSkillRepo),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StdFsTools),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
+        },
+        Some(Box::new(FileCheckpointStore::with_dir("subtest", sub_cp_dir))),
+        None,
+    );
+    let mut saw_sub_parallel = false;
+    let mut saw_worker_stream = false;
+    let mut sub_final = String::new();
+    let mut sub_ev = |ev: TurnEvent| match ev {
+        TurnEvent::Status(s) if s.contains("paralel") => saw_sub_parallel = true,
+        TurnEvent::ToolOutput { name, chunk } if name == "subagent" && chunk.contains("write_file") => {
+            saw_worker_stream = true;
+        }
+        TurnEvent::AssistantMessage { content: Some(t), has_tool_calls: false, .. } => sub_final = t,
+        _ => {}
+    };
+    let sub_out = run_turn(&mut sub_session, "orkestrasi subagent", false, false, &mut yes_confirm, &mut sub_ev)
+        .await
+        .unwrap();
+    assert!(sub_out.converged);
+    assert!(saw_sub_parallel, "explorer + reviewer harus berjalan paralel");
+    assert!(saw_worker_stream, "worker subagent harus men-stream progres tool-nya");
+    assert!(sub_final.contains("explorer menemukan kode auth"));
+    assert!(sub_final.contains("reviewer: aman, 0 bug kritis"));
+    assert!(sub_final.contains("worker membuat sub_out.txt"));
+    assert_eq!(fs::read_to_string(sub_dir.join("sub_out.txt")).unwrap(), "dari worker");
+    assert!(
+        sub_session.usage.total_tokens >= 90,
+        "token dari parent (3x15) + subagents (2x15 + 15 + 2x15) harus terakumulasi: {}",
+        sub_session.usage.total_tokens
+    );
+
+    // Undo pada sesi induk otomatis mengembalikan file yang dibuat oleh worker subagent!
+    let undo_sub = sub_session.undo(None);
+    assert!(undo_sub.ok);
+    assert!(!sub_dir.join("sub_out.txt").exists(), "undo harus menghapus file buatan worker subagent");
 
     let _ = fs::remove_dir_all(&tmp);
 }

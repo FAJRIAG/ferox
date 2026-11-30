@@ -5,4 +5,5 @@ pub mod build_system_prompt;
 pub mod compact_history;
 pub mod run_turn;
 pub mod slash_commands;
+pub mod subagent;
 pub mod tool_registry;

@@ -20,7 +20,8 @@ pub fn workspace_rules(cwd: &Path) -> String {
 Workspace rules:\n\
 - Create new projects, apps, and files INSIDE the working directory. If it is empty and the user gives no folder name, scaffold directly into it (`.`); otherwise use a subfolder of it.\n\
 - Never create or modify files outside the working directory (e.g. its parent folder) unless the user explicitly names that location.\n\
-- If a command reports that the working directory no longer exists, stop and tell the user instead of retrying.",
+- If a command reports that the working directory no longer exists, stop and tell the user instead of retrying.\n\
+- Subagents: use the `subagent` tool (`explorer` or `reviewer` for parallel read-only codebase research/audits; `worker` for isolated multi-step implementation) whenever delegating subtasks keeps context clean or speeds up exploration.",
         cwd = cwd.display(),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,

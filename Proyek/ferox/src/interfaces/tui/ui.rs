@@ -486,7 +486,7 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                 state.meta.builtin_tools, state.meta.mcp_tools
             )
         } else {
-            format!("{} built-in (read/edit/bash/web/skill)", state.meta.builtin_tools)
+            format!("{} built-in (fs/bash/web/skill/subagent)", state.meta.builtin_tools)
         };
         let sessions_txt = match &state.meta.recent_session_preview {
             Some(prev) if state.meta.saved_sessions > 0 => {
@@ -1060,7 +1060,11 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
         &state.activity.phase
     };
     let round_str = if state.activity.round > 0 {
-        format!(" · ronde {}/{}", state.activity.round, state.activity.max_rounds)
+        if state.activity.max_rounds == 0 {
+            format!(" · ronde {}", state.activity.round)
+        } else {
+            format!(" · ronde {}/{}", state.activity.round, state.activity.max_rounds)
+        }
     } else {
         String::new()
     };

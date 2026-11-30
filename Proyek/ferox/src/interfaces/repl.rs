@@ -282,7 +282,11 @@ pub async fn run_repl(
             TurnEvent::RoundStart { round, max_rounds } => {
                 showed_thinking = false;
                 announced_tools.clear();
-                println!("{DIM}  … ronde {round}/{max_rounds}: menghubungi model…{RESET}");
+                if max_rounds == 0 {
+                    println!("{DIM}  … ronde {round}: menghubungi model…{RESET}");
+                } else {
+                    println!("{DIM}  … ronde {round}/{max_rounds}: menghubungi model…{RESET}");
+                }
             }
             TurnEvent::Status(msg) => {
                 println!("{YELLOW}  ↻ {msg}{RESET}");

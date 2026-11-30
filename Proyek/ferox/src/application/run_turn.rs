@@ -1,21 +1,37 @@
 //! Application Use Case — satu siklus giliran agent (`run_turn`) tunggal untuk REPL, TUI, & Headless.
 
 use crate::application::agent_session::AgentSession;
+use crate::application::subagent::{
+    is_parallel_subagent_args, run_readonly_subagent, run_worker_subagent,
+};
 use crate::application::tool_registry::{
     execute_read_only_tool, execute_tool, is_read_only_tool, ToolAdapters,
 };
 use crate::domain::conversation::message::{
     count_user_turns, parse_tool_arguments, rollback_failed_turn, summarize_tool_args, ChatMessage,
+    ToolCall,
 };
-use crate::domain::conversation::usage::{context_pressure, format_token_count};
+use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
 use crate::domain::ports::{ConfirmFn, EventCallback, TurnEvent};
 use anyhow::Result;
 use futures_util::future::join_all;
 use std::time::Instant;
 
-pub const MAX_TOOL_ROUNDS: usize = 200;
+/// 0 = unlimited tool rounds by default.
+pub const MAX_TOOL_ROUNDS: usize = 0;
 const MAX_IDENTICAL_ERROR_STREAK: usize = 4;
 const MAX_TOOL_RESULT_CHARS: usize = 40_000;
+
+fn is_parallel_safe_call(call: &ToolCall) -> bool {
+    if is_read_only_tool(&call.function.name) {
+        return true;
+    }
+    if call.function.name == "subagent" {
+        let args = parse_tool_arguments(&call.function.arguments);
+        return is_parallel_subagent_args(&args);
+    }
+    false
+}
 
 pub struct TurnOutcome {
     pub converged: bool,
@@ -70,15 +86,27 @@ async fn run_turn_inner(
         }
     }
 
-    let max_rounds = session.max_rounds.max(1);
+    let max_rounds = session.max_rounds; // 0 = unlimited
     let mut last_err_sig = String::new();
     let mut same_err_streak: usize = 0;
+    let mut round: usize = 0;
 
-    for round in 0..max_rounds {
+    loop {
+        if max_rounds > 0 && round >= max_rounds {
+            if auto_save {
+                session.save(false);
+            }
+            on_event(TurnEvent::MaxRounds(max_rounds));
+            return Ok(TurnOutcome {
+                converged: false,
+                rounds: max_rounds,
+            });
+        }
         let round_no = round + 1;
+        round = round_no;
 
         // Auto-compact di tengah giliran panjang (mis. ronde ke-40+) bila konteks mendekati batas model
-        if round > 0 {
+        if round_no > 1 {
             let (_, _, mid_pct) = context_pressure(&session.messages, &session.client.model());
             if mid_pct >= session.auto_compact_pct && session.messages.len() > 24 {
                 on_event(TurnEvent::Status(format!(
@@ -164,17 +192,26 @@ async fn run_turn_inner(
             .join("|");
         let mut round_all_errored = true;
 
-        // Jalankan secara paralel bila semua tool dalam ronde ini murni read-only (>1 call)
-        let all_read_only = valid_calls.len() > 1
-            && valid_calls
-                .iter()
-                .all(|c| is_read_only_tool(&c.function.name));
+        // Jalankan secara paralel bila semua call dalam ronde ini murni read-only (>1 call)
+        let all_read_only = valid_calls.len() > 1 && valid_calls.iter().all(is_parallel_safe_call);
 
         if all_read_only {
-            on_event(TurnEvent::Status(format!(
-                "Menjalankan {} tool read-only paralel…",
-                valid_calls.len()
-            )));
+            let subagent_cnt = valid_calls
+                .iter()
+                .filter(|c| c.function.name == "subagent")
+                .count();
+            let status_msg = if subagent_cnt > 0 {
+                format!(
+                    "Menjalankan {subagent_cnt} subagent / {} tugas read-only paralel…",
+                    valid_calls.len()
+                )
+            } else {
+                format!(
+                    "Menjalankan {} tool read-only paralel…",
+                    valid_calls.len()
+                )
+            };
+            on_event(TurnEvent::Status(status_msg));
             let prepared: Vec<(String, String, serde_json::Value, String)> = valid_calls
                 .iter()
                 .map(|call| {
@@ -197,17 +234,31 @@ async fn run_turn_inner(
                 web: session.ports.web.as_ref(),
                 mcp: session.mcp.as_deref(),
             };
+            let adapters_ref = &adapters;
             let cwd = &session.cwd;
-            let futs = prepared.iter().map(|(_, name, args, _)| async {
+            let client_ref = session.client.as_ref();
+            let ctx_ref = session.ports.project_context.as_ref();
+            let futs = prepared.iter().map(|(_, name, args, _)| async move {
                 let t0 = Instant::now();
-                let res = execute_read_only_tool(name, args, cwd, false, &adapters).await;
-                (res, t0.elapsed().as_millis() as u64)
+                let (res, sub_usage) = if name == "subagent" {
+                    run_readonly_subagent(args, cwd, client_ref, ctx_ref, adapters_ref).await
+                } else {
+                    (
+                        execute_read_only_tool(name, args, cwd, false, adapters_ref).await,
+                        UsageRecord::default(),
+                    )
+                };
+                (res, sub_usage, t0.elapsed().as_millis() as u64)
             });
             let results = join_all(futs).await;
 
-            for ((call_id, name, _, summary), (res, duration_ms)) in
+            for ((call_id, name, _, summary), (res, sub_usage, duration_ms)) in
                 prepared.into_iter().zip(results)
             {
+                if sub_usage.total_tokens > 0 {
+                    session.record_usage(sub_usage);
+                    on_event(TurnEvent::Usage(sub_usage));
+                }
                 let (result_str, error) = match res {
                     Ok(s) => {
                         let is_err = s.starts_with("ERROR:");
@@ -230,60 +281,84 @@ async fn run_turn_inner(
             }
         } else {
             for call in valid_calls {
-            let name = call.function.name.clone();
-            let args = parse_tool_arguments(&call.function.arguments);
-            let summary = summarize_tool_args(&name, &args);
-            on_event(TurnEvent::ToolStart {
-                name: name.clone(),
-                summary: summary.clone(),
-                round: round_no,
-            });
+                let name = call.function.name.clone();
+                let args = parse_tool_arguments(&call.function.arguments);
+                let summary = summarize_tool_args(&name, &args);
+                on_event(TurnEvent::ToolStart {
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    round: round_no,
+                });
 
-            let t0 = Instant::now();
-            let res = {
-                let adapters = ToolAdapters {
-                    fs: session.ports.fs_tools.as_ref(),
-                    shell: session.ports.shell.as_ref(),
-                    skills: session.ports.skills.as_ref(),
-                    web: session.ports.web.as_ref(),
-                    mcp: session.mcp.as_deref(),
-                };
-                let checkpoints = &mut session.checkpoints;
-                let mut before_write = |p: &std::path::Path| {
-                    if let Some(cp) = checkpoints.as_mut() {
-                        cp.capture_file(p);
+                let t0 = Instant::now();
+                let (res, sub_usage) = {
+                    let adapters = ToolAdapters {
+                        fs: session.ports.fs_tools.as_ref(),
+                        shell: session.ports.shell.as_ref(),
+                        skills: session.ports.skills.as_ref(),
+                        web: session.ports.web.as_ref(),
+                        mcp: session.mcp.as_deref(),
+                    };
+                    let checkpoints = &mut session.checkpoints;
+                    let mut before_write = |p: &std::path::Path| {
+                        if let Some(cp) = checkpoints.as_mut() {
+                            cp.capture_file(p);
+                        }
+                    };
+                    let tool_name_for_out = name.clone();
+                    let mut out_cb = |chunk: String| {
+                        on_event(TurnEvent::ToolOutput {
+                            name: tool_name_for_out.clone(),
+                            chunk,
+                        });
+                    };
+                    if name == "subagent" {
+                        run_worker_subagent(
+                            &args,
+                            &session.cwd,
+                            session.sandbox,
+                            &session.permissions,
+                            session.client.as_ref(),
+                            session.ports.project_context.as_ref(),
+                            &adapters,
+                            confirm,
+                            Some(&mut before_write),
+                            Some(&mut out_cb),
+                        )
+                        .await
+                    } else {
+                        (
+                            execute_tool(
+                                &name,
+                                &args,
+                                &session.cwd,
+                                session.sandbox,
+                                false,
+                                &session.permissions,
+                                &adapters,
+                                confirm,
+                                Some(&mut before_write),
+                                Some(&mut out_cb),
+                            )
+                            .await,
+                            UsageRecord::default(),
+                        )
                     }
                 };
-                let tool_name_for_out = name.clone();
-                let mut out_cb = |chunk: String| {
-                    on_event(TurnEvent::ToolOutput {
-                        name: tool_name_for_out.clone(),
-                        chunk,
-                    });
-                };
-                execute_tool(
-                    &name,
-                    &args,
-                    &session.cwd,
-                    session.sandbox,
-                    false,
-                    &session.permissions,
-                    &adapters,
-                    confirm,
-                    Some(&mut before_write),
-                    Some(&mut out_cb),
-                )
-                .await
-            };
 
-            let duration_ms = t0.elapsed().as_millis() as u64;
-            let (result_str, error) = match res {
-                Ok(s) => {
-                    let is_err = s.starts_with("ERROR:");
-                    (s, is_err)
+                if sub_usage.total_tokens > 0 {
+                    session.record_usage(sub_usage);
+                    on_event(TurnEvent::Usage(sub_usage));
                 }
-                Err(e) => (format!("ERROR: {e}"), true),
-            };
+
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                let (result_str, error) = match res {
+                    Ok(s) => {
+                        let is_err = s.starts_with("ERROR:");
+                        (s, is_err)
+                    }
+                    Err(e) => (format!("ERROR: {e}"), true),
+                };
 
                 if !error {
                     round_all_errored = false;
@@ -325,13 +400,4 @@ async fn run_turn_inner(
             same_err_streak = 0;
         }
     }
-
-    if auto_save {
-        session.save(false);
-    }
-    on_event(TurnEvent::MaxRounds(max_rounds));
-    Ok(TurnOutcome {
-        converged: false,
-        rounds: max_rounds,
-    })
 }

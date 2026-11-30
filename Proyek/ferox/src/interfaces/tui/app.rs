@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
-const BUILTIN_TOOL_COUNT: usize = 10;
+use crate::application::tool_registry::builtin_tool_defs;
 const MAX_AT_FILES: usize = 1500;
 
 struct TerminalGuard;
@@ -110,6 +110,7 @@ fn provider_host(base_url: &str) -> String {
 
 fn collect_meta(session: &AgentSession) -> DashboardMeta {
     let cwd_str = session.cwd.to_string_lossy();
+    let builtin_tools = builtin_tool_defs().len();
     let total_tools = session.all_tools().len();
     let skills = session.ports.skills.discover(&session.cwd);
     let saved = session.ports.sessions.list(Some(&cwd_str), 20);
@@ -126,8 +127,8 @@ fn collect_meta(session: &AgentSession) -> DashboardMeta {
     );
     DashboardMeta {
         session_id: session.id.clone(),
-        builtin_tools: BUILTIN_TOOL_COUNT,
-        mcp_tools: total_tools.saturating_sub(BUILTIN_TOOL_COUNT),
+        builtin_tools,
+        mcp_tools: total_tools.saturating_sub(builtin_tools),
         skill_count: skills.len(),
         active_skill_count: session.active_skills.len(),
         saved_sessions: saved.len(),

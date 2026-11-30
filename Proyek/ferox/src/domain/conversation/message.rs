@@ -116,6 +116,15 @@ pub fn summarize_tool_args(name: &str, args: &Value) -> String {
         "run_bash" => pick("command"),
         "write_file" | "edit_file" => pick("path"),
         "skill" => pick("name"),
+        "subagent" => {
+            let role = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("worker");
+            let task: String = pick("task").chars().take(72).collect();
+            format!("[{role}] {task}")
+        }
         "web_fetch" => pick("url"),
         "web_search" => pick("query"),
         _ => {

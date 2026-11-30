@@ -258,7 +258,7 @@ pub fn format_help(surface: Surface) -> String {
         Surface::Repl => {
             let mut lines = vec!["perintah:".to_string()];
             lines.extend(common.iter().map(|l| format!("  {l}")));
-            lines.push("tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill, web_fetch, web_search".to_string());
+            lines.push("tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill, web_fetch, web_search, subagent".to_string());
             lines.push("project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis".to_string());
             lines.push("skills: skills/<nama>/SKILL.md (proyek) atau ~/.config/ferox/skills/ (global)".to_string());
             lines.join("\n")
@@ -783,11 +783,17 @@ pub async fn dispatch_slash_command(
     if text == "/config" {
         let prefs = session.ports.config.load_preferences();
         let perms = &session.permissions;
+        let rounds_txt = if session.max_rounds == 0 {
+            "unlimited (Esc hentikan · atur via FEROX_MAX_ROUNDS)".to_string()
+        } else {
+            format!("{} ronde", session.max_rounds)
+        };
         let lines = [
             format!("model aktif  : {}", session.client.model()),
             format!("model saved  : {}", prefs.model.as_deref().unwrap_or("(default preset)")),
             format!("sandbox      : {} (saved: {:?})", if session.sandbox { "AKTIF" } else { "MATI" }, prefs.sandbox),
             format!("mode saved   : {}", prefs.mode.as_deref().unwrap_or("auto")),
+            format!("max rounds   : {rounds_txt}"),
             format!("auto-compact : >= {}% context window", session.auto_compact_pct),
             format!("perm allow   : {} aturan ({})", perms.allow.len(), if perms.allow.is_empty() { "-".to_string() } else { perms.allow.join(", ") }),
             format!("perm deny    : {} aturan ({})", perms.deny.len(), if perms.deny.is_empty() { "-".to_string() } else { perms.deny.join(", ") }),

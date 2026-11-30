@@ -163,7 +163,60 @@ pub fn builtin_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "subagent",
+                "description": "Spawn an isolated subagent with its own fresh context window to explore, implement, test, or review a focused subtask, returning a concise report. Emit multiple `explorer` or `reviewer` subagent calls in a single turn to execute them concurrently in parallel.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "role": {
+                            "type": "string",
+                            "description": "Subagent mode: 'explorer' (fast read-only codebase/web research, parallel-safe), 'reviewer' (read-only code/security review, parallel-safe), or 'worker' (full read/write/edit/bash implementation & testing)"
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "Clear, self-contained assignment, target files/paths, and expected deliverable"
+                        },
+                        "skill": {
+                            "type": "string",
+                            "description": "Optional skill name to auto-activate in the subagent (e.g. 'codebase-scout', 'frontend-ui', 'database-sql', 'security-audit', 'debugging')"
+                        }
+                    },
+                    "required": ["role", "task"]
+                }
+            }
+        }),
     ]
+}
+
+/// Daftar tool untuk subagent (tanpa `subagent` agar bebas rekursi tak terbatas).
+pub fn subagent_tool_defs(read_only: bool, mcp: Option<&dyn McpGatewayPort>) -> Vec<Value> {
+    let mut defs: Vec<Value> = builtin_tool_defs()
+        .into_iter()
+        .filter(|d| {
+            let name = d
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            if name == "subagent" {
+                return false;
+            }
+            if read_only {
+                is_read_only_tool(name)
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !read_only {
+        if let Some(m) = mcp {
+            defs.extend(m.tool_defs());
+        }
+    }
+    defs
 }
 
 /// Mengembalikan `true` jika tool murni read-only sehingga aman dijalankan paralel.

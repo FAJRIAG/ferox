@@ -16,7 +16,7 @@
 6. [Antarmuka TUI & Keyboard Shortcuts](#antarmuka-tui--keyboard-shortcuts)
 7. [Referensi Lengkap Slash Commands](#referensi-lengkap-slash-commands)
 8. [20 Built-in Expert Skills & Integrasi `skills.sh`](#20-built-in-expert-skills--integrasi-skillssh)
-9. [10 Built-in Agent Tools & MCP Server](#10-built-in-agent-tools--mcp-server)
+9. [11 Built-in Agent Tools, Subagents & MCP Server](#11-built-in-agent-tools-subagents--mcp-server)
 10. [Keamanan, Sandbox OS & Izin Granular](#keamanan-sandbox-os--izin-granular)
 11. [Konfigurasi, File Lokal & Environment Variables](#konfigurasi-file-lokal--environment-variables)
 12. [Arsitektur & Pengembangan Lokal](#arsitektur--pengembangan-lokal)
@@ -306,10 +306,10 @@ description: Ringkasan singkat <= 200 karakter kapan skill ini harus dipakai.
 
 ---
 
-## 10 Built-in Agent Tools & MCP Server
+## 11 Built-in Agent Tools, Subagents & MCP Server
 
-### 10 Built-in Tools
-Tool read-only (`read_file`, `list_dir`, `glob`, `grep`, `skill`, `web_fetch`, `web_search`) dieksekusi **secara paralel** ketika LLM meminta lebih dari satu sekaligus; tool mutasi/eksekusi (`write_file`, `edit_file`, `run_bash`) dijalankan **serial** dengan pencatatan checkpoint otomatis sebelum menulis file.
+### 11 Built-in Tools
+Tool & subagent read-only (`read_file`, `list_dir`, `glob`, `grep`, `skill`, `web_fetch`, `web_search`, serta `subagent` dengan `role: "explorer"` / `"reviewer"`) dieksekusi **secara paralel** ketika LLM meminta lebih dari satu sekaligus; tool mutasi/eksekusi (`write_file`, `edit_file`, `run_bash`, serta `subagent` `role: "worker"`) dijalankan **serial** dengan pencatatan checkpoint `/undo` otomatis sebelum menulis file, dan **unlimited rounds** secara default sehingga proyek besar selesai dalam satu giliran.
 
 | Tool | Fungsi |
 |---|---|
@@ -323,6 +323,7 @@ Tool read-only (`read_file`, `list_dir`, `glob`, `grep`, `skill`, `web_fetch`, `
 | `skill` | Memuat isi lengkap playbook skill secara on-demand |
 | `web_fetch` | Mengambil & mengekstrak teks bersih dari halaman web dengan proteksi anti-SSRF |
 | `web_search` | Mencari informasi web dengan batas aman |
+| `subagent` | Menjalankan subagent terisolasi dengan jendela konteks mandiri (`explorer`, `reviewer` paralel-safe; `worker` penuh dengan checkpoint `/undo` & sandbox) |
 
 ### Integrasi MCP (Model Context Protocol — stdio)
 `ferox` otomatis memuat server MCP dari `~/.config/ferox/mcp.json` (global) dan `<cwd>/.ferox/mcp.json` (per proyek). Semua tool dari server MCP terdaftar dengan prefiks `mcp__<server>__<tool>`.
@@ -422,6 +423,7 @@ Contoh `~/.config/ferox/config.json`:
 | `FEROX_PROVIDER` | Preset provider default jika `--provider` tidak diberikan |
 | `FEROX_SANDBOX` | Set `1` untuk menyalakan OS sandbox secara default |
 | `FEROX_RETRY_BASE_MS` | Jeda dasar (ms) auto-retry backoff untuk HTTP `408`/`429`/`5xx` (default `450`) |
+| `FEROX_MAX_ROUNDS` | Batas maksimum ronde tool per giliran (`0` = unlimited, default `0`) |
 | `FEROX_SEARCH_URL` | Override endpoint mesin pencari untuk `web_search` |
 | `FEROX_SKILLS_API` | Override URL API pencarian `skills.sh` (default `https://skills.sh/api/search`) |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY` | API key masing-masing provider (alternatif dari penyimpanan di `config.json`) |

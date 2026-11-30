@@ -36,7 +36,11 @@ pub async fn run_headless(
     let mut streamed = false;
     let mut on_event = |ev: TurnEvent| match ev {
         TurnEvent::RoundStart { round, max_rounds } => {
-            eprintln!("\x1b[2m  … ronde {round}/{max_rounds}\x1b[0m");
+            if max_rounds == 0 {
+                eprintln!("\x1b[2m  … ronde {round}\x1b[0m");
+            } else {
+                eprintln!("\x1b[2m  … ronde {round}/{max_rounds}\x1b[0m");
+            }
         }
         TurnEvent::Status(msg) => {
             eprintln!("\x1b[33m  ↻ {msg}\x1b[0m");

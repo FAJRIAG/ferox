@@ -29,26 +29,60 @@ pub async fn compact_messages(
         .filter_map(|(i, m)| if m.role == "user" { Some(i) } else { None })
         .collect();
 
+    let in_tool_turn = messages.last().is_some_and(|m| m.role == "tool");
+    let asst_tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(i, m)| {
+            if m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty()) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+
     // Tentukan batas potong:
     //  - Multi-turn normal: simpan `keep_turns` pesan user terakhir utuh.
-    //  - Single-turn raksasa (>24 pesan, mis. 60+ ronde tool call): simpan 8 ronde assistant+tool terakhir utuh.
+    //  - Tengah giliran tool yang sangat panjang (atau 1 giliran raksasa >24 pesan):
+    //    potong pada batas `assistant(tool_calls)` agar 8 ronde tool terakhir tetap utuh.
     let mut mid_turn_user_goal: Option<String> = None;
-    let split_idx = if user_indices.len() > keep_turns && messages.len() > 4 {
-        user_indices[user_indices.len() - keep_turns]
-    } else if messages.len() > 24 {
-        let asst_tool_indices: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(i, m)| {
-                if m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty()) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if asst_tool_indices.len() <= 8 {
+    let normal_split = if user_indices.len() > keep_turns && messages.len() > 4 {
+        Some(user_indices[user_indices.len() - keep_turns])
+    } else {
+        None
+    };
+
+    let split_idx = match normal_split {
+        Some(idx)
+            if !(in_tool_turn
+                && messages.len().saturating_sub(idx) > 24
+                && asst_tool_indices.len() > 8) =>
+        {
+            idx
+        }
+        _ if messages.len() > 24 && asst_tool_indices.len() > 8 => {
+            let cut = asst_tool_indices[asst_tool_indices.len() - 8];
+            let last_user_idx = user_indices.last().copied();
+            if last_user_idx.is_some_and(|u| cut > u) {
+                mid_turn_user_goal = last_user_idx.and_then(|u| messages[u].content.clone());
+                cut
+            } else if let Some(idx) = normal_split {
+                idx
+            } else {
+                return Ok(CompactOutcome {
+                    compacted: false,
+                    reason: "riwayat masih pendek, belum perlu dipadatkan".to_string(),
+                    before_count: messages.len(),
+                    after_count: messages.len(),
+                    before_tokens: 0,
+                    after_tokens: 0,
+                    usage: None,
+                });
+            }
+        }
+        _ => {
             return Ok(CompactOutcome {
                 compacted: false,
                 reason: "riwayat masih pendek, belum perlu dipadatkan".to_string(),
@@ -59,20 +93,6 @@ pub async fn compact_messages(
                 usage: None,
             });
         }
-        mid_turn_user_goal = user_indices
-            .last()
-            .and_then(|&idx| messages[idx].content.clone());
-        asst_tool_indices[asst_tool_indices.len() - 8]
-    } else {
-        return Ok(CompactOutcome {
-            compacted: false,
-            reason: "riwayat masih pendek, belum perlu dipadatkan".to_string(),
-            before_count: messages.len(),
-            after_count: messages.len(),
-            before_tokens: 0,
-            after_tokens: 0,
-            usage: None,
-        });
     };
 
     let head = messages[0].clone();

@@ -69,11 +69,11 @@ impl AgentSession {
         let permissions = ports.config.load_permissions(&cwd);
         let prefs = ports.config.load_preferences();
         let auto_compact_pct = prefs.auto_compact_pct.unwrap_or(80).clamp(50, 95);
-        let max_rounds = match prefs.max_rounds {
-            Some(0) => 10_000,
-            Some(n) => n.clamp(5, 10_000),
-            None => 200,
-        };
+        let env_rounds = std::env::var("FEROX_MAX_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        // 0 = unlimited (default: tidak ada batas ronde agar tugas besar tidak terputus di tengah jalan)
+        let max_rounds = env_rounds.or(prefs.max_rounds).unwrap_or(0);
         let mut s = Self {
             id,
             cwd,
