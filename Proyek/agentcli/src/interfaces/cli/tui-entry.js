@@ -24,9 +24,10 @@ try {
         resume: opts.resume,
         sandbox: opts.sandbox,
       }),
-      { exitOnCtrlC: true },
+      { exitOnCtrlC: false },
     );
-    await waitUntilExit;
+    await waitUntilExit();
+    process.exit(0);
   } else {
     await runRepl(client, cwd, {
       noStream: opts.noStream,

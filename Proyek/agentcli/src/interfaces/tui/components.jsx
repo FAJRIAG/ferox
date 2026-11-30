@@ -55,7 +55,7 @@ export function Notice() {
     <Box borderStyle="single" borderTop={false} borderBottom={false} borderRight={false}
          borderColor="yellow" paddingLeft={1} flexDirection="column" marginBottom={1}>
       <Text bold>Tips</Text>
-      <Text dimColor>/help daftar perintah · /model ganti model · /skills skill · /resume lanjut sesi · /clear reset</Text>
+      <Text dimColor>/help bantuan · /model ganti model · /resume sesi · /clear reset · /quit keluar</Text>
       <Text dimColor>esc to dismiss</Text>
     </Box>
   );

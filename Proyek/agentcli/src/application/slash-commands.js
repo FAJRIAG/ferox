@@ -29,13 +29,14 @@ export function formatHelp(surface = 'repl') {
     '/stats (/cost)    statistik token & estimasi biaya sesi',
     '/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan',
     '/clear            reset riwayat percakapan (mulai sesi baru)',
-    '/exit             keluar',
+    '/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)',
   ];
   if (surface === 'tui') {
     return [
       ...common,
       'shift+tab         ganti mode auto/confirm',
       'esc               tutup notice',
+      'ctrl+c / ctrl+d   keluar kapan saja',
     ].join('\n');
   }
   return [
@@ -66,7 +67,7 @@ export async function dispatchSlashCommand(session, rawInput, {
   const text = String(rawInput ?? '').trim();
   if (!text.startsWith('/')) return { handled: false };
 
-  if (text === '/exit' || text === '/quit') {
+  if (text === '/exit' || text === '/quit' || text === '/q') {
     return { handled: true, action: 'exit' };
   }
 

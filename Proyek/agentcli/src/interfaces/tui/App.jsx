@@ -8,7 +8,7 @@
  * `application/` (`AgentSession`, `runTurn`, `dispatchSlashCommand`).
  */
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { Box, Text, Static, useInput } from 'ink';
+import { Box, Text, Static, useInput, useApp } from 'ink';
 import { messagesToBlocks } from '../../domain/conversation/message.js';
 import { runTurn } from '../../application/run-turn.js';
 import { dispatchSlashCommand } from '../../application/slash-commands.js';
@@ -46,6 +46,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
 
   const sessionRef = useRef(initRef.current.session);
   const mcpReadyRef = useRef(null);
+  const { exit: inkExit } = useApp();
 
   const [messages, setMessages] = useState(initRef.current.blocks);
   const [staticEpoch, setStaticEpoch] = useState(0);
@@ -127,13 +128,20 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
   const push = useCallback((block) => setMessages((m) => [...m, block]), []);
 
   const exitApp = useCallback(() => {
+    clearTimeout(liveTimerRef.current);
     sessionRef.current.close();
-    process.exit(0);
-  }, []);
+    inkExit();
+  }, [inkExit]);
 
   const submit = useCallback(async (override) => {
     const text = String(override ?? input).trim();
-    if (!text || busyRef.current) return;
+    if (!text) return;
+    // `/quit`, `/exit`, `/q` selalu bekerja seketika bahkan saat agent sedang sibuk.
+    if (text === '/exit' || text === '/quit' || text === '/q') {
+      exitApp();
+      return;
+    }
+    if (busyRef.current) return;
 
     const session = sessionRef.current;
 
@@ -265,6 +273,13 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
     }
   }, [input, client, push, stream, scheduleLive, flushActivity, resetLive, exitApp]);
 
+  // Handler global keluar: Ctrl+C kapan saja, Ctrl+D saat input kosong (aktif bahkan saat dialog/busy).
+  useInput((chars, key) => {
+    if (key.ctrl && (chars === 'c' || (chars === 'd' && !input))) {
+      exitApp();
+    }
+  });
+
   // Handler global: konfirmasi y/n.
   useInput((chars, key) => {
     if (!pending) return;
@@ -354,7 +369,7 @@ export function App({ client, cwd, initialPrompt, stream = true, resume = null, 
             />
           </Box>
           <Box justifyContent="space-between">
-            <Text dimColor>? /help untuk shortcut</Text>
+            <Text dimColor>? /help · /quit atau Ctrl+C keluar</Text>
             <Text dimColor>
               <Text color={mode === 'auto' ? 'green' : 'yellow'}>{mode}</Text>
               {sandbox ? <Text color="cyan">{' · sandbox'}</Text> : null}

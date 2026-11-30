@@ -64,6 +64,7 @@ export async function runRepl(client, cwd, { noStream = false, resume = null, sa
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let rlClosed = false;
   rl.once('close', () => { rlClosed = true; });
+  rl.on('SIGINT', () => rl.close());
   const lines = rl[Symbol.asyncIterator]();
 
   const ask = async (q) => {

@@ -1,6 +1,6 @@
 // src/interfaces/tui/App.jsx
 import React2, { useState, useCallback, useRef, useEffect } from "react";
-import { Box as Box2, Text as Text2, Static, useInput as useInput2 } from "ink";
+import { Box as Box2, Text as Text2, Static, useInput as useInput2, useApp } from "ink";
 
 // src/domain/conversation/message.js
 function rollbackFailedTurn(messages) {
@@ -292,13 +292,14 @@ function formatHelp(surface = "repl") {
     "/stats (/cost)    statistik token & estimasi biaya sesi",
     "/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan",
     "/clear            reset riwayat percakapan (mulai sesi baru)",
-    "/exit             keluar"
+    "/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)"
   ];
   if (surface === "tui") {
     return [
       ...common,
       "shift+tab         ganti mode auto/confirm",
-      "esc               tutup notice"
+      "esc               tutup notice",
+      "ctrl+c / ctrl+d   keluar kapan saja"
     ].join("\n");
   }
   return [
@@ -316,7 +317,7 @@ async function dispatchSlashCommand(session, rawInput, {
 } = {}) {
   const text = String(rawInput ?? "").trim();
   if (!text.startsWith("/")) return { handled: false };
-  if (text === "/exit" || text === "/quit") {
+  if (text === "/exit" || text === "/quit" || text === "/q") {
     return { handled: true, action: "exit" };
   }
   if (text === "/help") {
@@ -2095,7 +2096,7 @@ function Notice() {
       marginBottom: 1
     },
     /* @__PURE__ */ React.createElement(Text, { bold: true }, "Tips"),
-    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "/help daftar perintah \xB7 /model ganti model \xB7 /skills skill \xB7 /resume lanjut sesi \xB7 /clear reset"),
+    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "/help bantuan \xB7 /model ganti model \xB7 /resume sesi \xB7 /clear reset \xB7 /quit keluar"),
     /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "esc to dismiss")
   );
 }
@@ -2198,6 +2199,7 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox
   }
   const sessionRef = useRef(initRef.current.session);
   const mcpReadyRef = useRef(null);
+  const { exit: inkExit } = useApp();
   const [messages, setMessages] = useState(initRef.current.blocks);
   const [staticEpoch, setStaticEpoch] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -2269,12 +2271,18 @@ function App({ client, cwd, initialPrompt, stream = true, resume = null, sandbox
   }, []);
   const push = useCallback((block) => setMessages((m) => [...m, block]), []);
   const exitApp = useCallback(() => {
+    clearTimeout(liveTimerRef.current);
     sessionRef.current.close();
-    process.exit(0);
-  }, []);
+    inkExit();
+  }, [inkExit]);
   const submit = useCallback(async (override) => {
     const text = String(override ?? input).trim();
-    if (!text || busyRef.current) return;
+    if (!text) return;
+    if (text === "/exit" || text === "/quit" || text === "/q") {
+      exitApp();
+      return;
+    }
+    if (busyRef.current) return;
     const session = sessionRef.current;
     if (text.startsWith("/")) {
       setInput("");
@@ -2413,6 +2421,11 @@ ketik manual: /model <model-id>` });
     }
   }, [input, client, push, stream, scheduleLive, flushActivity, resetLive, exitApp]);
   useInput2((chars, key) => {
+    if (key.ctrl && (chars === "c" || chars === "d" && !input)) {
+      exitApp();
+    }
+  });
+  useInput2((chars, key) => {
     if (!pending) return;
     if (/^y$/i.test(chars) || key.return) {
       pending.resolve(true);
@@ -2483,7 +2496,7 @@ ketik manual: /model <model-id>` });
       onExit: exitApp,
       disabled: !!pending || !!modelPicker
     }
-  )), /* @__PURE__ */ React2.createElement(Box2, { justifyContent: "space-between" }, /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, "? /help untuk shortcut"), /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, /* @__PURE__ */ React2.createElement(Text2, { color: mode === "auto" ? "green" : "yellow" }, mode), sandbox ? /* @__PURE__ */ React2.createElement(Text2, { color: "cyan" }, " \xB7 sandbox") : null, " \xB7 ", shortModel(modelName), " \xB7 ", sessionRef.current.usage.formatFooter(sessionRef.current.messages), usageTick < 0 ? "" : "")))));
+  )), /* @__PURE__ */ React2.createElement(Box2, { justifyContent: "space-between" }, /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, "? /help \xB7 /quit atau Ctrl+C keluar"), /* @__PURE__ */ React2.createElement(Text2, { dimColor: true }, /* @__PURE__ */ React2.createElement(Text2, { color: mode === "auto" ? "green" : "yellow" }, mode), sandbox ? /* @__PURE__ */ React2.createElement(Text2, { color: "cyan" }, " \xB7 sandbox") : null, " \xB7 ", shortModel(modelName), " \xB7 ", sessionRef.current.usage.formatFooter(sessionRef.current.messages), usageTick < 0 ? "" : "")))));
 }
 export {
   App
