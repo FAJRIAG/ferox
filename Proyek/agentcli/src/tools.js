@@ -1,0 +1,334 @@
+/**
+ * Lapisan tool: mendefinisikan tool yang tersedia untuk agent (skema
+ * function-calling OpenAI), dan menyediakan pintu eksekusi dari
+ * "nama tool + parameter" ke "efek samping nyata".
+ *
+ * Batasan desain:
+ *   - Semua path file di-resolve relatif terhadap cwd sebelum dipakai,
+ *     mencegah model merangkai path relatif menjadi lokasi yang tidak diinginkan
+ *   - Semua hasil tool berupa string — content pada message tool di LLM API
+ *     hanya menerima teks
+ *   - Tool tidak boleh process.exit / throw sampai lapisan atas: error
+ *     dikembalikan sebagai string ke model, biarkan dia bisa mengoreksi diri
+ */
+import { execSync } from 'node:child_process';
+// Semua tool di lapisan ini sinkron (executeTool mengembalikan string, bukan Promise),
+// jadi pakai varian *Sync — jangan campur dengan node:fs/promises.
+import { readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
+import path from 'node:path';
+
+/**
+ * Definisi tool yang diekspos ke model (format function-calling OpenAI).
+ * Semua endpoint kompatibel OpenAI (lapisan kompatibel Anthropic, lapisan kompatibel
+ * OpenAI Gemini, OpenRouter, Groq, DeepSeek, Ollama, LM Studio) mengenali skema ini —
+ * inilah fondasi "universal"-nya.
+ *
+ * Catatan: description ditulis untuk model, kualitasnya langsung memengaruhi
+ * apakah model mau pakai tool ini dan bagaimana cara memakainya.
+ */
+export const TOOL_DEFS = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a text file. Returns its full content.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: 'Relative or absolute file path' } },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create or overwrite a text file with content.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_dir',
+      description: 'List files and folders in a directory.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: 'Directory path, "." for cwd' } },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_bash',
+      description:
+        'Run a bash command and return stdout+stderr. Use for builds, tests, git, search. Dangerous commands may require user confirmation.',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string' } },
+        required: ['command'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description:
+        'Replace an exact substring in a text file. old_string must match EXACTLY (including whitespace). If it occurs multiple times, either add surrounding context to make it unique or set replace_all=true.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          old_string: { type: 'string', description: 'Exact text to find' },
+          new_string: { type: 'string', description: 'Replacement text' },
+          replace_all: { type: 'boolean', description: 'Replace every occurrence (default false)' },
+        },
+        required: ['path', 'old_string', 'new_string'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'glob',
+      description:
+        'Find files by glob pattern (e.g. "src/**/*.js", "*.md"). Skips node_modules and .git. Returns matching paths, max 200.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Glob pattern, relative to path (default cwd)' },
+          path: { type: 'string', description: 'Base directory, "." for cwd' },
+        },
+        required: ['pattern'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep',
+      description:
+        'Search file contents with a regular expression. Returns "path:line: text" matches, max 200. Use include to filter files by glob (e.g. "*.ts").',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Regular expression (JavaScript syntax)' },
+          path: { type: 'string', description: 'File or directory to search, "." for cwd' },
+          include: { type: 'string', description: 'Glob filter for file names, e.g. "*.js"' },
+        },
+        required: ['pattern'],
+      },
+    },
+  },
+];
+
+/**
+ * Konversi pola glob sederhana menjadi RegExp.
+ * Didukung: ** (lintas direktori), * (dalam satu segmen), ? (satu karakter),
+ * serta escaping literal untuk karakter regex lainnya.
+ *
+ * @param {string} glob - pola glob (dukung tanda bintang ganda untuk lintas direktori,
+ *                        bintang tunggal dalam satu segmen, dan tanda tanya satu karakter)
+ * @returns {RegExp} regex ber-anchored ^...$ untuk dicocokkan ke path relatif
+ */
+function globToRegex(glob) {
+  const segs = glob.split('/');
+  let re = '';
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const last = i === segs.length - 1;
+    if (seg === '**') {
+      // '**' di akhir cocok apa saja; di tengah cocok nol atau lebih direktori
+      re += last ? '.*' : '(?:[^/]+/)*';
+    } else {
+      for (const c of seg) {
+        if (c === '*') re += '[^/]*';
+        else if (c === '?') re += '[^/]';
+        else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+      }
+      if (!last) re += '/';
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** Direktori yang dilewati walker: dependency pihak ketiga & metadata VCS. */
+const SKIP_DIRS = new Set(['node_modules', '.git']);
+
+/**
+ * Jalan rekursif mengumpulkan path file relatif terhadap root.
+ * Sinkron dan dibatasi (maxFiles) agar repositori raksasa tidak menggantung agent.
+ *
+ * @param {string} root   - direktori dasar (sudah di-resolve)
+ * @param {number} maxFiles - batas keras jumlah file yang dikumpulkan
+ * @returns {string[]} daftar path relatif ber-pemisah '/'
+ */
+function walkFiles(root, maxFiles = 5000) {
+  const out = [];
+  const visit = (dir, rel) => {
+    if (out.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch { return; } // permission denied dll: lewati, jangan gagalkan seluruh walk
+    for (const e of entries) {
+      if (out.length >= maxFiles) return;
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith('.')) visit(path.join(dir, e.name), child);
+      } else if (e.isFile()) {
+        out.push(child);
+      }
+    }
+  };
+  visit(root, '');
+  return out;
+}
+
+/**
+ * Daftar hitam pola perintah berisiko tinggi.
+ * Kena salah satu pola → perlu konfirmasi manual (tekan y di REPL,
+ * butuh --yes di headless).
+ * Prinsipnya "himpunan minimal konservatif": lebih baik terlewat (ditopang
+ * konfirmasi manual) daripada salah menandai perintah normal dan memperlambat.
+ *
+ * Cakupan: delete rekursif / format / tulis disk langsung / shutdown /
+ * fork bomb / chmod 777 seluruh disk / force push / pipe langsung eksekusi script remote
+ */
+const RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|curl[^|]*\|\s*(ba)?sh/;
+
+/**
+ * Eksekusi satu tool call.
+ *
+ * @param {string} name   - nama tool (harus konsisten dengan yang didefinisikan di TOOL_DEFS)
+ * @param {object} args   - objek parameter hasil parse JSON dari balasan model
+ * @param {object} ctx    - konteks eksekusi
+ * @param {string} ctx.cwd        - direktori dasar resolve path relatif
+ * @param {Function} ctx.confirm  - callback konfirmasi risiko: terima teks prompt,
+ *                                  resolve true = izinkan / false = batalkan.
+ *                                  REPL mengirim tanya interaktif, headless mengirim
+ *                                  strategi skip/izinkan otomatis.
+ * @returns {string} hasil eksekusi tool (output sukses, pesan error, atau "CANCELLED by user")
+ * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
+ *                 untuk menentukan cara menyajikannya ke model
+ */
+export function executeTool(name, args, { cwd, confirm }) {
+  switch (name) {
+    case 'read_file': {
+      const p = path.resolve(cwd, args.path);
+      const stat = statSync(p);
+      // Lebih dari 256KB langsung menolak dibaca: konteks model terbatas,
+      // memasukkan satu file raksasa akan membuat semua request berikutnya
+      // kelebihan panjang. Sarankan user (model) pakai run_bash + head/tail.
+      if (stat.size > 256 * 1024) return `[file too large: ${stat.size} bytes]`;
+      return readFileSync(p, 'utf8');
+    }
+    case 'write_file': {
+      const p = path.resolve(cwd, args.path);
+      // Konfirmasi hanya untuk "menimpa file yang sudah ada": membuat file baru
+      // adalah operasi frekuensi tinggi berisiko rendah, tidak perlu diberi gerbang.
+      const exists = (() => { try { statSync(p); return true; } catch { return false; } })();
+      if (exists && !confirm(`Overwrite existing file ${args.path}?`)) return 'CANCELLED by user';
+      writeFileSync(p, args.content);
+      return `wrote ${args.path} (${args.content.length} bytes)`;
+    }
+    case 'list_dir': {
+      const p = path.resolve(cwd, args.path);
+      const entries = readdirSync(p, { withFileTypes: true });
+      // Dipotong ke 200 entri: direktori seperti node_modules bisa berisi puluhan ribu entri,
+      // mengembalikan semuanya sia-sia memakan konteks dan memperlambat respons.
+      return entries
+        .slice(0, 200)
+        .map((e) => `${e.isDirectory() ? 'd' : '-'} ${e.name}`)
+        .join('\n') || '(empty)';
+    }
+    case 'edit_file': {
+      const p = path.resolve(cwd, args.path);
+      const src = readFileSync(p, 'utf8');
+      const count = src.split(args.old_string).length - 1;
+      if (count === 0) {
+        // Jangan gagalkan proses: pesan yang jelas supaya model bisa membaca ulang
+        // file dan mencoba ulang dengan old_string yang persis.
+        return `ERROR: old_string not found in ${args.path}. Read the file again and copy the text exactly, including whitespace.`;
+      }
+      if (count > 1 && !args.replace_all) {
+        return `ERROR: old_string occurs ${count} times in ${args.path}. Add surrounding context to make it unique, or set replace_all=true.`;
+      }
+      const next = args.replace_all && count > 1
+        ? src.replaceAll(args.old_string, args.new_string)
+        : src.replace(args.old_string, args.new_string);
+      writeFileSync(p, next);
+      return `edited ${args.path} (${count} occurrence${count > 1 ? 's' : ''} replaced)`;
+    }
+    case 'glob': {
+      const base = path.resolve(cwd, args.path ?? '.');
+      const re = globToRegex(args.pattern);
+      const files = walkFiles(base);
+      const hits = files.filter((f) => re.test(f));
+      if (!hits.length) return '(no matches)';
+      const shown = hits.slice(0, 200);
+      return shown.join('\n') + (hits.length > shown.length ? `\n(...${hits.length - shown.length} more)` : '');
+    }
+    case 'grep': {
+      const target = path.resolve(cwd, args.path ?? '.');
+      const re = new RegExp(args.pattern); // invalid regex → throw, ditangkap pemanggil
+      // File tunggal atau direktori: kalau file, cukup scan satu berkas.
+      const stat = statSync(target);
+      const files = stat.isFile() ? [target] : walkFiles(target);
+      const nameRe = args.include ? globToRegex(args.include) : null;
+      const lines = [];
+      for (const f of files) {
+        if (nameRe && !nameRe.test(path.basename(f))) continue;
+        let content;
+        try {
+          content = readFileSync(path.resolve(target, f), 'utf8');
+        } catch { continue; } // binary / unreadable: lewati
+        const arr = content.split('\n');
+        for (let i = 0; i < arr.length && lines.length < 200; i++) {
+          if (re.test(arr[i])) lines.push(`${f}:${i + 1}: ${arr[i].slice(0, 200)}`);
+        }
+        if (lines.length >= 200) break;
+      }
+      return lines.join('\n') || '(no matches)';
+    }
+    case 'run_bash': {
+      // Perintah berisiko melewati gerbang konfirmasi dulu. Catatan: walaupun ditolak
+      // tetap mengembalikan string (bukan throw exception), agar model tahu
+      // "user menolak perintah ini" dan bisa menyesuaikan strategi.
+      if (RISKY.test(args.command) && !confirm(`Run risky command?\n  $ ${args.command}`)) {
+        return 'CANCELLED by user';
+      }
+      try {
+        const out = execSync(args.command, {
+          cwd,
+          encoding: 'utf8',
+          timeout: 60_000,          // batas keras 60 detik per command: mencegah model
+                                    // menjalankan perintah interaktif yang menggantung seluruh agent
+          maxBuffer: 1024 * 1024,   // batas output 1MB: mencegah cat log raksasa membuat memori meledak
+          stdio: ['ignore', 'pipe', 'pipe'], // stdin ditutup: perintah interaktif langsung EOF, tidak menunggu input
+        });
+        return out || '(no output)';
+      } catch (err) {
+        // Exit code bukan nol: stdout/stderr biasanya berisi pesan error yang dibutuhkan
+        // model, dikirim balik semuanya.
+        const o = err.stdout || '';
+        const e = err.stderr || '';
+        return `exit ${err.status ?? '?'}\n${o}${e}`.trim() || String(err.message);
+      }
+    }
+    default:
+      // Nama tool halusinasi model: kembalikan secara eksplisit, jangan gagal diam-diam,
+      // agar model bisa beralih ke tool yang benar-benar ada.
+      return `unknown tool: ${name}`;
+  }
+}
