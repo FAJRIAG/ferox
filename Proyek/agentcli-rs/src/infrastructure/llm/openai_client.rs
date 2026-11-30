@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::RwLock;
 use std::time::Duration;
 
-const MAX_MODEL_LIST: usize = 30;
+const MAX_MODEL_LIST: usize = 500;
 const MAX_HTTP_RETRIES: usize = 3;
 
 fn is_retryable_status(code: u16) -> bool {
