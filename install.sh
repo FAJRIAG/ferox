@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Ferox (Fe2O3) — Universal 1-line installer for macOS (Apple Silicon & Intel) and Linux (x64 & ARM64)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.sh | sh
 # Optional env overrides:
 #   FEROX_VERSION=v0.2.0     (default: latest)
 #   FEROX_INSTALL_DIR=/path  (default: /opt/homebrew/bin, /usr/local/bin, or ~/.local/bin)

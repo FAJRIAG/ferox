@@ -44,20 +44,20 @@ Tidak perlu menginstall Rust, Node.js, atau Python untuk memakai binary release.
 
 ### 1. macOS (M1–M4 & Intel) dan Linux (x64 & ARM64)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.sh | sh
 ```
 
 Opsi kustomisasi installer:
 ```bash
 # Pasang versi tertentu atau ke direktori tertentu
 FEROX_VERSION=v0.2.1 FEROX_INSTALL_DIR="$HOME/.local/bin" \
-  curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.sh | sh
 ```
 - Script otomatis mendeteksi OS & CPU, mengunduh binary yang tepat, memverifikasi **SHA256**, memasang `ferox` beserta symlink `ferox-tui` ke `/opt/homebrew/bin` (macOS Homebrew), `/usr/local/bin`, atau `~/.local/bin` tanpa memaksa `sudo`.
 
 ### 2. Windows 10 / 11 (PowerShell)
 ```powershell
-irm https://raw.githubusercontent.com/FAJRIAG/ferox/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.ps1 | iex
 ```
 - Script otomatis mengunduh `ferox-x86_64-pc-windows-msvc.zip`, memverifikasi **SHA256**, mengekstrak `ferox.exe` ke `%LOCALAPPDATA%\ferox\bin`, dan menambahkannya ke **User PATH** secara otomatis. Buka ulang terminal lalu ketik `ferox`.
 
@@ -463,7 +463,7 @@ node Tester/test_ferox_parity.mjs
 
 ### Merilis Versi Baru
 1. Naikkan `version` di `Proyek/ferox/Cargo.toml` lalu jalankan `cargo test` agar `Cargo.lock` sinkron.
-2. Commit & push ke `main`, lalu buat dan push annotated tag `vX.Y.Z`:
+2. Commit & push ke `master`, lalu buat dan push annotated tag `vX.Y.Z`:
    ```bash
    git tag -a v0.2.2 -m "Release ferox v0.2.2"
    git push origin v0.2.2
