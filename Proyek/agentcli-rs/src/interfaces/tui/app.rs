@@ -521,11 +521,18 @@ pub async fn run_tui(
                                     } else {
                                         let items = skills
                                             .into_iter()
-                                            .map(|sk| PickerItem {
-                                                id: sk.name.clone(),
-                                                primary: sk.name,
-                                                secondary: sk.description,
-                                                badge: String::new(),
+                                            .map(|sk| {
+                                                let badge = if sk.source == "built-in" {
+                                                    "[built-in]".to_string()
+                                                } else {
+                                                    "[lokal]".to_string()
+                                                };
+                                                PickerItem {
+                                                    id: sk.name.clone(),
+                                                    primary: sk.name,
+                                                    secondary: sk.description,
+                                                    badge,
+                                                }
                                             })
                                             .collect();
                                         list_picker = Some(ListPickerState {

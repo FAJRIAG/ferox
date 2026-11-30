@@ -1,4 +1,10 @@
-//! Infrastructure Skills Repository — pemindaian `SKILL.md` (proyek > .agentcli > global > bawaan).
+//! Infrastructure Skills Repository — pemindaian `SKILL.md`.
+//!
+//! Urutan prioritas (nama sama di level lebih tinggi meng-override level di bawahnya):
+//!   1. `<cwd>/skills/<nama>/SKILL.md` (proyek)
+//!   2. `<cwd>/.agentcli/skills/<nama>/SKILL.md` (proyek tersembunyi)
+//!   3. `~/.config/agentcli/skills/<nama>/SKILL.md` (global pengguna)
+//!   4. Built-in default skills yang tertanam langsung di dalam binary (`include_str!`).
 
 use crate::domain::ports::SkillRepoPort;
 use crate::domain::skill::{parse_frontmatter, SkillInfo};
@@ -6,6 +12,73 @@ use crate::infrastructure::config::paths::config_dir;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    (
+        "api-design",
+        include_str!("../../../skills/api-design/SKILL.md"),
+    ),
+    (
+        "architecture-ddd",
+        include_str!("../../../skills/architecture-ddd/SKILL.md"),
+    ),
+    (
+        "ci-cd-devops",
+        include_str!("../../../skills/ci-cd-devops/SKILL.md"),
+    ),
+    (
+        "code-review",
+        include_str!("../../../skills/code-review/SKILL.md"),
+    ),
+    (
+        "codebase-scout",
+        include_str!("../../../skills/codebase-scout/SKILL.md"),
+    ),
+    (
+        "database-sql",
+        include_str!("../../../skills/database-sql/SKILL.md"),
+    ),
+    (
+        "debugging",
+        include_str!("../../../skills/debugging/SKILL.md"),
+    ),
+    (
+        "documentation",
+        include_str!("../../../skills/documentation/SKILL.md"),
+    ),
+    (
+        "frontend-ui",
+        include_str!("../../../skills/frontend-ui/SKILL.md"),
+    ),
+    (
+        "git-workflow",
+        include_str!("../../../skills/git-workflow/SKILL.md"),
+    ),
+    (
+        "long-jobs",
+        include_str!("../../../skills/long-jobs/SKILL.md"),
+    ),
+    (
+        "performance",
+        include_str!("../../../skills/performance/SKILL.md"),
+    ),
+    (
+        "planning-spec",
+        include_str!("../../../skills/planning-spec/SKILL.md"),
+    ),
+    (
+        "refactor-clean",
+        include_str!("../../../skills/refactor-clean/SKILL.md"),
+    ),
+    (
+        "security-audit",
+        include_str!("../../../skills/security-audit/SKILL.md"),
+    ),
+    (
+        "tdd-testing",
+        include_str!("../../../skills/tdd-testing/SKILL.md"),
+    ),
+];
 
 pub struct FileSkillRepo;
 
@@ -36,7 +109,11 @@ impl SkillRepoPort for FileSkillRepo {
                 };
                 let (meta, body) = parse_frontmatter(&text);
                 let fallback_name = entry.file_name().to_string_lossy().into_owned();
-                let name = meta.get("name").cloned().filter(|s| !s.is_empty()).unwrap_or(fallback_name);
+                let name = meta
+                    .get("name")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_name);
                 if !seen.insert(name.clone()) {
                     continue;
                 }
@@ -53,6 +130,31 @@ impl SkillRepoPort for FileSkillRepo {
                 });
             }
         }
+
+        // Tambahkan built-in default skills yang tertanam di binary bila belum di-override
+        for (fallback_name, raw_text) in BUILTIN_SKILLS {
+            let (meta, body) = parse_frontmatter(raw_text);
+            let name = meta
+                .get("name")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| (*fallback_name).to_string());
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let description = meta
+                .get("description")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "(tanpa deskripsi)".to_string());
+            skills.push(SkillInfo {
+                name,
+                description,
+                body,
+                source: "built-in".to_string(),
+            });
+        }
+
         skills
     }
 

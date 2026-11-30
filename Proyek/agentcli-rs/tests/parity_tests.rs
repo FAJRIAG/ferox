@@ -633,5 +633,42 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     assert!(saw_parallel_status, "harus memicu eksekusi paralel untuk >1 read-only tool");
     assert_eq!(final_msg, "isi(a.txt)+isi(b.txt)");
 
+    // 5. Built-in default skills selalu tersedia di folder kosong & bisa di-override lokal
+    let skill_repo = agentcli::infrastructure::skills::file_skill_repo::FileSkillRepo;
+    let empty_dir = tmp.join("empty_ws");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let default_skills = skill_repo.discover(&empty_dir);
+    for expected in [
+        "api-design",
+        "architecture-ddd",
+        "ci-cd-devops",
+        "code-review",
+        "codebase-scout",
+        "database-sql",
+        "debugging",
+        "documentation",
+        "frontend-ui",
+        "git-workflow",
+        "long-jobs",
+        "performance",
+        "planning-spec",
+        "refactor-clean",
+        "security-audit",
+        "tdd-testing",
+    ] {
+        assert!(
+            default_skills.iter().any(|s| s.name == expected && s.source == "built-in"),
+            "default skill {expected} harus tersedia bawaan"
+        );
+    }
+    fs::create_dir_all(empty_dir.join("skills/debugging")).unwrap();
+    fs::write(
+        empty_dir.join("skills/debugging/SKILL.md"),
+        "---\nname: debugging\ndescription: Custom local debugging\n---\nBody lokal\n",
+    )
+    .unwrap();
+    let overridden = skill_repo.load(&empty_dir, "debugging").unwrap();
+    assert!(overridden.contains("Body lokal"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
