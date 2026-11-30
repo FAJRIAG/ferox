@@ -27,10 +27,14 @@ import { readFileSync } from 'node:fs';
 import { TOOL_DEFS, executeTool } from './tools.js';
 import { buildSystem } from './prompt.js';
 import { discoverSkills, loadSkill } from './skills.js';
-
-/** System prompt: perilaku akar + project context. Sumber tunggal di prompt.js,
- *  konsisten dengan repl.js. */
-const SYSTEM_PROMPT = buildSystem(process.cwd());
+import {
+  createSessionId,
+  saveSession,
+  listSessions,
+  loadSession,
+  formatSessions,
+  messagesToBlocks,
+} from './session.js';
 
 /** Konsisten dengan MAX_TOOL_ROUNDS di repl.js: anti infinite loop + anti pembakaran biaya tak terkendali. */
 const MAX_TOOL_ROUNDS = 25;
@@ -64,8 +68,35 @@ function providerHost(url) {
  *   - pending: dialog konfirmasi aktif { question, resolve } — submit menunggu
  *     promise-nya; useInput global menangkap y/n
  */
-export function App({ client, cwd, initialPrompt, stream = true }) {
-  const [messages, setMessages] = useState([]);   // daftar blok render
+export function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
+  // Inisialisasi sesi sekali di render pertama (dukung --resume sebelum pesan pertama).
+  const initRef = useRef(null);
+  if (!initRef.current) {
+    let sid = createSessionId();
+    let convo = [{ role: 'system', content: buildSystem(cwd) }];
+    let blocks = [];
+    if (resume) {
+      const ref = resume === true ? '1' : resume;
+      const loaded = loadSession(ref);
+      if (loaded) {
+        sid = loaded.id;
+        convo = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
+        if (convo[0]?.role !== 'system') convo.unshift({ role: 'system', content: buildSystem(cwd) });
+        const turns = convo.filter((m) => m.role === 'user').length;
+        blocks = [
+          ...messagesToBlocks(convo),
+          { kind: 'assistant', text: `sesi dimuat: ${sid} (${turns} turn)` },
+        ];
+      } else {
+        blocks = [{ kind: 'assistant', text: `sesi "${ref}" tidak ditemukan — mulai sesi baru` }];
+      }
+    }
+    initRef.current = { sid, convo, blocks };
+  }
+
+  const [messages, setMessages] = useState(initRef.current.blocks); // daftar blok render
+  // Ink <Static> melacak indeks internal: ganti key saat reset/resume agar blok baru tetap ter-render.
+  const [staticEpoch, setStaticEpoch] = useState(0);
   const [busy, setBusy] = useState(false);        // sedang memproses?
   const [input, setInput] = useState(initialPrompt ?? '');
   const [mode, setMode] = useState('auto');       // 'auto' | 'confirm'
@@ -79,8 +110,9 @@ export function App({ client, cwd, initialPrompt, stream = true }) {
   const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef('auto');
+  const sessionIdRef = useRef(initRef.current.sid);
   // Percakapan lintas-turn: persist sepanjang sesi (multi-turn seperti REPL).
-  const convoRef = useRef([{ role: 'system', content: SYSTEM_PROMPT }]);
+  const convoRef = useRef(initRef.current.convo);
 
   /**
    * Throttle render streaming (~60ms). Satu setState per token membuat Ink
@@ -134,9 +166,10 @@ export function App({ client, cwd, initialPrompt, stream = true }) {
         kind: 'assistant',
         text: [
           '/help            bantuan ini',
-          '/model           model aktif',
-          '/model <id>      ganti model',
+          '/model [f|id]    daftar/pilih/ganti model',
           '/skills [nama]   daftar skill / tampilkan isi',
+          '/sessions        daftar sesi tersimpan',
+          '/resume [no|id]  lanjutkan sesi sebelumnya',
           '/clear           reset riwayat percakapan',
           '/exit            keluar',
           'shift+tab        ganti mode auto/confirm',
@@ -180,11 +213,48 @@ export function App({ client, cwd, initialPrompt, stream = true }) {
       setInput('');
       return;
     }
+    if (text === '/sessions') {
+      push({ kind: 'assistant', text: formatSessions(listSessions()) });
+      setInput('');
+      return;
+    }
+    if (text === '/resume' || text.startsWith('/resume ')) {
+      const arg = text.slice('/resume'.length).trim();
+      if (!arg) {
+        const sessions = listSessions();
+        const body = formatSessions(sessions);
+        push({
+          kind: 'assistant',
+          text: sessions.length ? `${body}\n\nlanjutkan: /resume <nomor|id>` : body,
+        });
+        setInput('');
+        return;
+      }
+      const loaded = loadSession(arg);
+      if (!loaded) {
+        push({ kind: 'assistant', text: `sesi "${arg}" tidak ditemukan` });
+        setInput('');
+        return;
+      }
+      const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
+      if (restored[0]?.role !== 'system') restored.unshift({ role: 'system', content: buildSystem(cwd) });
+      convoRef.current = restored;
+      sessionIdRef.current = loaded.id;
+      const turns = restored.filter((m) => m.role === 'user').length;
+      setMessages([
+        ...messagesToBlocks(restored),
+        { kind: 'assistant', text: `sesi dimuat: ${loaded.id} (${turns} turn)` },
+      ]);
+      setStaticEpoch((e) => e + 1);
+      setInput('');
+      return;
+    }
     if (text === '/clear') {
       setMessages([]);
-      // Rebuild, bukan pakai konstanta: user bisa menambah/mengedit skill atau
-      // AGENTS.md sejak sesi dimulai (perilaku sama dengan /clear di REPL).
+      setStaticEpoch((e) => e + 1);
+      // Rebuild + ID sesi baru: sesi sebelumnya tetap aman di disk.
       convoRef.current = [{ role: 'system', content: buildSystem(cwd) }];
+      sessionIdRef.current = createSessionId();
       setInput('');
       return;
     }
@@ -238,6 +308,10 @@ export function App({ client, cwd, initialPrompt, stream = true }) {
           convo.push({ role: 'tool', tool_call_id: call.id, content: String(result).slice(0, 40_000) });
         }
       }
+      // Auto-save tiap selesai giliran supaya bisa di-`/resume`.
+      if (convo.some((m) => m.role === 'user')) {
+        try { saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convo }); } catch { /* non-fatal */ }
+      }
     } catch (err) {
       // Jaga protokol: buang seluruh turn yang menggantung (user + assistant
       // tool_calls parsial + tool result yang belum lengkap). Kalau hanya user
@@ -266,7 +340,7 @@ export function App({ client, cwd, initialPrompt, stream = true }) {
   return (
     <Box flexDirection="column" height="100%">
       {/* Header ikut riwayat (Static pertama), jadi tidak memakan layar selamanya. */}
-      <Static items={[{ kind: 'header' }, ...messages]}>
+      <Static key={staticEpoch} items={[{ kind: 'header' }, ...messages]}>
         {(m, i) => m.kind === 'header'
           ? <Header key={i} client={client} cwd={cwd} />
           : m.kind === 'user'
@@ -342,7 +416,7 @@ function Notice({ onClose }) {
     <Box borderStyle="single" borderTop={false} borderBottom={false} borderRight={false}
          borderColor="yellow" paddingLeft={1} flexDirection="column" marginBottom={1}>
       <Text bold>Tips</Text>
-      <Text dimColor>/help daftar perintah · /model ganti model · /skills daftar skill · /clear reset konteks</Text>
+      <Text dimColor>/help daftar perintah · /model ganti model · /skills skill · /resume lanjut sesi · /clear reset</Text>
       <Text dimColor>esc to dismiss</Text>
     </Box>
   );

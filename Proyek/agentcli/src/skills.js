@@ -14,8 +14,8 @@
  *   4. <paket agentcli>/skills/<nama>/SKILL.md   (skill bawaan)
  */
 import { readdirSync, readFileSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { configDir } from './config.js';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -56,7 +56,7 @@ export function discoverSkills(cwd) {
   const roots = [
     path.join(cwd, 'skills'),
     path.join(cwd, '.agentcli', 'skills'),
-    path.join(os.homedir(), '.config', 'agentcli', 'skills'),
+    path.join(configDir(), 'skills'),
     BUNDLED_SKILLS,
   ];
   const seen = new Set();

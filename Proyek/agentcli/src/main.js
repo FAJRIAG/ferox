@@ -48,6 +48,23 @@ function flag(name) {
   return undefined;
 }
 
+/**
+ * Flag dengan nilai opsional (mis. `--resume` = sesi terbaru, `--resume 2` = sesi #2).
+ *
+ * @param {string} name
+ * @returns {string|boolean|null}
+ */
+function optionalFlag(name) {
+  for (const pre of ['--', '-']) {
+    const i = args.indexOf(pre + name);
+    if (i >= 0) {
+      const next = args[i + 1];
+      return next && !next.startsWith('-') ? next : true;
+    }
+  }
+  return null;
+}
+
 // Prioritas provider: flag command line > environment variable > default hardcoded
 // (fajriag adalah router milik proyek ini sendiri)
 const providerName = flag('provider') ?? process.env.AGENT_PROVIDER ?? 'fajriag';
@@ -63,6 +80,8 @@ const yes = args.includes('--yes') || args.includes('-y');
 const noStream = args.includes('--no-stream');
 // Paksa REPL teks murni walau stdin adalah TTY (mis. terminal minimal / rekam sesi).
 const forceRepl = args.includes('--repl');
+// Lanjutkan sesi sebelumnya (`--resume` = terbaru, `--resume <no|id>` = sesi tertentu).
+const resume = optionalFlag('resume') ?? optionalFlag('r');
 
 try {
   // Resolusi nama provider jadi objek config seragam { name, baseURL, apiKey, model }.
@@ -83,13 +102,13 @@ try {
       import('./tui.mjs'),
     ]);
     const { waitUntilExit } = render(
-      React.createElement(App, { client, cwd: process.cwd(), stream: !noStream }),
+      React.createElement(App, { client, cwd: process.cwd(), stream: !noStream, resume }),
       { exitOnCtrlC: true },
     );
     await waitUntilExit;
   } else {
     // Pipe/CI/sandbox (atau --repl): REPL readline teks murni, fungsi setara.
-    await runRepl(client, process.cwd(), { noStream });
+    await runRepl(client, process.cwd(), { noStream, resume });
   }
 } catch (err) {
   // Semua error yang bisa diprediksi (nama provider salah, key hilang, network gagal)
@@ -97,6 +116,6 @@ try {
   // exit code 1 supaya script bisa mendeteksi kegagalan.
   console.error(`\x1b[31m${err.message}\x1b[0m`);
   console.error(`providers: ${Object.keys(PROVIDERS).join(', ')}`);
-  console.error('usage: agentcli [--provider p] [--model m] [-p "prompt" | TUI/REPL] [--yes] [--no-stream] [--repl]');
+  console.error('usage: agentcli [--provider p] [--model m] [-p "prompt" | TUI/REPL] [--yes] [--no-stream] [--repl] [--resume [id]]');
   process.exit(1);
 }

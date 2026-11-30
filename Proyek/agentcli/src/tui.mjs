@@ -2,19 +2,30 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, Static, useInput } from "ink";
 import Spinner from "ink-spinner";
-import { readFileSync as readFileSync4 } from "node:fs";
+import { readFileSync as readFileSync5 } from "node:fs";
 
 // src/tools.js
 import { execSync } from "node:child_process";
 import { readFileSync as readFileSync2, writeFileSync, statSync, readdirSync as readdirSync2 } from "node:fs";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // src/skills.js
 import { readdirSync, readFileSync } from "node:fs";
+import path2 from "node:path";
+
+// src/config.js
 import os from "node:os";
 import path from "node:path";
+function configHome() {
+  return process.env.AGENTCLI_HOME || os.homedir();
+}
+function configDir() {
+  return path.join(configHome(), ".config", "agentcli");
+}
+
+// src/skills.js
 import { fileURLToPath } from "node:url";
-var BUNDLED_SKILLS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
+var BUNDLED_SKILLS = path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..", "skills");
 function parseFrontmatter(text) {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
   if (!m) return { meta: {}, body: text };
@@ -30,9 +41,9 @@ function parseFrontmatter(text) {
 }
 function discoverSkills(cwd) {
   const roots = [
-    path.join(cwd, "skills"),
-    path.join(cwd, ".agentcli", "skills"),
-    path.join(os.homedir(), ".config", "agentcli", "skills"),
+    path2.join(cwd, "skills"),
+    path2.join(cwd, ".agentcli", "skills"),
+    path2.join(configDir(), "skills"),
     BUNDLED_SKILLS
   ];
   const seen = /* @__PURE__ */ new Set();
@@ -46,7 +57,7 @@ function discoverSkills(cwd) {
     }
     for (const e of entries) {
       if (!e.isDirectory()) continue;
-      const file = path.join(root, e.name, "SKILL.md");
+      const file = path2.join(root, e.name, "SKILL.md");
       let text;
       try {
         text = readFileSync(file, "utf8");
@@ -61,7 +72,7 @@ function discoverSkills(cwd) {
         name,
         description: meta.description || "(tanpa deskripsi)",
         body,
-        source: path.dirname(file)
+        source: path2.dirname(file)
       });
     }
   }
@@ -221,7 +232,7 @@ function walkFiles(root, maxFiles = 5e3) {
       if (out.length >= maxFiles) return;
       const child = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path2.join(dir, e.name), child);
+        if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) visit(path3.join(dir, e.name), child);
       } else if (e.isFile()) {
         out.push(child);
       }
@@ -262,13 +273,13 @@ function diffText(oldText, newText, maxLines = 40) {
 async function executeTool(name, args, { cwd, confirm }) {
   switch (name) {
     case "read_file": {
-      const p = path2.resolve(cwd, args.path);
+      const p = path3.resolve(cwd, args.path);
       const stat = statSync(p);
       if (stat.size > 256 * 1024) return `[file too large: ${stat.size} bytes]`;
       return readFileSync2(p, "utf8");
     }
     case "write_file": {
-      const p = path2.resolve(cwd, args.path);
+      const p = path3.resolve(cwd, args.path);
       let old = null;
       try {
         old = readFileSync2(p, "utf8");
@@ -284,12 +295,12 @@ ${diff}`)) return "CANCELLED by user";
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
     case "list_dir": {
-      const p = path2.resolve(cwd, args.path);
+      const p = path3.resolve(cwd, args.path);
       const entries = readdirSync2(p, { withFileTypes: true });
       return entries.slice(0, 200).map((e) => `${e.isDirectory() ? "d" : "-"} ${e.name}`).join("\n") || "(empty)";
     }
     case "edit_file": {
-      const p = path2.resolve(cwd, args.path);
+      const p = path3.resolve(cwd, args.path);
       const src = readFileSync2(p, "utf8");
       const count = src.split(args.old_string).length - 1;
       if (count === 0) {
@@ -306,7 +317,7 @@ ${diff}`)) return "CANCELLED by user";
       return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
     case "glob": {
-      const base = path2.resolve(cwd, args.path ?? ".");
+      const base = path3.resolve(cwd, args.path ?? ".");
       const re = globToRegex(args.pattern);
       const files = walkFiles(base);
       const hits = files.filter((f) => re.test(f));
@@ -316,17 +327,17 @@ ${diff}`)) return "CANCELLED by user";
 (...${hits.length - shown.length} more)` : "");
     }
     case "grep": {
-      const target = path2.resolve(cwd, args.path ?? ".");
+      const target = path3.resolve(cwd, args.path ?? ".");
       const re = new RegExp(args.pattern);
       const stat = statSync(target);
       const files = stat.isFile() ? [target] : walkFiles(target);
       const nameRe = args.include ? globToRegex(args.include) : null;
       const lines = [];
       for (const f of files) {
-        if (nameRe && !nameRe.test(path2.basename(f))) continue;
+        if (nameRe && !nameRe.test(path3.basename(f))) continue;
         let content;
         try {
-          content = readFileSync2(path2.resolve(target, f), "utf8");
+          content = readFileSync2(path3.resolve(target, f), "utf8");
         } catch {
           continue;
         }
@@ -378,7 +389,7 @@ ${o}${e}`.trim() || String(err.message);
 
 // src/prompt.js
 import { readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
-import path3 from "node:path";
+import path4 from "node:path";
 var MAX_CONTEXT_BYTES = 12 * 1024;
 var CONTEXT_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 var SYSTEM = `You are a CLI coding agent working in the user's project directory.
@@ -387,7 +398,7 @@ instead of guessing. Prefer the smallest correct change. After edits, summarize 
 you changed and why. Never invent file contents \u2014 read before editing.`;
 function loadProjectContext(cwd) {
   for (const name of CONTEXT_FILES) {
-    const p = path3.join(cwd, name);
+    const p = path4.join(cwd, name);
     try {
       if (statSync2(p).size > MAX_CONTEXT_BYTES) {
         return readFileSync3(p, "utf8").slice(0, MAX_CONTEXT_BYTES) + "\n[... truncated]";
@@ -416,12 +427,157 @@ ${catalog}`;
   return prompt;
 }
 
+// src/session.js
+import { mkdirSync, readdirSync as readdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2, unlinkSync } from "node:fs";
+import path5 from "node:path";
+var MAX_SESSIONS = 50;
+function safeSessionId(id) {
+  const clean = String(id ?? "").trim();
+  if (!clean || clean === "." || clean === ".." || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+    throw new Error(`Invalid session id: ${id}`);
+  }
+  return clean;
+}
+function sessionsDir() {
+  return path5.join(configDir(), "sessions");
+}
+function createSessionId() {
+  const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `${ts}-${rand}`;
+}
+function saveSession({ id, cwd, model, messages }) {
+  const safeId = safeSessionId(id);
+  const dir = sessionsDir();
+  mkdirSync(dir, { recursive: true });
+  const payload = {
+    id: safeId,
+    cwd,
+    model,
+    updatedAt: Date.now(),
+    messages
+  };
+  writeFileSync2(path5.join(dir, `${safeId}.json`), JSON.stringify(payload));
+  pruneSessions();
+  return safeId;
+}
+function pruneSessions() {
+  try {
+    const files = readdirSync3(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => {
+      const p = path5.join(sessionsDir(), f);
+      try {
+        return { file: p, updatedAt: JSON.parse(readFileSync4(p, "utf8")).updatedAt ?? 0 };
+      } catch {
+        return { file: p, updatedAt: 0 };
+      }
+    }).sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const old of files.slice(MAX_SESSIONS)) {
+      try {
+        unlinkSync(old.file);
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function listSessions({ cwd, limit = 20 } = {}) {
+  let files;
+  try {
+    files = readdirSync3(sessionsDir()).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    try {
+      const data = JSON.parse(readFileSync4(path5.join(sessionsDir(), f), "utf8"));
+      if (cwd && data.cwd !== cwd) continue;
+      const msgs = Array.isArray(data.messages) ? data.messages : [];
+      const firstUser = msgs.find((m) => m.role === "user")?.content;
+      const preview = typeof firstUser === "string" ? firstUser.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+      out.push({
+        id: data.id ?? f.replace(/\.json$/, ""),
+        cwd: data.cwd ?? "?",
+        model: data.model ?? "?",
+        updatedAt: data.updatedAt ?? 0,
+        turns: msgs.filter((m) => m.role === "user").length,
+        preview
+      });
+    } catch {
+    }
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return out.slice(0, limit);
+}
+function loadSession(ref) {
+  let key = String(ref ?? "").trim();
+  if (!key) return null;
+  if (key === "latest" || key === "last") key = "1";
+  const all = listSessions({ limit: MAX_SESSIONS });
+  const byNumber = Number.parseInt(key, 10);
+  if (Number.isInteger(byNumber) && String(byNumber) === key && byNumber >= 1 && byNumber <= all.length) {
+    return readSession(all[byNumber - 1].id);
+  }
+  const exact = all.find((s) => s.id === key);
+  if (exact) return readSession(exact.id);
+  const prefixed = all.filter((s) => s.id.startsWith(key));
+  return prefixed.length === 1 ? readSession(prefixed[0].id) : null;
+}
+function readSession(id) {
+  try {
+    const safeId = safeSessionId(id);
+    return JSON.parse(readFileSync4(path5.join(sessionsDir(), `${safeId}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+function formatSessions(sessions) {
+  if (!sessions.length) return "belum ada sesi tersimpan";
+  return sessions.map((s, i) => {
+    const when = s.updatedAt ? new Date(s.updatedAt).toISOString().slice(0, 16).replace("T", " ") : "?";
+    const shortModel2 = String(s.model).split("/").pop();
+    const head = `${String(i + 1).padStart(2)}. ${s.id} (${s.turns} turn \xB7 ${shortModel2} \xB7 ${when})`;
+    return s.preview ? `${head}
+    "${s.preview}" \u2014 ${s.cwd}` : `${head}
+    ${s.cwd}`;
+  }).join("\n");
+}
+function messagesToBlocks(messages) {
+  const blocks = [];
+  const callById = /* @__PURE__ */ new Map();
+  for (const m of messages ?? []) {
+    if (m.role === "user" && m.content) {
+      blocks.push({ kind: "user", text: String(m.content) });
+    } else if (m.role === "assistant") {
+      if (m.content) blocks.push({ kind: "assistant", text: String(m.content) });
+      for (const tc of m.tool_calls ?? []) {
+        let args = {};
+        try {
+          args = JSON.parse(tc.function?.arguments || "{}");
+        } catch {
+        }
+        callById.set(tc.id, { name: tc.function?.name ?? "tool", args });
+      }
+    } else if (m.role === "tool") {
+      const meta = callById.get(m.tool_call_id) ?? { name: "tool", args: {} };
+      const text = String(m.content ?? "");
+      blocks.push({
+        kind: "tool",
+        name: meta.name,
+        args: meta.args,
+        result: text,
+        error: text.startsWith("ERROR:")
+      });
+    }
+  }
+  return blocks;
+}
+
 // src/tui.jsx
-var SYSTEM_PROMPT = buildSystem(process.cwd());
 var MAX_TOOL_ROUNDS = 25;
 var VERSION = (() => {
   try {
-    return JSON.parse(readFileSync4(new URL("../package.json", import.meta.url), "utf8")).version;
+    return JSON.parse(readFileSync5(new URL("../package.json", import.meta.url), "utf8")).version;
   } catch {
     return "dev";
   }
@@ -434,8 +590,32 @@ function providerHost(url) {
     return url;
   }
 }
-function App({ client, cwd, initialPrompt, stream = true }) {
-  const [messages, setMessages] = useState([]);
+function App({ client, cwd, initialPrompt, stream = true, resume = null }) {
+  const initRef = useRef(null);
+  if (!initRef.current) {
+    let sid = createSessionId();
+    let convo = [{ role: "system", content: buildSystem(cwd) }];
+    let blocks = [];
+    if (resume) {
+      const ref = resume === true ? "1" : resume;
+      const loaded = loadSession(ref);
+      if (loaded) {
+        sid = loaded.id;
+        convo = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
+        if (convo[0]?.role !== "system") convo.unshift({ role: "system", content: buildSystem(cwd) });
+        const turns = convo.filter((m) => m.role === "user").length;
+        blocks = [
+          ...messagesToBlocks(convo),
+          { kind: "assistant", text: `sesi dimuat: ${sid} (${turns} turn)` }
+        ];
+      } else {
+        blocks = [{ kind: "assistant", text: `sesi "${ref}" tidak ditemukan \u2014 mulai sesi baru` }];
+      }
+    }
+    initRef.current = { sid, convo, blocks };
+  }
+  const [messages, setMessages] = useState(initRef.current.blocks);
+  const [staticEpoch, setStaticEpoch] = useState(0);
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState(initialPrompt ?? "");
   const [mode, setMode] = useState("auto");
@@ -446,7 +626,8 @@ function App({ client, cwd, initialPrompt, stream = true }) {
   const liveTimerRef = useRef(null);
   const busyRef = useRef(false);
   const modeRef = useRef("auto");
-  const convoRef = useRef([{ role: "system", content: SYSTEM_PROMPT }]);
+  const sessionIdRef = useRef(initRef.current.sid);
+  const convoRef = useRef(initRef.current.convo);
   const scheduleLive = useCallback(() => {
     if (liveTimerRef.current) return;
     liveTimerRef.current = setTimeout(() => {
@@ -480,9 +661,10 @@ function App({ client, cwd, initialPrompt, stream = true }) {
         kind: "assistant",
         text: [
           "/help            bantuan ini",
-          "/model           model aktif",
-          "/model <id>      ganti model",
+          "/model [f|id]    daftar/pilih/ganti model",
           "/skills [nama]   daftar skill / tampilkan isi",
+          "/sessions        daftar sesi tersimpan",
+          "/resume [no|id]  lanjutkan sesi sebelumnya",
           "/clear           reset riwayat percakapan",
           "/exit            keluar",
           "shift+tab        ganti mode auto/confirm",
@@ -522,9 +704,49 @@ ganti: /model <model-id>`
       setInput("");
       return;
     }
+    if (text === "/sessions") {
+      push({ kind: "assistant", text: formatSessions(listSessions()) });
+      setInput("");
+      return;
+    }
+    if (text === "/resume" || text.startsWith("/resume ")) {
+      const arg = text.slice("/resume".length).trim();
+      if (!arg) {
+        const sessions = listSessions();
+        const body = formatSessions(sessions);
+        push({
+          kind: "assistant",
+          text: sessions.length ? `${body}
+
+lanjutkan: /resume <nomor|id>` : body
+        });
+        setInput("");
+        return;
+      }
+      const loaded = loadSession(arg);
+      if (!loaded) {
+        push({ kind: "assistant", text: `sesi "${arg}" tidak ditemukan` });
+        setInput("");
+        return;
+      }
+      const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
+      if (restored[0]?.role !== "system") restored.unshift({ role: "system", content: buildSystem(cwd) });
+      convoRef.current = restored;
+      sessionIdRef.current = loaded.id;
+      const turns = restored.filter((m) => m.role === "user").length;
+      setMessages([
+        ...messagesToBlocks(restored),
+        { kind: "assistant", text: `sesi dimuat: ${loaded.id} (${turns} turn)` }
+      ]);
+      setStaticEpoch((e) => e + 1);
+      setInput("");
+      return;
+    }
     if (text === "/clear") {
       setMessages([]);
+      setStaticEpoch((e) => e + 1);
       convoRef.current = [{ role: "system", content: buildSystem(cwd) }];
+      sessionIdRef.current = createSessionId();
       setInput("");
       return;
     }
@@ -572,6 +794,12 @@ ganti: /model <model-id>`
           convo.push({ role: "tool", tool_call_id: call.id, content: String(result).slice(0, 4e4) });
         }
       }
+      if (convo.some((m) => m.role === "user")) {
+        try {
+          saveSession({ id: sessionIdRef.current, cwd, model: client.model, messages: convo });
+        } catch {
+        }
+      }
     } catch (err) {
       while (convo.length && convo.at(-1).role !== "user") convo.pop();
       if (convo.at(-1)?.role === "user") convo.pop();
@@ -594,7 +822,7 @@ ganti: /model <model-id>`
   useInput((chars, key) => {
     if (key.escape) setNotice(false);
   }, { isActive: notice && !pending });
-  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && (live ? /* @__PURE__ */ React.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement(Box, { flexDirection: "column", height: "100%" }, /* @__PURE__ */ React.createElement(Static, { key: staticEpoch, items: [{ kind: "header" }, ...messages] }, (m, i) => m.kind === "header" ? /* @__PURE__ */ React.createElement(Header, { key: i, client, cwd }) : m.kind === "user" ? /* @__PURE__ */ React.createElement(UserBlock, { key: i, text: m.text }) : m.kind === "assistant" ? /* @__PURE__ */ React.createElement(AssistantBlock, { key: i, text: m.text }) : /* @__PURE__ */ React.createElement(ToolBlock, { key: i, ...m })), /* @__PURE__ */ React.createElement(Box, { flexDirection: "column" }, notice && /* @__PURE__ */ React.createElement(Notice, { onClose: () => setNotice(false) }), busy && (live ? /* @__PURE__ */ React.createElement(StreamingBlock, { text: live }) : /* @__PURE__ */ React.createElement(Spinner, { label: "thinking" })), pending && /* @__PURE__ */ React.createElement(ConfirmDialog, { question: pending.question }), /* @__PURE__ */ React.createElement(Box, { marginTop: 1, flexDirection: "column" }, /* @__PURE__ */ React.createElement(Text, { dimColor: true }, mode === "auto" ? "auto mode: edits & safe commands auto-approved (shift+tab to cycle)" : "confirm mode: ask before edits & risky commands (shift+tab to cycle)"), /* @__PURE__ */ React.createElement(Box, { borderStyle: "round", borderColor: busy ? "gray" : "cyan", paddingX: 1 }, /* @__PURE__ */ React.createElement(Text, { color: "cyan" }, "> "), input ? /* @__PURE__ */ React.createElement(Text, null, input) : /* @__PURE__ */ React.createElement(Text, { dimColor: true }, pending ? "jawab dialog di atas\u2026" : "Type a message\u2026"), /* @__PURE__ */ React.createElement(Text, { inverse: true }, " "), /* @__PURE__ */ React.createElement(
     TextInput,
     {
       value: input,
@@ -622,7 +850,7 @@ function Notice({ onClose }) {
       marginBottom: 1
     },
     /* @__PURE__ */ React.createElement(Text, { bold: true }, "Tips"),
-    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "/help daftar perintah \xB7 /model ganti model \xB7 /skills daftar skill \xB7 /clear reset konteks"),
+    /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "/help daftar perintah \xB7 /model ganti model \xB7 /skills skill \xB7 /resume lanjut sesi \xB7 /clear reset"),
     /* @__PURE__ */ React.createElement(Text, { dimColor: true }, "esc to dismiss")
   );
 }

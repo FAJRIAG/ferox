@@ -33,6 +33,17 @@ function flag(name) {
   return undefined;
 }
 
+function optionalFlag(name) {
+  for (const pre of ['--', '-']) {
+    const i = args.indexOf(pre + name);
+    if (i >= 0) {
+      const next = args[i + 1];
+      return next && !next.startsWith('-') ? next : true;
+    }
+  }
+  return null;
+}
+
 // Prioritas provider: flag command line > environment variable > default hardcoded
 const providerName = flag('provider') ?? process.env.AGENT_PROVIDER ?? 'fajriag';
 const model = flag('model');
@@ -41,6 +52,7 @@ const baseURL = flag('base-url');
 // Prompt awal: diisi ke kotak input TAPI tidak auto-submit, biar user bisa
 // cek / tambah dulu sebelum enter sendiri
 const initialPrompt = flag('p') ?? flag('prompt');
+const resume = optionalFlag('resume') ?? optionalFlag('r');
 
 try {
   const { resolveProvider } = await import('../src/providers.js');
@@ -55,11 +67,12 @@ try {
       client, cwd: process.cwd(), initialPrompt,
       // Provider tanpa dukungan SSE: matikan streaming (--no-stream).
       stream: !args.includes('--no-stream'),
+      resume,
     }), { exitOnCtrlC: true });
     await waitUntilExit;
   } else {
     // Non-TTY (pipe/CI/sandbox): fallback ke REPL teks murni, fungsi setara tanpa UI.
-    await runRepl(client, process.cwd(), { noStream: args.includes('--no-stream') });
+    await runRepl(client, process.cwd(), { noStream: args.includes('--no-stream'), resume });
   }
 } catch (err) {
   console.error(`\x1b[31m${err.message}\x1b[0m`);

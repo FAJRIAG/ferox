@@ -31,10 +31,13 @@ import { LLMClient } from './llm.js';
 import { TOOL_DEFS, executeTool } from './tools.js';
 import { buildSystem } from './prompt.js';
 import { discoverSkills, loadSkill } from './skills.js';
-
-/** System prompt: perilaku akar agent + project context (AGENTS.md dsb).
- *  Sumber tunggal ada di prompt.js — dipakai bersama TUI. */
-const SYSTEM = buildSystem(process.cwd());
+import {
+  createSessionId,
+  saveSession,
+  listSessions,
+  loadSession,
+  formatSessions,
+} from './session.js';
 
 /**
  * Batas maksimum ronde tool loop.
@@ -60,8 +63,9 @@ const red = (s) => `\x1b[31m${s}\x1b[0m`;
  * @param {object} [opts]
  * @param {boolean} [opts.noStream] - true = jangan pakai SSE, tunggu jawaban penuh
  *                                    (untuk provider yang belum mendukung stream)
+ * @param {string|boolean|null} [opts.resume] - true = sesi terbaru, string = ref sesi untuk dilanjutkan
  */
-export async function runRepl(client, cwd, { noStream = false } = {}) {
+export async function runRepl(client, cwd, { noStream = false, resume = null } = {}) {
   // Versi readline/promises: rl.question() langsung mengembalikan Promise,
   // enak di-await di dalam async loop.
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -78,7 +82,26 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
       return null;
     }
   };
-  const messages = [{ role: 'system', content: SYSTEM }];
+  let sessionId = createSessionId();
+  const messages = [{ role: 'system', content: buildSystem(cwd) }];
+
+  const applySession = (loaded) => {
+    const restored = Array.isArray(loaded.messages) ? [...loaded.messages] : [];
+    if (restored[0]?.role !== 'system') {
+      restored.unshift({ role: 'system', content: buildSystem(cwd) });
+    }
+    messages.splice(0, messages.length, ...restored);
+    sessionId = loaded.id;
+    const turns = messages.filter((m) => m.role === 'user').length;
+    console.log(green(`sesi dimuat: ${sessionId} (${turns} turn)`));
+  };
+
+  if (resume) {
+    const ref = resume === true ? '1' : resume;
+    const loaded = loadSession(ref);
+    if (loaded) applySession(loaded);
+    else console.log(yellow(`sesi "${ref}" tidak ditemukan — mulai sesi baru`));
+  }
 
   /**
    * Callback konfirmasi perintah berisiko (diteruskan ke executeTool).
@@ -124,13 +147,34 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
       else console.log(red(`skill "${arg}" tidak ditemukan`) + dim(` (tersedia: ${skills.map((s) => s.name).join(', ') || 'tidak ada'})`));
       continue;
     }
+    if (input === '/sessions') {
+      console.log(formatSessions(listSessions()));
+      continue;
+    }
+    if (input === '/resume' || input.startsWith('/resume ')) {
+      let ref = input.slice('/resume'.length).trim();
+      if (!ref) {
+        const sessions = listSessions();
+        console.log(formatSessions(sessions));
+        if (!sessions.length) continue;
+        const pick = await ask(yellow('pilih nomor/id sesi (enter=batal): '));
+        ref = (pick ?? '').trim();
+        if (!ref) { console.log(dim('dibatalkan')); continue; }
+      }
+      const loaded = loadSession(ref);
+      if (loaded) applySession(loaded);
+      else console.log(red(`sesi "${ref}" tidak ditemukan`));
+      continue;
+    }
     if (input === '/help') {
       console.log([
         'perintah:',
         '  /help            tampilkan bantuan ini',
         '  /model [f|ID]    daftar/pilih/ganti model (mis. /model gpt)',
         '  /skills [nama]   daftar skill, atau tampilkan isi satu skill',
-        '  /clear           reset riwayat percakapan',
+        '  /sessions        daftar sesi tersimpan',
+        '  /resume [no|id]  lanjutkan sesi sebelumnya',
+        '  /clear           reset riwayat percakapan (mulai sesi baru)',
         '  /exit            keluar',
         'tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill',
         'project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis',
@@ -139,10 +183,10 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
       continue;
     }
     if (input === '/clear') {
-      // Reset ke system prompt awal (rebuild: project context bisa berubah
-      // sejak sesi dimulai — user mungkin baru menambah/mengedit AGENTS.md).
+      // Reset ke system prompt awal + ID sesi baru supaya sesi lama tetap aman.
       messages.length = 0;
       messages.push({ role: 'system', content: buildSystem(cwd) });
+      sessionId = createSessionId();
       console.log(dim('konteks di-reset'));
       continue;
     }
@@ -206,12 +250,16 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
           messages.push({ role: 'tool', tool_call_id: call.id, content: String(result).slice(0, 40_000) });
         }
       }
+      // Auto-save tiap selesai giliran supaya bisa di-`/resume` kalau keluar / crash.
+      if (messages.some((m) => m.role === 'user')) {
+        try { saveSession({ id: sessionId, cwd, model: client.model, messages }); } catch { /* non-fatal */ }
+      }
     } catch (err) {
-      // Error network, error API dll: setelah print, pop user message yang baru di-push,
-      // agar array messages tetap valid secara protokol (message user harus selalu
-      // diikuti balasan assistant), user bisa langsung mencoba ulang input yang sama.
+      // Error network, error API dll: buang seluruh turn yang menggantung
+      // agar array messages tetap valid secara protokol.
       console.log(red(`error: ${err.message}`));
-      messages.pop(); // buang turn user yang gagal agar sesi bisa lanjut
+      while (messages.length && messages.at(-1).role !== 'user') messages.pop();
+      if (messages.at(-1)?.role === 'user') messages.pop();
     }
   }
   rl.close();
@@ -304,7 +352,7 @@ async function handleModelCommand(client, ask, arg) {
  * @param {boolean} [opts.noStream] - true = jangan pakai SSE, tunggu jawaban penuh
  */
 export async function runHeadless(client, cwd, prompt, { yes = false, noStream = false } = {}) {
-  const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: prompt }];
+  const messages = [{ role: 'system', content: buildSystem(cwd) }, { role: 'user', content: prompt }];
 
   /**
    * Strategi konfirmasi di mode headless:
