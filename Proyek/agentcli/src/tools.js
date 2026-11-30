@@ -208,21 +208,56 @@ function walkFiles(root, maxFiles = 5000) {
 const RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|curl[^|]*\|\s*(ba)?sh/;
 
 /**
+ * Diff tingkat baris untuk preview konfirmasi (ala Gemini CLI).
+ * LCS DP sederhana; hanya baris yang berubah yang ditampilkan, dibatasi maxLines.
+ *
+ * @param {string} oldText - isi sebelum
+ * @param {string} newText - isi sesudah
+ * @param {number} [maxLines] - batas baris diff yang ditampilkan
+ * @returns {string|null} teks diff ('- old' / '+ new'), atau null kalau file
+ *          terlalu besar untuk DP (caller memakai ringkasan sendiri)
+ */
+export function diffText(oldText, newText, maxLines = 40) {
+  const a = oldText.split('\n');
+  const b = newText.split('\n');
+  if (a.length > 1500 || b.length > 1500) return null;
+  const n = a.length, m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(`- ${a[i++]}`); }
+    else { ops.push(`+ ${b[j++]}`); }
+  }
+  while (i < n) ops.push(`- ${a[i++]}`);
+  while (j < m) ops.push(`+ ${b[j++]}`);
+  if (!ops.length) return '(no changes)';
+  const shown = ops.slice(0, maxLines);
+  return shown.join('\n') + (ops.length > shown.length ? `\n... (${ops.length - shown.length} more changed lines)` : '');
+}
+
+/**
  * Eksekusi satu tool call.
+ * ASYNC: gate konfirmasi harus di-await — confirm() mengembalikan Promise
+ * (REPL menunggu jawaban user di terminal). Versi sinkron lama membuat
+ * `!confirm(...)` selalu false sehingga gate tembus tanpa pernah bertanya.
  *
  * @param {string} name   - nama tool (harus konsisten dengan yang didefinisikan di TOOL_DEFS)
  * @param {object} args   - objek parameter hasil parse JSON dari balasan model
  * @param {object} ctx    - konteks eksekusi
  * @param {string} ctx.cwd        - direktori dasar resolve path relatif
- * @param {Function} ctx.confirm  - callback konfirmasi risiko: terima teks prompt,
- *                                  resolve true = izinkan / false = batalkan.
- *                                  REPL mengirim tanya interaktif, headless mengirim
- *                                  strategi skip/izinkan otomatis.
- * @returns {string} hasil eksekusi tool (output sukses, pesan error, atau "CANCELLED by user")
+ * @param {Function} ctx.confirm  - callback konfirmasi risiko: terima teks prompt
+ *                                  (boleh multiline, berisi diff), resolve true =
+ *                                  izinkan / false = batalkan.
+ * @returns {Promise<string>} hasil eksekusi tool (output sukses, pesan error, atau "CANCELLED by user")
  * @throws {Error} file tidak ada, path berupa direktori, dll — diserahkan ke pemanggil
  *                 untuk menentukan cara menyajikannya ke model
  */
-export function executeTool(name, args, { cwd, confirm }) {
+export async function executeTool(name, args, { cwd, confirm }) {
   switch (name) {
     case 'read_file': {
       const p = path.resolve(cwd, args.path);
@@ -237,8 +272,15 @@ export function executeTool(name, args, { cwd, confirm }) {
       const p = path.resolve(cwd, args.path);
       // Konfirmasi hanya untuk "menimpa file yang sudah ada": membuat file baru
       // adalah operasi frekuensi tinggi berisiko rendah, tidak perlu diberi gerbang.
-      const exists = (() => { try { statSync(p); return true; } catch { return false; } })();
-      if (exists && !confirm(`Overwrite existing file ${args.path}?`)) return 'CANCELLED by user';
+      // Konten identik → tidak perlu tulis & tidak perlu tanya.
+      let old = null;
+      try { old = readFileSync(p, 'utf8'); } catch { /* file baru */ }
+      if (old !== null && old === args.content) return `unchanged ${args.path} (content identical)`;
+      if (old !== null) {
+        const diff = diffText(old, args.content)
+          ?? `(${old.split('\n').length} → ${args.content.split('\n').length} lines, too large for diff preview)`;
+        if (!(await confirm(`Overwrite ${args.path}?\n${diff}`))) return 'CANCELLED by user';
+      }
       writeFileSync(p, args.content);
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
@@ -267,6 +309,11 @@ export function executeTool(name, args, { cwd, confirm }) {
       const next = args.replace_all && count > 1
         ? src.replaceAll(args.old_string, args.new_string)
         : src.replace(args.old_string, args.new_string);
+      // Preview diff sebelum menulis: user melihat persis apa yang berubah
+      // (ala Gemini CLI), menolak = tidak ada efek samping.
+      const diff = diffText(src, next)
+        ?? `(${src.split('\n').length} → ${next.split('\n').length} lines, too large for diff preview)`;
+      if (!(await confirm(`Edit ${args.path}?\n${diff}`))) return 'CANCELLED by user';
       writeFileSync(p, next);
       return `edited ${args.path} (${count} occurrence${count > 1 ? 's' : ''} replaced)`;
     }
@@ -305,7 +352,7 @@ export function executeTool(name, args, { cwd, confirm }) {
       // Perintah berisiko melewati gerbang konfirmasi dulu. Catatan: walaupun ditolak
       // tetap mengembalikan string (bukan throw exception), agar model tahu
       // "user menolak perintah ini" dan bisa menyesuaikan strategi.
-      if (RISKY.test(args.command) && !confirm(`Run risky command?\n  $ ${args.command}`)) {
+      if (RISKY.test(args.command) && !(await confirm(`Run risky command?\n  $ ${args.command}`))) {
         return 'CANCELLED by user';
       }
       try {

@@ -93,7 +93,7 @@ export function App({ client, cwd, initialPrompt }) {
           try { args = JSON.parse(call.function.arguments || '{}'); } catch {}
           let result, error = false;
           try {
-            result = executeTool(call.function.name, args, { cwd, confirm });
+            result = await executeTool(call.function.name, args, { cwd, confirm });
           } catch (err) {
             result = err.message; error = true;
           }

@@ -152,7 +152,35 @@ function walkFiles(root, maxFiles = 5e3) {
   return out;
 }
 var RISKY = /\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+\/|git\s+push\s+--force|curl[^|]*\|\s*(ba)?sh/;
-function executeTool(name, args, { cwd, confirm }) {
+function diffText(oldText, newText, maxLines = 40) {
+  const a = oldText.split("\n");
+  const b = newText.split("\n");
+  if (a.length > 1500 || b.length > 1500) return null;
+  const n = a.length, m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i2 = n - 1; i2 >= 0; i2--)
+    for (let j2 = m - 1; j2 >= 0; j2--)
+      dp[i2][j2] = a[i2] === b[j2] ? dp[i2 + 1][j2 + 1] + 1 : Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      ops.push(`- ${a[i++]}`);
+    } else {
+      ops.push(`+ ${b[j++]}`);
+    }
+  }
+  while (i < n) ops.push(`- ${a[i++]}`);
+  while (j < m) ops.push(`+ ${b[j++]}`);
+  if (!ops.length) return "(no changes)";
+  const shown = ops.slice(0, maxLines);
+  return shown.join("\n") + (ops.length > shown.length ? `
+... (${ops.length - shown.length} more changed lines)` : "");
+}
+async function executeTool(name, args, { cwd, confirm }) {
   switch (name) {
     case "read_file": {
       const p = path.resolve(cwd, args.path);
@@ -162,15 +190,17 @@ function executeTool(name, args, { cwd, confirm }) {
     }
     case "write_file": {
       const p = path.resolve(cwd, args.path);
-      const exists = (() => {
-        try {
-          statSync(p);
-          return true;
-        } catch {
-          return false;
-        }
-      })();
-      if (exists && !confirm(`Overwrite existing file ${args.path}?`)) return "CANCELLED by user";
+      let old = null;
+      try {
+        old = readFileSync(p, "utf8");
+      } catch {
+      }
+      if (old !== null && old === args.content) return `unchanged ${args.path} (content identical)`;
+      if (old !== null) {
+        const diff = diffText(old, args.content) ?? `(${old.split("\n").length} \u2192 ${args.content.split("\n").length} lines, too large for diff preview)`;
+        if (!await confirm(`Overwrite ${args.path}?
+${diff}`)) return "CANCELLED by user";
+      }
       writeFileSync(p, args.content);
       return `wrote ${args.path} (${args.content.length} bytes)`;
     }
@@ -190,6 +220,9 @@ function executeTool(name, args, { cwd, confirm }) {
         return `ERROR: old_string occurs ${count} times in ${args.path}. Add surrounding context to make it unique, or set replace_all=true.`;
       }
       const next = args.replace_all && count > 1 ? src.replaceAll(args.old_string, args.new_string) : src.replace(args.old_string, args.new_string);
+      const diff = diffText(src, next) ?? `(${src.split("\n").length} \u2192 ${next.split("\n").length} lines, too large for diff preview)`;
+      if (!await confirm(`Edit ${args.path}?
+${diff}`)) return "CANCELLED by user";
       writeFileSync(p, next);
       return `edited ${args.path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
@@ -227,7 +260,7 @@ function executeTool(name, args, { cwd, confirm }) {
       return lines.join("\n") || "(no matches)";
     }
     case "run_bash": {
-      if (RISKY.test(args.command) && !confirm(`Run risky command?
+      if (RISKY.test(args.command) && !await confirm(`Run risky command?
   $ ${args.command}`)) {
         return "CANCELLED by user";
       }
@@ -327,7 +360,7 @@ function App({ client, cwd, initialPrompt }) {
           }
           let result, error = false;
           try {
-            result = executeTool(call.function.name, args, { cwd, confirm });
+            result = await executeTool(call.function.name, args, { cwd, confirm });
           } catch (err) {
             result = err.message;
             error = true;

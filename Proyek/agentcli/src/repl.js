@@ -150,7 +150,7 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
 
           let result;
           try {
-            result = executeTool(name, args, { cwd, confirm });
+            result = await executeTool(name, args, { cwd, confirm });
           } catch (err) {
             // Tool melempar error (file tidak ada dll) → pesan error dikembalikan
             // ke model sebagai hasil tool, biarkan dia bisa mengoreksi diri sendiri
@@ -307,7 +307,7 @@ export async function runHeadless(client, cwd, prompt, { yes = false, noStream =
 
       let result;
       try {
-        result = executeTool(name, args, { cwd, confirm });
+        result = await executeTool(name, args, { cwd, confirm });
       } catch (err) {
         result = `ERROR: ${err.message}`;
       }
