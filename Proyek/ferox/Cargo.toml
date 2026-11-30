@@ -1,6 +1,6 @@
 [package]
 name = "ferox"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Ferox (Fe2O3) — universal agentic CLI in Rust (Clean Architecture + DDD) for any OpenAI-compatible provider"
 license = "MIT"

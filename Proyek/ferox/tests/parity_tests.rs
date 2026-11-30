@@ -291,7 +291,12 @@ async fn os_sandbox_streaming_timeout_and_seatbelt() {
     let r_in = shell
         .exec_sandboxed(&secret_check_cmd, &work, 5_000, 64 * 1024, None)
         .await;
-    assert_eq!(fs::read_to_string(&inside_file).unwrap().trim(), "ok");
+    assert_eq!(
+        fs::read_to_string(&inside_file)
+            .unwrap_or_else(|e| panic!("file {} tidak dibuat: {e}; output={r_in}", inside_file.display()))
+            .trim(),
+        "ok"
+    );
     assert!(r_in.lines().any(|l| l.trim() == "KEY="), "env secret leaked: {r_in}");
 
     let backend = detect_sandbox_backend();

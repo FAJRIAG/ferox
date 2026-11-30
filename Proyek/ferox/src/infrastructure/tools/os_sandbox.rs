@@ -177,8 +177,20 @@ async fn run_spawned(
     mut on_output: Option<OutputFn<'_>>,
 ) -> String {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
+    #[cfg(windows)]
+    if bin == "cmd" && args.len() == 2 && args[0] == "/C" {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut()
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"{}\"", args[1]));
+    } else {
+        cmd.args(args);
+    }
+    #[cfg(not(windows))]
+    cmd.args(args);
+
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
