@@ -198,8 +198,13 @@ ferox --reset
 |---|---|
 | `/` | Buka popup autocomplete slash command (`↑`/`↓` pilih, `Tab` lengkapi, `Enter` jalankan) |
 | `@<nama>` | Buka popup autocomplete file workspace patuh `.gitignore` (`Tab`/`Enter` sisipkan path) |
-| `Shift+Enter` | Sisipkan baris baru pada input multi-baris (paste multi-baris juga otomatis dipertahankan tanpa submit prematur) |
-| `Enter` | Kirim prompt / konfirmasi pilihan pada picker |
+| `Shift+Enter` | Sisipkan baris baru pada input multi-baris (paste panjang otomatis ter-wrap penuh tanpa submit prematur) |
+| `Ctrl+V` / `Alt+V` | Tempel teks langsung dari clipboard OS (`pbpaste`/`wl-paste`/`xclip`/PowerShell) |
+| `Drag / Double-Klik Mouse` | Blok atau pilih kata di riwayat chat lalu **salin otomatis** ke clipboard OS |
+| `Alt+M` | Toggle cepat antara scroll/drag TUI vs mode seleksi teks terminal native (`[SELECT]`) |
+| `Ctrl+O` | Buka **Overlay Pantauan Subagent Live** (tab subagent + log langkah real-time yang bisa di-scroll) |
+| `Enter` | Kirim prompt — **tetap bisa mengirim prompt saat agen/subagent berjalan** (masuk antrean & langsung disisipkan di giliran berikutnya) |
+| `Alt+X` | Kosongkan antrean prompt susulan |
 | `↑` / `↓` | Navigasi riwayat prompt persisten (`~/.config/ferox/history.txt`) atau item di dalam popup/picker |
 | `Shift+Tab` | Toggle mode `AUTO` (eksekusi langsung) ↔ `CONFIRM` (minta konfirmasi sebelum edit/bash) |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll riwayat percakapan atau daftar panjang pada modal picker |
@@ -230,6 +235,8 @@ ferox --reset
 | **Git** | `/diff [staged]` | Tampilkan `git status` dan diff perubahan workspace (`staged` untuk perubahan yang sudah di-stage) |
 | **Umum** | `/cd [path]` | Lihat direktori workspace aktif atau pindah ke folder proyek lain tanpa restart |
 | **Umum** | `/copy` | Salin jawaban asisten terakhir langsung ke clipboard OS |
+| **Umum** | `/mouse` | Toggle mode seleksi teks terminal native vs scroll & drag TUI (`Alt+M`) |
+| **Umum** | `/subagents` | Buka modal pantauan live & log aktivitas semua subagent aktif/background (`Ctrl+O`) |
 | **Umum** | `/config` | Tampilkan konfigurasi aktif, lokasi file, preferensi, dan aturan izin (`allow`/`deny`) |
 | **Umum** | `/clear` | Mulai sesi percakapan baru & muat ulang system prompt (membaca ulang `AGENTS.md` & skill terbaru) |
 | **Umum** | `/update [check]` | Cek ketersediaan versi baru atau langsung perbarui binary `ferox` otomatis |

@@ -11,44 +11,55 @@
 //!   - Pembatalan instan via `Esc` tanpa merusak sesi + ConfirmDialog (`y`/`n`) + mode persisten (`Shift+Tab`)
 //!   - Keluar bersih kapan saja (`/quit`, `/exit`, `/q`, `Ctrl+C`, `Ctrl+D`) + cetak perintah `--resume`
 
-use crate::application::agent_session::AgentSession;
+use crate::application::agent_session::{AgentSession, SessionPorts};
 use crate::application::run_turn::run_turn;
 use crate::application::slash_commands::{
     dispatch_slash_command, filter_slash_commands, is_known_slash_command, SlashAction, Surface,
     Tone,
 };
+use crate::application::subagent::{run_readonly_subagent, run_worker_subagent};
+use crate::application::tool_registry::{builtin_tool_defs, ToolAdapters};
 use crate::domain::conversation::message::{
-    messages_to_blocks, rollback_failed_turn, RenderBlock,
+    is_tool_error_output, messages_to_blocks, rollback_failed_turn, ChatMessage, RenderBlock,
 };
-use crate::domain::conversation::usage::{context_pressure, format_token_count};
-use crate::domain::ports::{LlmPort, TurnEvent};
+use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
+use crate::domain::policy::security::PermissionRules;
+use crate::domain::ports::{
+    BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort, TurnEvent,
+};
 use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
-    render_ui, short_model, ActivityState, DashboardMeta, FilePopupSnapshot, ListPickerState,
-    PickerItem, PickerKind, SlashPopupSnapshot, UiSnapshot,
+    expand_word_at, extract_selected_text, render_ui_cached, short_model, ActivityState,
+    ChatViewport, DashboardMeta, FilePopupSnapshot, HistoryCache, HistoryRow, ListPickerState,
+    PickerItem, PickerKind, SlashPopupSnapshot, SubagentMonitorState, SubagentStatus, TextPos,
+    TextSelection, UiSnapshot,
 };
-use crate::interfaces::{build_exit_summary, copy_to_clipboard, print_exit_session_summary};
+use crate::interfaces::{
+    build_exit_summary, copy_to_clipboard, encode_osc52_copy, normalize_pasted_text,
+    paste_from_clipboard, print_exit_session_summary,
+};
 use anyhow::Result;
 use chrono::DateTime;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use std::io;
+use serde_json::json;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
-use crate::application::tool_registry::builtin_tool_defs;
 const MAX_AT_FILES: usize = 1500;
 
 struct TerminalGuard;
@@ -99,6 +110,130 @@ enum BgMessage {
     },
     ModelsCancelled,
     UpdateChecked(Option<String>),
+    BackgroundSubagentDone {
+        id: usize,
+        role: String,
+        task: String,
+        result: String,
+        usage: UsageRecord,
+    },
+}
+
+struct TuiBgSubagentSpawner {
+    tx: mpsc::UnboundedSender<BgMessage>,
+    client: Arc<dyn LlmPort>,
+    ports: SessionPorts,
+    permissions: PermissionRules,
+    next_id: Arc<AtomicUsize>,
+}
+
+impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
+    fn spawn(&self, req: BackgroundSubagentRequest) -> Result<usize, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let tx = self.tx.clone();
+        let client = Arc::clone(&self.client);
+        let ports = self.ports.clone();
+        let permissions = self.permissions.clone();
+        let role = req.role.clone();
+        let task_short: String = req.task.chars().take(44).collect();
+        let _ = tx.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
+            id,
+            role: role.clone(),
+            task: task_short.clone(),
+            round: 0,
+            status: "memulai background…".to_string(),
+            detail: Some("▶ subagent background dimulai".to_string()),
+            done: false,
+            error: false,
+        }));
+
+        tokio::spawn(async move {
+            let mut args = json!({
+                "role": req.role,
+                "task": req.task,
+            });
+            if let Some(ref sk) = req.skill {
+                args["skill"] = json!(sk);
+            }
+            let adapters = ToolAdapters {
+                fs: ports.fs_tools.as_ref(),
+                shell: ports.shell.as_ref(),
+                skills: ports.skills.as_ref(),
+                web: ports.web.as_ref(),
+                mcp: None,
+            };
+            let tx_prog = tx.clone();
+            let role_cb = role.clone();
+            let task_cb = task_short.clone();
+            let sub_cb = |s_round: usize, status: &str, detail: Option<&str>, done: bool, error: bool| {
+                let _ = tx_prog.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
+                    id,
+                    role: role_cb.clone(),
+                    task: task_cb.clone(),
+                    round: s_round,
+                    status: status.to_string(),
+                    detail: detail.map(|s| s.to_string()),
+                    done,
+                    error,
+                }));
+            };
+            let (res, usage) = if matches!(role.as_str(), "explorer" | "reviewer") {
+                run_readonly_subagent(
+                    &args,
+                    &req.cwd,
+                    client.as_ref(),
+                    ports.project_context.as_ref(),
+                    &adapters,
+                    Some(&sub_cb),
+                )
+                .await
+            } else {
+                let tx_confirm = tx.clone();
+                let mut confirm = |q: String| {
+                    let txc = tx_confirm.clone();
+                    Box::pin(async move {
+                        let (rtx, rrx) = oneshot::channel();
+                        if txc
+                            .send(BgMessage::ConfirmRequest {
+                                question: q,
+                                reply: rtx,
+                            })
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        rrx.await.unwrap_or(false)
+                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                };
+                run_worker_subagent(
+                    &args,
+                    &req.cwd,
+                    req.sandbox,
+                    &permissions,
+                    client.as_ref(),
+                    ports.project_context.as_ref(),
+                    &adapters,
+                    &mut confirm,
+                    None,
+                    None,
+                    Some(&sub_cb),
+                )
+                .await
+            };
+            let result = match res {
+                Ok(s) => s,
+                Err(e) => format!("ERROR: {e}"),
+            };
+            let _ = tx.send(BgMessage::BackgroundSubagentDone {
+                id,
+                role,
+                task: task_short,
+                result,
+                usage,
+            });
+        });
+        Ok(id)
+    }
 }
 
 fn provider_host(base_url: &str) -> String {
@@ -148,6 +283,21 @@ pub async fn run_tui(
     sandbox: bool,
 ) -> Result<()> {
     let mut session = create_agent_session(client.clone(), cwd.clone(), sandbox, true).await;
+    if let Some(ref_str) = resume {
+        // ditangani di bawah
+        let _ = ref_str;
+    }
+
+    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
+    let bg_spawner: Arc<dyn BackgroundSubagentSpawner> = Arc::new(TuiBgSubagentSpawner {
+        tx: bg_tx.clone(),
+        client: Arc::clone(&client),
+        ports: session.ports.clone(),
+        permissions: session.permissions.clone(),
+        next_id: Arc::new(AtomicUsize::new(101)),
+    });
+    session.bg_subagent_spawner = Some(Arc::clone(&bg_spawner));
+    let active_steer = Arc::clone(&session.steer_queue);
     let mut blocks: Vec<RenderBlock> = Vec::new();
     if let Some(ref_str) = resume {
         let res = session.resume(ref_str);
@@ -194,7 +344,6 @@ pub async fn run_tui(
     let mut session_slot: Option<Box<AgentSession>> = Some(Box::new(session));
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_cancel: Option<oneshot::Sender<()>> = None;
-    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
     let mut latest_update: Option<String> = None;
 
     // Cek rilis terbaru secara non-blocking (0ms delay startup)
@@ -222,6 +371,17 @@ pub async fn run_tui(
     let mut at_index: usize = 0;
     let mut at_dismissed = false;
     let mut scroll_from_bottom: u16 = 0;
+    let mut selection: Option<TextSelection> = None;
+    let mut drag_selecting = false;
+    let mut last_click: Option<(Instant, TextPos)> = None;
+    let mut mouse_capture = true;
+    let mut status_toast: Option<(String, Instant)> = None;
+    let mut history_cache = HistoryCache::default();
+    let mut rendered_vp: Option<ChatViewport> = None;
+    let mut queued_prompts: Vec<String> = Vec::new();
+    let mut pending_bg_notices: Vec<(String, UsageRecord)> = Vec::new();
+    let mut subagent_monitor: Option<SubagentMonitorState> = None;
+    let mut dirty = true;
 
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
@@ -230,83 +390,102 @@ pub async fn run_tui(
 
     while !should_quit {
         let elapsed_ms = busy_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
-        let model_now = client.model();
+        if dirty {
+            let model_now = client.model();
 
-        let no_modal = !busy && pending_confirm.is_none() && list_picker.is_none();
-        let slash_open = no_modal
-            && !slash_dismissed
-            && input.starts_with('/')
-            && !input.contains(' ')
-            && !input.contains('\n');
-        let slash_items = if slash_open {
-            filter_slash_commands(&input)
-        } else {
-            Vec::new()
-        };
-        if !slash_items.is_empty() && slash_index >= slash_items.len() {
-            slash_index = slash_items.len() - 1;
+            let no_modal = !busy && pending_confirm.is_none() && list_picker.is_none();
+            let slash_open = no_modal
+                && !slash_dismissed
+                && input.starts_with('/')
+                && !input.contains(' ')
+                && !input.contains('\n');
+            let slash_items = if slash_open {
+                filter_slash_commands(&input)
+            } else {
+                Vec::new()
+            };
+            if !slash_items.is_empty() && slash_index >= slash_items.len() {
+                slash_index = slash_items.len() - 1;
+            }
+            let slash_popup = if slash_open {
+                Some(SlashPopupSnapshot {
+                    query: &input,
+                    items: &slash_items,
+                    selected: slash_index,
+                })
+            } else {
+                None
+            };
+
+            let at_ctx = if no_modal && !slash_open && !at_dismissed {
+                extract_at_query(&input, cursor)
+            } else {
+                None
+            };
+            let at_items: Vec<String> = match &at_ctx {
+                Some((_, _, q)) => filter_workspace_files(&workspace_files, q),
+                None => Vec::new(),
+            };
+            if !at_items.is_empty() && at_index >= at_items.len() {
+                at_index = at_items.len() - 1;
+            }
+            let file_popup = at_ctx.as_ref().map(|(_, _, q)| FilePopupSnapshot {
+                query: q.as_str(),
+                items: &at_items,
+                selected: at_index,
+            });
+
+            let snap = UiSnapshot {
+                version,
+                host: &host,
+                cwd: &cwd_str,
+                model: &model_now,
+                mode,
+                sandbox: current_sandbox,
+                footer_usage: &footer_usage,
+                meta: &meta,
+                blocks: &blocks,
+                busy,
+                spinner_tick,
+                elapsed_ms,
+                activity: &activity,
+                confirm_question: pending_confirm.as_ref().map(|(q, _)| q.as_str()),
+                list_picker: list_picker.as_ref(),
+                slash_popup,
+                file_popup,
+                input: &input,
+                cursor,
+                scroll_from_bottom,
+                update_available: latest_update.as_deref(),
+                selection,
+                mouse_capture,
+                status_toast: status_toast.as_ref().map(|(msg, _)| msg.as_str()),
+                queued_prompts: &queued_prompts,
+                subagent_monitor: subagent_monitor.as_ref(),
+            };
+            terminal.draw(|f| {
+                rendered_vp = render_ui_cached(f, &snap, &mut history_cache);
+            })?;
+            dirty = false;
         }
-        let slash_popup = if slash_open {
-            Some(SlashPopupSnapshot {
-                query: &input,
-                items: &slash_items,
-                selected: slash_index,
-            })
-        } else {
-            None
-        };
-
-        let at_ctx = if no_modal && !slash_open && !at_dismissed {
-            extract_at_query(&input, cursor)
-        } else {
-            None
-        };
-        let at_items: Vec<String> = match &at_ctx {
-            Some((_, _, q)) => filter_workspace_files(&workspace_files, q),
-            None => Vec::new(),
-        };
-        if !at_items.is_empty() && at_index >= at_items.len() {
-            at_index = at_items.len() - 1;
-        }
-        let file_popup = at_ctx.as_ref().map(|(_, _, q)| FilePopupSnapshot {
-            query: q.as_str(),
-            items: &at_items,
-            selected: at_index,
-        });
-
-        let snap = UiSnapshot {
-            version,
-            host: &host,
-            cwd: &cwd_str,
-            model: &model_now,
-            mode,
-            sandbox: current_sandbox,
-            footer_usage: &footer_usage,
-            meta: &meta,
-            blocks: &blocks,
-            busy,
-            spinner_tick,
-            elapsed_ms,
-            activity: &activity,
-            confirm_question: pending_confirm.as_ref().map(|(q, _)| q.as_str()),
-            list_picker: list_picker.as_ref(),
-            slash_popup,
-            file_popup,
-            input: &input,
-            cursor,
-            scroll_from_bottom,
-            update_available: latest_update.as_deref(),
-        };
-        terminal.draw(|f| render_ui(f, &snap))?;
 
         tokio::select! {
             _ = ticker.tick() => {
-                if busy {
+                if busy || activity.subagents.iter().any(|s| !s.done) {
                     spinner_tick = spinner_tick.wrapping_add(1);
+                    dirty = true;
+                }
+                if status_toast
+                    .as_ref()
+                    .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(4))
+                {
+                    status_toast = None;
+                    dirty = true;
                 }
             }
             maybe_bg = bg_rx.recv() => {
                 if let Some(msg) = maybe_bg {
+                    dirty = true;
                     match msg {
                         BgMessage::TurnEv(ev) => match ev {
                             TurnEvent::RoundStart { round, max_rounds } => {
@@ -316,6 +495,7 @@ pub async fn run_tui(
                                 activity.reasoning.clear();
                                 activity.tool_output.clear();
                                 activity.live_text.clear();
+                                activity.subagents.retain(|s| s.id >= 100 || !s.done);
                             }
                             TurnEvent::Status(status_msg) => {
                                 activity.phase = status_msg;
@@ -362,6 +542,61 @@ pub async fn run_tui(
                                 activity.tool_output.push_str(&chunk);
                                 trim_tail_chars(&mut activity.tool_output, 4000);
                             }
+                            TurnEvent::SubagentProgress {
+                                id,
+                                role,
+                                task,
+                                round,
+                                status,
+                                detail,
+                                done,
+                                error,
+                            } => {
+                                if let Some(slot) = activity.subagents.iter_mut().find(|s| s.id == id) {
+                                    slot.role = role;
+                                    slot.task = task;
+                                    slot.round = round;
+                                    slot.status = status;
+                                    if let Some(d) = detail {
+                                        if slot.logs.last().map(|s| s.as_str()) != Some(d.as_str()) {
+                                            slot.logs.push(d);
+                                            if slot.logs.len() > 150 {
+                                                let drop_n = slot.logs.len() - 150;
+                                                slot.logs.drain(..drop_n);
+                                            }
+                                        }
+                                    }
+                                    slot.done = done;
+                                    slot.error = error;
+                                } else {
+                                    let mut logs = Vec::new();
+                                    if let Some(d) = detail {
+                                        logs.push(d);
+                                    }
+                                    activity.subagents.push(SubagentStatus {
+                                        id,
+                                        role,
+                                        task,
+                                        round,
+                                        status,
+                                        logs,
+                                        done,
+                                        error,
+                                    });
+                                    if activity.subagents.len() > 12 {
+                                        if let Some(rm_idx) = activity.subagents.iter().position(|s| s.done) {
+                                            activity.subagents.remove(rm_idx);
+                                        }
+                                    }
+                                }
+                            }
+                            TurnEvent::SteeredUserMessage(text) => {
+                                if let Some(pos) = queued_prompts.iter().position(|q| q == &text) {
+                                    queued_prompts.remove(pos);
+                                }
+                                blocks.push(RenderBlock::User { text });
+                                scroll_from_bottom = 0;
+                            }
                             TurnEvent::ToolResult { name, summary, result, error, duration_ms } => {
                                 activity.tool_output.clear();
                                 blocks.push(RenderBlock::Tool {
@@ -396,8 +631,54 @@ pub async fn run_tui(
                                 pending_confirm = Some((question, reply));
                             }
                         }
+                        BgMessage::BackgroundSubagentDone {
+                            id,
+                            role,
+                            task,
+                            result,
+                            usage,
+                        } => {
+                            let is_err = is_tool_error_output(&result);
+                            let tag = if id >= 100 {
+                                format!("BG#{}", id - 100)
+                            } else {
+                                format!("#{id}")
+                            };
+                            if let Some(slot) = activity.subagents.iter_mut().find(|s| s.id == id) {
+                                slot.done = true;
+                                slot.error = is_err;
+                                slot.status = if is_err {
+                                    "selesai dengan error".to_string()
+                                } else {
+                                    "selesai".to_string()
+                                };
+                            }
+                            blocks.push(RenderBlock::Tool {
+                                name: format!("subagent {tag} ({role})"),
+                                summary: task,
+                                result: result.clone(),
+                                error: is_err,
+                                duration_ms: None,
+                            });
+                            let notice = format!("[Hasil background subagent {tag} [{role}]]:\n{result}");
+                            if let Some(sess) = session_slot.as_deref_mut() {
+                                if usage.total_tokens > 0 {
+                                    sess.record_usage(usage);
+                                }
+                                sess.messages.push(ChatMessage::assistant(Some(notice), None));
+                                footer_usage = sess.usage.format_footer(&sess.messages);
+                                meta = collect_meta(sess);
+                            } else {
+                                pending_bg_notices.push((notice, usage));
+                            }
+                            status_toast = Some((
+                                format!("✓ Subagent {tag} [{role}] selesai"),
+                                Instant::now(),
+                            ));
+                            scroll_from_bottom = 0;
+                        }
                         BgMessage::TurnDone {
-                            session,
+                            mut session,
                             error,
                             cancelled,
                         } => {
@@ -406,7 +687,17 @@ pub async fn run_tui(
                             busy = false;
                             busy_started = None;
                             let partial_text = std::mem::take(&mut activity.live_text);
-                            activity = ActivityState::default();
+                            let kept_subs = std::mem::take(&mut activity.subagents);
+                            activity = ActivityState {
+                                subagents: kept_subs,
+                                ..Default::default()
+                            };
+                            for (notice, u) in pending_bg_notices.drain(..) {
+                                if u.total_tokens > 0 {
+                                    session.record_usage(u);
+                                }
+                                session.messages.push(ChatMessage::assistant(Some(notice), None));
+                            }
                             footer_usage = session.usage.format_footer(&session.messages);
                             current_sandbox = session.sandbox;
                             meta = collect_meta(&session);
@@ -415,8 +706,12 @@ pub async fn run_tui(
                                 .ports
                                 .fs_tools
                                 .list_workspace_files(&cwd, MAX_AT_FILES);
-                            session_slot = Some(session);
                             if cancelled {
+                                if let Ok(mut q) = session.steer_queue.lock() {
+                                    q.clear();
+                                }
+                                queued_prompts.clear();
+                                session_slot = Some(session);
                                 if !partial_text.trim().is_empty() {
                                     blocks.push(RenderBlock::Assistant {
                                         text: format!("{partial_text}\n\n⏹ Dihentikan (Esc)"),
@@ -426,10 +721,34 @@ pub async fn run_tui(
                                         text: "⏹ Proses dihentikan (Esc)".to_string(),
                                     });
                                 }
-                            } else if let Some(err) = error {
-                                blocks.push(RenderBlock::Assistant {
-                                    text: format!("error: {err}"),
-                                });
+                            } else {
+                                if let Some(err) = error {
+                                    blocks.push(RenderBlock::Assistant {
+                                        text: format!("error: {err}"),
+                                    });
+                                }
+                                if !queued_prompts.is_empty() && !should_quit && !did_reset {
+                                    let next_prompt = queued_prompts.remove(0);
+                                    if let Ok(mut q) = session.steer_queue.lock() {
+                                        if let Some(pos) = q.iter().position(|x| x == &next_prompt) {
+                                            q.remove(pos);
+                                        }
+                                    }
+                                    launch_agent_turn(
+                                        session,
+                                        next_prompt,
+                                        stream,
+                                        &bg_tx,
+                                        &mut blocks,
+                                        &mut busy,
+                                        &mut busy_started,
+                                        &mut activity,
+                                        &mut active_cancel,
+                                        &mut active_task,
+                                    );
+                                } else {
+                                    session_slot = Some(session);
+                                }
                             }
                             scroll_from_bottom = 0;
                         }
@@ -438,7 +757,11 @@ pub async fn run_tui(
                             active_cancel = None;
                             busy = false;
                             busy_started = None;
-                            activity = ActivityState::default();
+                            let kept_subs = std::mem::take(&mut activity.subagents);
+                            activity = ActivityState {
+                                subagents: kept_subs,
+                                ..Default::default()
+                            };
                             current_sandbox = session.sandbox;
                             let next_cwd = session.cwd.to_string_lossy().into_owned();
                             if next_cwd != cwd_str {
@@ -612,15 +935,42 @@ pub async fn run_tui(
                                 }
                                 SlashAction::Copy { text } => {
                                     session_slot = Some(session);
-                                    let msg = match copy_to_clipboard(&text) {
-                                        Ok(()) => format!(
+                                    let copied = copy_selection_text(&text);
+                                    let msg = if copied {
+                                        format!(
                                             "✓ Jawaban asisten terakhir disalin ke clipboard ({} karakter)",
                                             text.chars().count()
-                                        ),
-                                        Err(e) => format!("gagal menyalin ke clipboard: {e}"),
+                                        )
+                                    } else {
+                                        "gagal menyalin ke clipboard".to_string()
                                     };
                                     blocks.push(RenderBlock::Assistant { text: msg });
                                     scroll_from_bottom = 0;
+                                }
+                                SlashAction::ToggleMouseCapture => {
+                                    session_slot = Some(session);
+                                    toggle_mouse_capture(&mut mouse_capture);
+                                    if !mouse_capture {
+                                        selection = None;
+                                        drag_selecting = false;
+                                    }
+                                    let msg = if mouse_capture {
+                                        "✓ Mode mouse TUI AKTIF: scroll roda + drag/double-klik kata untuk salin otomatis (Alt+M untuk seleksi terminal native)"
+                                    } else {
+                                        "✓ Mode Seleksi Terminal AKTIF [SELECT]: klik-seret & klik kanan terminal langsung aktif (PgUp/PgDn scroll · Alt+M kembali)"
+                                    };
+                                    blocks.push(RenderBlock::Assistant {
+                                        text: msg.to_string(),
+                                    });
+                                    scroll_from_bottom = 0;
+                                }
+                                SlashAction::SubagentsPrompt => {
+                                    session_slot = Some(session);
+                                    let sel = activity.subagents.len().saturating_sub(1);
+                                    subagent_monitor = Some(SubagentMonitorState {
+                                        selected_idx: sel,
+                                        scroll_from_bottom: 0,
+                                    });
                                 }
                                 SlashAction::ResetAll => {
                                     session_slot = Some(session);
@@ -633,6 +983,7 @@ pub async fn run_tui(
                                 }
                                 SlashAction::Cleared { .. } => {
                                     blocks.clear();
+                                    activity.subagents.retain(|s| s.id >= 100 && !s.done);
                                     scroll_from_bottom = 0;
                                     session_slot = Some(session);
                                 }
@@ -663,7 +1014,11 @@ pub async fn run_tui(
                             active_cancel = None;
                             busy = false;
                             busy_started = None;
-                            activity = ActivityState::default();
+                            let kept_subs = std::mem::take(&mut activity.subagents);
+                            activity = ActivityState {
+                                subagents: kept_subs,
+                                ..Default::default()
+                            };
                             blocks.push(RenderBlock::Assistant {
                                 text: "⏹ Memuat daftar model dibatalkan (Esc)".to_string(),
                             });
@@ -674,7 +1029,11 @@ pub async fn run_tui(
                             active_cancel = None;
                             busy = false;
                             busy_started = None;
-                            activity = ActivityState::default();
+                            let kept_subs = std::mem::take(&mut activity.subagents);
+                            activity = ActivityState {
+                                subagents: kept_subs,
+                                ..Default::default()
+                            };
                             let active_model = client.model();
                             match result {
                                 Ok(models) => {
@@ -743,54 +1102,220 @@ pub async fn run_tui(
                 }
             }
             maybe_ev = events.next() => {
-                let Some(Ok(ev)) = maybe_ev else { break; };
-                match ev {
-                    Event::Paste(raw) => {
-                        if let Some(picker) = list_picker.as_mut() {
-                            picker.filter.push_str(raw.trim());
-                            picker.index = 0;
-                        } else if pending_confirm.is_none() {
-                            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-                            insert_str_at(&mut input, &mut cursor, &normalized);
-                            history_pos = None;
-                            slash_index = 0;
-                            slash_dismissed = false;
-                            at_index = 0;
-                            at_dismissed = false;
-                        }
+                let Some(Ok(first_ev)) = maybe_ev else { break; };
+                let batch = drain_queued_events(first_ev, &mut events);
+                let mut ev_idx = 0usize;
+                while ev_idx < batch.len() {
+                    if should_quit {
+                        break;
                     }
-                    Event::Mouse(me) => match me.kind {
-                        MouseEventKind::ScrollUp => {
+                    let cur_idx = ev_idx;
+                    ev_idx += 1;
+                    let ev = batch[cur_idx].clone();
+                    if event_may_change_ui(&ev, drag_selecting) {
+                        dirty = true;
+                    }
+                    let burst_following = has_following_key_input(&batch, cur_idx);
+                    match ev {
+                        Event::Resize(_, _) => {
+                            dirty = true;
+                        }
+                        Event::Paste(raw) => {
+                            selection = None;
                             if let Some(picker) = list_picker.as_mut() {
-                                picker.index = picker.index.saturating_sub(1);
-                            } else {
-                                scroll_from_bottom = scroll_from_bottom.saturating_add(3);
+                                picker.filter.push_str(raw.trim());
+                                picker.index = 0;
+                            } else if pending_confirm.is_none() {
+                                let normalized = normalize_pasted_text(&raw);
+                                insert_str_at(&mut input, &mut cursor, &normalized);
+                                history_pos = None;
+                                slash_index = 0;
+                                slash_dismissed = true;
+                                at_index = 0;
+                                at_dismissed = true;
                             }
                         }
-                        MouseEventKind::ScrollDown => {
-                            if let Some(picker) = list_picker.as_mut() {
-                                let len = picker.filtered().len();
-                                if len > 0 {
-                                    picker.index = (picker.index + 1).min(len - 1);
+                        Event::Mouse(me) => match me.kind {
+                            MouseEventKind::ScrollUp => {
+                                if let Some(picker) = list_picker.as_mut() {
+                                    picker.index = picker.index.saturating_sub(1);
+                                } else {
+                                    scroll_from_bottom = scroll_from_bottom.saturating_add(3);
                                 }
-                            } else {
-                                scroll_from_bottom = scroll_from_bottom.saturating_sub(3);
                             }
-                        }
-                        _ => {}
-                    },
-                    Event::Key(key) => {
-                        if key.kind != KeyEventKind::Press {
-                            continue;
-                        }
-                        // Global keluar: Ctrl+C kapan saja, Ctrl+D saat input kosong
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && (key.code == KeyCode::Char('c')
-                                || (key.code == KeyCode::Char('d') && input.is_empty()))
-                        {
-                            should_quit = true;
-                            continue;
-                        }
+                            MouseEventKind::ScrollDown => {
+                                if let Some(picker) = list_picker.as_mut() {
+                                    let len = picker.filtered().len();
+                                    if len > 0 {
+                                        picker.index = (picker.index + 1).min(len - 1);
+                                    }
+                                } else {
+                                    scroll_from_bottom = scroll_from_bottom.saturating_sub(3);
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if list_picker.is_none() && pending_confirm.is_none() =>
+                            {
+                                if let Some(vp) = rendered_vp {
+                                    let rows = &history_cache.rows;
+                                    if let Some(pos) = screen_to_text_pos(vp, rows, me.column, me.row, false) {
+                                        let is_double = last_click.as_ref().is_some_and(|(ts, prev)| {
+                                            ts.elapsed() <= Duration::from_millis(400)
+                                                && prev.row == pos.row
+                                                && prev.col.abs_diff(pos.col) <= 1
+                                        });
+                                        if is_double {
+                                            let word_sel = expand_word_at(rows, pos);
+                                            selection = Some(word_sel);
+                                            drag_selecting = false;
+                                            last_click = None;
+                                            let word = extract_selected_text(rows, word_sel);
+                                            if !word.is_empty() && copy_selection_text(&word) {
+                                                status_toast = Some((
+                                                    format!("✓ Kata disalin ({} kar)", word.chars().count()),
+                                                    Instant::now(),
+                                                ));
+                                            }
+                                        } else {
+                                            selection = Some(TextSelection {
+                                                anchor: pos,
+                                                focus: pos,
+                                            });
+                                            drag_selecting = true;
+                                            last_click = Some((Instant::now(), pos));
+                                        }
+                                    } else {
+                                        selection = None;
+                                        drag_selecting = false;
+                                    }
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) if drag_selecting => {
+                                if let Some(vp) = rendered_vp {
+                                    let rows = &history_cache.rows;
+                                    if me.row <= vp.rect.y {
+                                        scroll_from_bottom = scroll_from_bottom.saturating_add(1);
+                                    } else if me.row + 1 >= vp.rect.y + vp.rect.height {
+                                        scroll_from_bottom = scroll_from_bottom.saturating_sub(1);
+                                    }
+                                    if let Some(pos) = screen_to_text_pos(vp, rows, me.column, me.row, true) {
+                                        if let Some(ref mut sel) = selection {
+                                            sel.focus = pos;
+                                        }
+                                    }
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) if drag_selecting => {
+                                drag_selecting = false;
+                                if let (Some(sel), Some(_)) = (selection, rendered_vp) {
+                                    let rows = &history_cache.rows;
+                                    if sel.is_empty() {
+                                        selection = None;
+                                    } else {
+                                        let chosen = extract_selected_text(rows, sel);
+                                        if !chosen.trim().is_empty() && copy_selection_text(&chosen) {
+                                            status_toast = Some((
+                                                format!("✓ Disalin ({} kar)", chosen.chars().count()),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                        Event::Key(key) => {
+                            if key.kind != KeyEventKind::Press {
+                                continue;
+                            }
+                            // Global keluar: Ctrl+C kapan saja, Ctrl+D saat input kosong
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && (key.code == KeyCode::Char('c')
+                                    || (key.code == KeyCode::Char('d') && input.is_empty()))
+                            {
+                                should_quit = true;
+                                continue;
+                            }
+                            // Buka/tutup monitor log subagent live via Ctrl+O
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O'))
+                            {
+                                if subagent_monitor.is_some() {
+                                    subagent_monitor = None;
+                                } else {
+                                    let sel = activity.subagents.len().saturating_sub(1);
+                                    subagent_monitor = Some(SubagentMonitorState {
+                                        selected_idx: sel,
+                                        scroll_from_bottom: 0,
+                                    });
+                                }
+                                continue;
+                            }
+                            // Hapus antrean prompt via Alt+X
+                            if key.modifiers.contains(KeyModifiers::ALT)
+                                && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+                            {
+                                if !queued_prompts.is_empty() {
+                                    queued_prompts.clear();
+                                    if let Ok(mut q) = active_steer.lock() {
+                                        q.clear();
+                                    }
+                                    status_toast = Some(("Antrean prompt dibersihkan".to_string(), Instant::now()));
+                                }
+                                continue;
+                            }
+                            // Toggle seleksi terminal native <-> mouse scroll/drag (Alt+M)
+                            if key.modifiers.contains(KeyModifiers::ALT)
+                                && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+                            {
+                                toggle_mouse_capture(&mut mouse_capture);
+                                if !mouse_capture {
+                                    selection = None;
+                                    drag_selecting = false;
+                                }
+                                status_toast = Some((
+                                    if mouse_capture {
+                                        "Mouse TUI aktif (drag/double-klik salin)".to_string()
+                                    } else {
+                                        "Mode seleksi terminal [SELECT] aktif".to_string()
+                                    },
+                                    Instant::now(),
+                                ));
+                                continue;
+                            }
+                            // Paste clipboard fallback via Ctrl+V / Alt+V
+                            if (key.modifiers.contains(KeyModifiers::CONTROL)
+                                || key.modifiers.contains(KeyModifiers::ALT))
+                                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+                            {
+                                match paste_from_clipboard() {
+                                    Ok(raw) if !raw.is_empty() => {
+                                        selection = None;
+                                        if let Some(picker) = list_picker.as_mut() {
+                                            picker.filter.push_str(raw.trim());
+                                            picker.index = 0;
+                                        } else if pending_confirm.is_none() {
+                                            let normalized = normalize_pasted_text(&raw);
+                                            let nchars = normalized.chars().count();
+                                            insert_str_at(&mut input, &mut cursor, &normalized);
+                                            history_pos = None;
+                                            slash_index = 0;
+                                            slash_dismissed = true;
+                                            at_index = 0;
+                                            at_dismissed = true;
+                                            status_toast = Some((
+                                                format!("✓ Ditempel ({nchars} kar)"),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        status_toast = Some((e, Instant::now()));
+                                    }
+                                }
+                                continue;
+                            }
 
                         // 1. Dialog konfirmasi y/n aktif
                         if pending_confirm.is_some() {
@@ -810,7 +1335,57 @@ pub async fn run_tui(
                             continue;
                         }
 
-                        // 2. Overlay Unified ListPicker aktif (/model, /resume, /undo, /skills)
+                            // 1b. Overlay Monitor Subagent Live (Ctrl+O / /subagents)
+                            if let Some(mut mon) = subagent_monitor.take() {
+                                let total = activity.subagents.len();
+                                match key.code {
+                                    KeyCode::Esc => {}
+                                    KeyCode::Tab | KeyCode::Right => {
+                                        if total > 0 {
+                                            mon.selected_idx = (mon.selected_idx + 1) % total;
+                                            mon.scroll_from_bottom = 0;
+                                        }
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::BackTab | KeyCode::Left => {
+                                        if total > 0 {
+                                            mon.selected_idx = if mon.selected_idx == 0 {
+                                                total - 1
+                                            } else {
+                                                mon.selected_idx - 1
+                                            };
+                                            mon.scroll_from_bottom = 0;
+                                        }
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::Up => {
+                                        mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_add(1);
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::Down => {
+                                        mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_sub(1);
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::PageUp => {
+                                        mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_add(8);
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::PageDown => {
+                                        mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_sub(8);
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    KeyCode::End => {
+                                        mon.scroll_from_bottom = 0;
+                                        subagent_monitor = Some(mon);
+                                    }
+                                    _ => {
+                                        subagent_monitor = Some(mon);
+                                    }
+                                }
+                                continue;
+                            }
+
+                            // 2. Overlay Unified ListPicker aktif (/model, /resume, /undo, /skills)
                         if let Some(mut picker) = list_picker.take() {
                             match handle_list_picker_key(key, &mut picker) {
                                 PickerAction::KeepOpen => {
@@ -895,128 +1470,137 @@ pub async fn run_tui(
                             continue;
                         }
 
-                        // 3a. Navigasi Slash Command Popup (`/`)
-                        let popup_active = !busy
-                            && !slash_dismissed
-                            && input.starts_with('/')
-                            && !input.contains(' ')
-                            && !input.contains('\n');
-                        if popup_active {
-                            let items = filter_slash_commands(&input);
-                            match key.code {
-                                KeyCode::Up
-                                | KeyCode::Char('p')
-                                    if key.code == KeyCode::Up
-                                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    if !items.is_empty() {
-                                        slash_index = if slash_index == 0 {
-                                            items.len() - 1
-                                        } else {
-                                            slash_index - 1
-                                        };
+                            // 3a. Navigasi Slash Command Popup (`/`)
+                            let popup_active = !busy
+                                && !burst_following
+                                && !slash_dismissed
+                                && input.starts_with('/')
+                                && !input.contains(' ')
+                                && !input.contains('\n');
+                            if popup_active {
+                                let items = filter_slash_commands(&input);
+                                match key.code {
+                                    KeyCode::Up
+                                    | KeyCode::Char('p')
+                                        if key.code == KeyCode::Up
+                                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if !items.is_empty() {
+                                            slash_index = if slash_index == 0 {
+                                                items.len() - 1
+                                            } else {
+                                                slash_index - 1
+                                            };
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                KeyCode::Down
-                                | KeyCode::Char('n')
-                                    if key.code == KeyCode::Down
-                                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    if !items.is_empty() {
-                                        slash_index = (slash_index + 1) % items.len();
+                                    KeyCode::Down
+                                    | KeyCode::Char('n')
+                                        if key.code == KeyCode::Down
+                                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if !items.is_empty() {
+                                            slash_index = (slash_index + 1) % items.len();
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                KeyCode::Tab => {
-                                    if let Some(spec) = items.get(slash_index.min(items.len().saturating_sub(1))) {
-                                        input = if spec.takes_arg {
-                                            format!("{} ", spec.name)
-                                        } else {
-                                            slash_dismissed = true;
-                                            spec.name.to_string()
-                                        };
-                                        cursor = input.chars().count();
-                                        slash_index = 0;
+                                    KeyCode::Tab => {
+                                        if let Some(spec) = items.get(slash_index.min(items.len().saturating_sub(1))) {
+                                            input = if spec.takes_arg {
+                                                format!("{} ", spec.name)
+                                            } else {
+                                                slash_dismissed = true;
+                                                spec.name.to_string()
+                                            };
+                                            cursor = input.chars().count();
+                                            slash_index = 0;
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    KeyCode::Esc => {
+                                        slash_dismissed = true;
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
-                                KeyCode::Esc => {
-                                    slash_dismissed = true;
-                                    continue;
-                                }
-                                _ => {}
                             }
-                        }
 
-                        // 3b. Navigasi `@file` Autocomplete Popup
-                        let at_active = if !busy && !popup_active && !at_dismissed {
-                            extract_at_query(&input, cursor)
-                        } else {
-                            None
-                        };
-                        if let Some((at_start, at_end, ref at_q)) = at_active {
-                            let matches = filter_workspace_files(&workspace_files, at_q);
-                            match key.code {
-                                KeyCode::Up
-                                | KeyCode::Char('p')
-                                    if key.code == KeyCode::Up
-                                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    if !matches.is_empty() {
-                                        at_index = if at_index == 0 {
-                                            matches.len() - 1
-                                        } else {
-                                            at_index - 1
-                                        };
+                            // 3b. Navigasi `@file` Autocomplete Popup
+                            let at_active = if !busy && !burst_following && !popup_active && !at_dismissed {
+                                extract_at_query(&input, cursor)
+                            } else {
+                                None
+                            };
+                            if let Some((at_start, at_end, ref at_q)) = at_active {
+                                let matches = filter_workspace_files(&workspace_files, at_q);
+                                match key.code {
+                                    KeyCode::Up
+                                    | KeyCode::Char('p')
+                                        if key.code == KeyCode::Up
+                                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if !matches.is_empty() {
+                                            at_index = if at_index == 0 {
+                                                matches.len() - 1
+                                            } else {
+                                                at_index - 1
+                                            };
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                KeyCode::Down
-                                | KeyCode::Char('n')
-                                    if key.code == KeyCode::Down
-                                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    if !matches.is_empty() {
-                                        at_index = (at_index + 1) % matches.len();
+                                    KeyCode::Down
+                                    | KeyCode::Char('n')
+                                        if key.code == KeyCode::Down
+                                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        if !matches.is_empty() {
+                                            at_index = (at_index + 1) % matches.len();
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    KeyCode::Tab | KeyCode::Enter if !matches.is_empty() => {
+                                        let pick = &matches[at_index.min(matches.len() - 1)];
+                                        let replacement = format!("@{pick} ");
+                                        replace_char_range(&mut input, at_start, at_end, &replacement);
+                                        cursor = at_start + replacement.chars().count();
+                                        at_index = 0;
+                                        continue;
+                                    }
+                                    KeyCode::Esc => {
+                                        at_dismissed = true;
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
-                                KeyCode::Tab | KeyCode::Enter if !matches.is_empty() => {
-                                    let pick = &matches[at_index.min(matches.len() - 1)];
-                                    let replacement = format!("@{pick} ");
-                                    replace_char_range(&mut input, at_start, at_end, &replacement);
-                                    cursor = at_start + replacement.chars().count();
-                                    at_index = 0;
-                                    continue;
-                                }
-                                KeyCode::Esc => {
-                                    at_dismissed = true;
-                                    continue;
-                                }
-                                _ => {}
                             }
-                        }
 
-                        // 4. Input utama, multi-line, riwayat prompt & shortcut global
-                        match key.code {
-                            KeyCode::Esc => {
-                                if busy {
-                                    if let Some(cancel_tx) = active_cancel.take() {
-                                        let _ = cancel_tx.send(());
-                                        activity.phase = "Menghentikan proses…".to_string();
+                            // 4. Input utama, multi-line, riwayat prompt & shortcut global
+                            match key.code {
+                                KeyCode::Esc => {
+                                    selection = None;
+                                    drag_selecting = false;
+                                    if busy {
+                                        if let Some(cancel_tx) = active_cancel.take() {
+                                            let _ = cancel_tx.send(());
+                                            activity.phase = "Menghentikan proses…".to_string();
+                                        }
+                                    } else {
+                                        slash_dismissed = true;
+                                        at_dismissed = true;
                                     }
-                                } else {
+                                }
+                                KeyCode::Tab if burst_following => {
+                                    insert_str_at(&mut input, &mut cursor, "    ");
+                                    history_pos = None;
                                     slash_dismissed = true;
                                     at_dismissed = true;
                                 }
-                            }
-                            KeyCode::BackTab | KeyCode::Tab => {
-                                mode = if mode == "auto" { "confirm" } else { "auto" };
-                                if let Some(sess) = session_slot.as_deref() {
-                                    sess.persist_mode(mode);
+                                KeyCode::BackTab | KeyCode::Tab => {
+                                    mode = if mode == "auto" { "confirm" } else { "auto" };
+                                    if let Some(sess) = session_slot.as_deref() {
+                                        sess.persist_mode(mode);
+                                    }
                                 }
-                            }
                             KeyCode::PageUp => {
                                 scroll_from_bottom = scroll_from_bottom.saturating_add(6);
                             }
@@ -1121,13 +1705,14 @@ pub async fn run_tui(
                                 }
                             }
                             KeyCode::Enter
-                                if key.modifiers.contains(KeyModifiers::SHIFT)
+                                if burst_following
+                                    || key.modifiers.contains(KeyModifiers::SHIFT)
                                     || key.modifiers.contains(KeyModifiers::ALT) =>
                             {
                                 insert_char_at(&mut input, &mut cursor, '\n');
                                 history_pos = None;
                                 slash_dismissed = true;
-                                at_dismissed = false;
+                                at_dismissed = burst_following;
                             }
                             KeyCode::Enter => {
                                 let mut text = input.trim().to_string();
@@ -1145,7 +1730,57 @@ pub async fn run_tui(
                                     should_quit = true;
                                     continue;
                                 }
+                                if text == "/subagents" {
+                                    input.clear();
+                                    cursor = 0;
+                                    slash_dismissed = false;
+                                    let sel = activity.subagents.len().saturating_sub(1);
+                                    subagent_monitor = Some(SubagentMonitorState {
+                                        selected_idx: sel,
+                                        scroll_from_bottom: 0,
+                                    });
+                                    continue;
+                                }
                                 if busy {
+                                    // Jangan blokir prompt user saat agent/subagent sedang bekerja:
+                                    // antrekan & sisipkan otomatis ke giliran berjalan / berikutnya!
+                                    if prompt_history.last().map(|s| s.as_str()) != Some(text.as_str()) {
+                                        prompt_history.push(text.clone());
+                                    }
+                                    if let Some(sess) = session_slot.as_deref() {
+                                        sess.ports.config.append_history(&text);
+                                    }
+                                    history_pos = None;
+                                    history_draft.clear();
+                                    input.clear();
+                                    cursor = 0;
+                                    slash_index = 0;
+                                    slash_dismissed = false;
+                                    at_index = 0;
+                                    at_dismissed = false;
+                                    selection = None;
+
+                                    if text == "/mouse" {
+                                        toggle_mouse_capture(&mut mouse_capture);
+                                        status_toast = Some((
+                                            if mouse_capture {
+                                                "Mouse TUI aktif".to_string()
+                                            } else {
+                                                "Mode [SELECT] aktif".to_string()
+                                            },
+                                            Instant::now(),
+                                        ));
+                                        continue;
+                                    }
+
+                                    queued_prompts.push(text.clone());
+                                    if let Ok(mut q) = active_steer.lock() {
+                                        q.push_back(text);
+                                    }
+                                    status_toast = Some((
+                                        format!("✓ Prompt masuk antrean (#{})", queued_prompts.len()),
+                                        Instant::now(),
+                                    ));
                                     continue;
                                 }
                                 // Simpan ke prompt history (kecuali /quit)
@@ -1165,6 +1800,7 @@ pub async fn run_tui(
                                 at_index = 0;
                                 at_dismissed = false;
                                 scroll_from_bottom = 0;
+                                selection = None;
 
                                 let Some(mut sess) = session_slot.take() else { continue; };
 
@@ -1173,8 +1809,10 @@ pub async fn run_tui(
                                     if is_known_slash_command(cmd_token) {
                                         busy = true;
                                         busy_started = Some(Instant::now());
+                                        let kept_subs = std::mem::take(&mut activity.subagents);
                                         activity = ActivityState {
                                             phase: format!("Menjalankan {cmd_token}…"),
+                                            subagents: kept_subs,
                                             ..Default::default()
                                         };
                                         let tx = bg_tx.clone();
@@ -1198,83 +1836,55 @@ pub async fn run_tui(
                                     }
                                 }
 
-                                blocks.push(RenderBlock::User { text: text.clone() });
-                                busy = true;
-                                busy_started = Some(Instant::now());
-                                activity = ActivityState {
-                                    phase: "Menyiapkan konteks…".to_string(),
-                                    round: 1,
-                                    max_rounds: 25,
-                                    ..Default::default()
-                                };
-                                let tx = bg_tx.clone();
-                                let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                                active_cancel = Some(cancel_tx);
-                                active_task = Some(tokio::spawn(async move {
-                                    let tx_confirm = tx.clone();
-                                    let mut confirm = |q: String| {
-                                        let txc = tx_confirm.clone();
-                                        Box::pin(async move {
-                                            let (rtx, rrx) = oneshot::channel();
-                                            if txc
-                                                .send(BgMessage::ConfirmRequest {
-                                                    question: q,
-                                                    reply: rtx,
-                                                })
-                                                .is_err()
-                                            {
-                                                return false;
-                                            }
-                                            rrx.await.unwrap_or(false)
-                                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
-                                    };
-                                    let tx_ev = tx.clone();
-                                    let mut on_ev = |ev: TurnEvent| {
-                                        let _ = tx_ev.send(BgMessage::TurnEv(ev));
-                                    };
-                                    let (error, cancelled) = {
-                                        let turn_fut = run_turn(
-                                            &mut sess,
-                                            &text,
-                                            stream,
-                                            true,
-                                            &mut confirm,
-                                            &mut on_ev,
-                                        );
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancel_rx => (None, true),
-                                            res = turn_fut => (res.err().map(|e| e.to_string()), false),
-                                        }
-                                    };
-                                    if cancelled {
-                                        rollback_failed_turn(&mut sess.messages);
-                                        if let Some(cp) = sess.checkpoints.as_mut() {
-                                            cp.commit_turn();
-                                        }
-                                    }
-                                    let _ = tx.send(BgMessage::TurnDone {
-                                        session: sess,
-                                        error,
-                                        cancelled,
-                                    });
-                                }));
+                                launch_agent_turn(
+                                    sess,
+                                    text,
+                                    stream,
+                                    &bg_tx,
+                                    &mut blocks,
+                                    &mut busy,
+                                    &mut busy_started,
+                                    &mut activity,
+                                    &mut active_cancel,
+                                    &mut active_task,
+                                );
                             }
                             KeyCode::Char(ch)
                                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                                     && !key.modifiers.contains(KeyModifiers::ALT) =>
                             {
-                                insert_char_at(&mut input, &mut cursor, ch);
+                                selection = None;
+                                let mut run = String::from(ch);
+                                while ev_idx < batch.len() {
+                                    if let Event::Key(next_k) = batch[ev_idx] {
+                                        if next_k.kind == KeyEventKind::Press
+                                            && !next_k.modifiers.contains(KeyModifiers::CONTROL)
+                                            && !next_k.modifiers.contains(KeyModifiers::ALT)
+                                        {
+                                            if let KeyCode::Char(c2) = next_k.code {
+                                                run.push(c2);
+                                                ev_idx += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                let post_burst = matches!(batch.get(ev_idx), Some(Event::Paste(_)))
+                                    || has_following_key_input(&batch, ev_idx);
+                                let long_paste_burst = run.len() > 24 || post_burst;
+                                insert_str_at(&mut input, &mut cursor, &run);
                                 history_pos = None;
                                 slash_index = 0;
-                                slash_dismissed = false;
+                                slash_dismissed = long_paste_burst;
                                 at_index = 0;
-                                at_dismissed = false;
+                                at_dismissed = long_paste_burst;
                             }
                             _ => {}
                         }
                     }
                     _ => {}
+                    }
                 }
             }
         }
@@ -1494,17 +2104,30 @@ fn apply_picker_selection(
     }
 }
 
-/// Ekstrak token `@query` yang sedang diketik tepat sebelum posisi `cursor` (char index).
+/// Ekstrak token `@query` tepat sebelum `cursor` secara O(panjang kata) tanpa mengalokasi `Vec<char>`.
 fn extract_at_query(input: &str, cursor: usize) -> Option<(usize, usize, String)> {
-    let chars: Vec<char> = input.chars().collect();
-    let cur = cursor.min(chars.len());
-    let mut start = cur;
-    while start > 0 && !chars[start - 1].is_whitespace() {
-        start -= 1;
+    let total_chars = if input.is_ascii() {
+        input.len()
+    } else {
+        input.chars().count()
+    };
+    let cur = cursor.min(total_chars);
+    let cur_byte = char_to_byte_idx(input, cur);
+    let prefix = &input[..cur_byte];
+
+    let mut word_start_byte = 0usize;
+    let mut chars_in_word = 0usize;
+    for (b_idx, ch) in prefix.char_indices().rev() {
+        if ch.is_whitespace() {
+            word_start_byte = b_idx + ch.len_utf8();
+            break;
+        }
+        chars_in_word += 1;
     }
-    if start < cur && chars[start] == '@' {
-        let q: String = chars[start + 1..cur].iter().collect();
-        return Some((start, cur, q));
+    let word = &prefix[word_start_byte..];
+    if let Some(q) = word.strip_prefix('@') {
+        let start_char = cur.saturating_sub(chars_in_word);
+        return Some((start_char, cur, q.to_string()));
     }
     None
 }
@@ -1534,6 +2157,9 @@ fn filter_workspace_files(files: &[String], query: &str) -> Vec<String> {
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    if s.is_ascii() {
+        return char_idx.min(s.len());
+    }
     s.char_indices()
         .nth(char_idx)
         .map(|(b, _)| b)
@@ -1549,7 +2175,11 @@ fn insert_char_at(s: &mut String, cursor: &mut usize, ch: char) {
 fn insert_str_at(s: &mut String, cursor: &mut usize, text: &str) {
     let byte_idx = char_to_byte_idx(s, *cursor);
     s.insert_str(byte_idx, text);
-    *cursor += text.chars().count();
+    *cursor += if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
 }
 
 fn replace_char_range(s: &mut String, start_char: usize, end_char: usize, replacement: &str) {
@@ -1658,4 +2288,166 @@ fn trim_tail_chars(s: &mut String, max_chars: usize) {
             s.drain(..byte_idx);
         }
     }
+}
+
+fn toggle_mouse_capture(mouse_capture: &mut bool) {
+    *mouse_capture = !*mouse_capture;
+    if *mouse_capture {
+        let _ = execute!(io::stdout(), EnableMouseCapture);
+    } else {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
+fn copy_selection_text(text: &str) -> bool {
+    if copy_to_clipboard(text).is_ok() {
+        return true;
+    }
+    let osc = encode_osc52_copy(text);
+    let mut out = io::stdout();
+    out.write_all(osc.as_bytes()).is_ok() && out.flush().is_ok()
+}
+
+fn screen_to_text_pos(
+    vp: ChatViewport,
+    rows: &[HistoryRow],
+    col: u16,
+    row: u16,
+    clamp_to_rect: bool,
+) -> Option<TextPos> {
+    if rows.is_empty() || vp.rect.width == 0 || vp.rect.height == 0 {
+        return None;
+    }
+    let inside_x = col >= vp.rect.x && col < vp.rect.x + vp.rect.width;
+    let inside_y = row >= vp.rect.y && row < vp.rect.y + vp.rect.height;
+    if !clamp_to_rect && (!inside_x || !inside_y) {
+        return None;
+    }
+    let cx = col.clamp(vp.rect.x, vp.rect.x + vp.rect.width - 1);
+    let cy = row.clamp(vp.rect.y, vp.rect.y + vp.rect.height - 1);
+    let rel_y = (cy - vp.rect.y) as usize;
+    let doc_row = (vp.scroll_y + rel_y).min(rows.len() - 1);
+    let rel_x = (cx - vp.rect.x) as usize;
+    let max_col = rows[doc_row].cells.len().saturating_sub(1);
+    Some(TextPos {
+        row: doc_row,
+        col: rel_x.min(max_col),
+    })
+}
+
+fn drain_queued_events(first: Event, events: &mut EventStream) -> Vec<Event> {
+    let mut batch = Vec::with_capacity(8);
+    push_coalesced_event(&mut batch, first);
+    for _ in 0..16_384 {
+        match events.next().now_or_never() {
+            Some(Some(Ok(ev))) => push_coalesced_event(&mut batch, ev),
+            _ => break,
+        }
+    }
+    batch
+}
+
+fn event_may_change_ui(ev: &Event, drag_selecting: bool) -> bool {
+    match ev {
+        Event::Mouse(me) => {
+            matches!(
+                me.kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::Up(MouseButton::Left)
+            ) || (drag_selecting && matches!(me.kind, MouseEventKind::Drag(MouseButton::Left)))
+        }
+        Event::Key(k) => k.kind == KeyEventKind::Press,
+        Event::Paste(_) | Event::Resize(_, _) => true,
+        _ => false,
+    }
+}
+
+fn push_coalesced_event(batch: &mut Vec<Event>, ev: Event) {
+    if let (Some(Event::Paste(prev)), Event::Paste(ref next)) = (batch.last_mut(), &ev) {
+        prev.push_str(next);
+        return;
+    }
+    batch.push(ev);
+}
+
+fn has_following_key_input(batch: &[Event], idx: usize) -> bool {
+    batch.get(idx + 1..).unwrap_or(&[]).iter().any(|ev| match ev {
+        Event::Paste(_) => true,
+        Event::Key(k) if k.kind == KeyEventKind::Press => matches!(
+            k.code,
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab
+        ),
+        _ => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_agent_turn(
+    mut sess: Box<AgentSession>,
+    text: String,
+    stream: bool,
+    bg_tx: &mpsc::UnboundedSender<BgMessage>,
+    blocks: &mut Vec<RenderBlock>,
+    busy: &mut bool,
+    busy_started: &mut Option<Instant>,
+    activity: &mut ActivityState,
+    active_cancel: &mut Option<oneshot::Sender<()>>,
+    active_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    blocks.push(RenderBlock::User { text: text.clone() });
+    *busy = true;
+    *busy_started = Some(Instant::now());
+    let kept_subs = std::mem::take(&mut activity.subagents);
+    *activity = ActivityState {
+        phase: "Menyiapkan konteks…".to_string(),
+        subagents: kept_subs,
+        ..Default::default()
+    };
+
+    let tx = bg_tx.clone();
+    let tx_confirm = tx.clone();
+    let tx_ev = tx.clone();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    *active_cancel = Some(cancel_tx);
+    *active_task = Some(tokio::spawn(async move {
+        let mut confirm = |q: String| {
+            let txc = tx_confirm.clone();
+            Box::pin(async move {
+                let (rtx, rrx) = oneshot::channel();
+                if txc
+                    .send(BgMessage::ConfirmRequest {
+                        question: q,
+                        reply: rtx,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                rrx.await.unwrap_or(false)
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        };
+        let mut on_ev = |ev: TurnEvent| {
+            let _ = tx_ev.send(BgMessage::TurnEv(ev));
+        };
+        let (error, cancelled) = tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                rollback_failed_turn(&mut sess.messages);
+                (None, true)
+            }
+            res = run_turn(&mut sess, &text, stream, true, &mut confirm, &mut on_ev) => {
+                match res {
+                    Ok(_) => (None, false),
+                    Err(e) => (Some(e.to_string()), false),
+                }
+            }
+        };
+        let _ = tx.send(BgMessage::TurnDone {
+            session: sess,
+            error,
+            cancelled,
+        });
+    }));
 }

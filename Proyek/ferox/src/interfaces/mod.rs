@@ -9,6 +9,34 @@ use crate::application::agent_session::AgentSession;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Normalisasi teks tempelan dari clipboard/terminal agar `\r\n`/`\r` menjadi `\n`,
+/// karakter cetak serta `\n`/`\t` dipertahankan utuh, dan kontrol tak-tercetak/NUL dibersihkan.
+pub fn normalize_pasted_text(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    unified
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
+/// Encode teks ke sequence OSC 52 agar terminal/SSH tetap bisa menyalin clipboard meski tanpa utilitas OS.
+pub fn encode_osc52_copy(text: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[(n >> 18) & 0x3f] as char);
+        b64.push(TABLE[(n >> 12) & 0x3f] as char);
+        b64.push(if chunk.len() > 1 { TABLE[(n >> 6) & 0x3f] as char } else { '=' });
+        b64.push(if chunk.len() > 2 { TABLE[n & 0x3f] as char } else { '=' });
+    }
+    format!("\x1b]52;c;{b64}\x07")
+}
+
 /// Salin teks ke clipboard OS (macOS `pbcopy`, Windows `clip`, Linux `wl-copy`/`xclip`/`xsel`).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
@@ -42,6 +70,35 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         }
     }
     Err("tidak menemukan utilitas clipboard (pbcopy/wl-copy/xclip)".to_string())
+}
+
+/// Baca teks dari clipboard OS untuk fallback `Ctrl+V` / `Alt+V` di terminal yang tidak mengirim bracketed paste.
+pub fn paste_from_clipboard() -> Result<String, String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[("powershell", &["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"])]
+    } else {
+        &[
+            ("wl-paste", &["-n"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    Err("tidak dapat membaca clipboard OS (pbpaste/wl-paste/xclip)".to_string())
 }
 
 /// Ringkasan sesi yang dicetak saat keluar (`/q`, `/quit`, `/exit`, `Ctrl+C`, `Ctrl+D`)

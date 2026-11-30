@@ -182,6 +182,10 @@ pub fn builtin_tool_defs() -> Vec<Value> {
                         "skill": {
                             "type": "string",
                             "description": "Optional skill name to auto-activate in the subagent (e.g. 'codebase-scout', 'frontend-ui', 'database-sql', 'security-audit', 'debugging')"
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "Optional: set true to launch this subagent asynchronously in the background so the user can monitor its live logs (Ctrl+O) and keep sending prompts immediately while it runs"
                         }
                     },
                     "required": ["role", "task"]

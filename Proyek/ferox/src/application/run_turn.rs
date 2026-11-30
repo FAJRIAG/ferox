@@ -8,11 +8,11 @@ use crate::application::tool_registry::{
     execute_read_only_tool, execute_tool, is_read_only_tool, ToolAdapters,
 };
 use crate::domain::conversation::message::{
-    count_user_turns, parse_tool_arguments, rollback_failed_turn, summarize_tool_args, ChatMessage,
-    ToolCall,
+    count_user_turns, is_tool_error_output, parse_tool_arguments, rollback_failed_turn,
+    summarize_tool_args, ChatMessage, ToolCall,
 };
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
-use crate::domain::ports::{ConfirmFn, EventCallback, TurnEvent};
+use crate::domain::ports::{BackgroundSubagentRequest, ConfirmFn, EventCallback, TurnEvent};
 use anyhow::Result;
 use futures_util::future::join_all;
 use std::time::Instant;
@@ -21,6 +21,48 @@ use std::time::Instant;
 pub const MAX_TOOL_ROUNDS: usize = 0;
 const MAX_IDENTICAL_ERROR_STREAK: usize = 4;
 const MAX_TOOL_RESULT_CHARS: usize = 40_000;
+
+fn try_spawn_background_subagent(
+    args: &serde_json::Value,
+    session: &AgentSession,
+) -> Option<Result<String, String>> {
+    if args.get("background").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let spawner = session.bg_subagent_spawner.as_ref()?;
+    let role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("explorer")
+        .to_string();
+    let task = args
+        .get("task")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if task.trim().is_empty() {
+        return Some(Ok("ERROR: `task` subagent kosong".to_string()));
+    }
+    let skill = args
+        .get("skill")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req = BackgroundSubagentRequest {
+        role: role.clone(),
+        task,
+        skill,
+        cwd: session.cwd.clone(),
+        sandbox: session.sandbox,
+    };
+    Some(match spawner.spawn(req) {
+        Ok(id) => Ok(format!(
+            "✓ Subagent #{id} [{role}] berjalan di background. User tetap bisa mengirim prompt baru dan memantau progres live via Ctrl+O atau `/subagents`; hasilnya akan masuk otomatis saat selesai."
+        )),
+        Err(e) => Ok(format!("ERROR: gagal menjalankan background subagent: {e}")),
+    })
+}
 
 fn is_parallel_safe_call(call: &ToolCall) -> bool {
     if is_read_only_tool(&call.function.name) {
@@ -105,8 +147,21 @@ async fn run_turn_inner(
         let round_no = round + 1;
         round = round_no;
 
-        // Auto-compact di tengah giliran panjang (mis. ronde ke-40+) bila konteks mendekati batas model
+        // Auto-compact & steering prompt pengguna di sela giliran panjang
         if round_no > 1 {
+            let steered: Vec<String> = session
+                .steer_queue
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for q in steered {
+                let trimmed = q.trim();
+                if !trimmed.is_empty() {
+                    session.messages.push(ChatMessage::user(trimmed));
+                    on_event(TurnEvent::SteeredUserMessage(trimmed.to_string()));
+                }
+            }
+
             let (_, _, mid_pct) = context_pressure(&session.messages, &session.client.model());
             if mid_pct >= session.auto_compact_pct && session.messages.len() > 24 {
                 on_event(TurnEvent::Status(format!(
@@ -212,18 +267,25 @@ async fn run_turn_inner(
                 )
             };
             on_event(TurnEvent::Status(status_msg));
-            let prepared: Vec<(String, String, serde_json::Value, String)> = valid_calls
+            let mut sub_seq = 0usize;
+            let prepared: Vec<(String, String, serde_json::Value, String, usize)> = valid_calls
                 .iter()
                 .map(|call| {
                     let name = call.function.name.clone();
                     let args = parse_tool_arguments(&call.function.arguments);
                     let summary = summarize_tool_args(&name, &args);
+                    let sub_id = if name == "subagent" {
+                        sub_seq += 1;
+                        sub_seq
+                    } else {
+                        0
+                    };
                     on_event(TurnEvent::ToolStart {
                         name: name.clone(),
                         summary: summary.clone(),
                         round: round_no,
                     });
-                    (call.id.clone(), name, args, summary)
+                    (call.id.clone(), name, args, summary, sub_id)
                 })
                 .collect();
 
@@ -236,23 +298,102 @@ async fn run_turn_inner(
             };
             let adapters_ref = &adapters;
             let cwd = &session.cwd;
+            let sandbox = session.sandbox;
             let client_ref = session.client.as_ref();
             let ctx_ref = session.ports.project_context.as_ref();
-            let futs = prepared.iter().map(|(_, name, args, _)| async move {
-                let t0 = Instant::now();
-                let (res, sub_usage) = if name == "subagent" {
-                    run_readonly_subagent(args, cwd, client_ref, ctx_ref, adapters_ref).await
-                } else {
-                    (
-                        execute_read_only_tool(name, args, cwd, false, adapters_ref).await,
-                        UsageRecord::default(),
-                    )
-                };
-                (res, sub_usage, t0.elapsed().as_millis() as u64)
+            let bg_spawner = session.bg_subagent_spawner.as_deref();
+            let ev_mutex = std::sync::Mutex::new(&mut *on_event);
+            let futs = prepared.iter().map(|(_, name, args, _, sub_id)| {
+                let ev_ref = &ev_mutex;
+                let sub_id = *sub_id;
+                async move {
+                    let t0 = Instant::now();
+                    let (res, sub_usage) = if name == "subagent" {
+                        if args.get("background").and_then(|v| v.as_bool()) == Some(true) {
+                            if let Some(spawner) = bg_spawner {
+                                let role = args
+                                    .get("role")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("explorer")
+                                    .to_string();
+                                let task = args
+                                    .get("task")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let skill = args
+                                    .get("skill")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let out = if task.trim().is_empty() {
+                                    Ok("ERROR: `task` subagent kosong".to_string())
+                                } else {
+                                    match spawner.spawn(BackgroundSubagentRequest {
+                                        role: role.clone(),
+                                        task,
+                                        skill,
+                                        cwd: cwd.to_path_buf(),
+                                        sandbox,
+                                    }) {
+                                        Ok(id) => Ok(format!(
+                                            "✓ Subagent #{id} [{role}] berjalan di background — progres live dapat dipantau via Ctrl+O atau `/subagents`."
+                                        )),
+                                        Err(e) => Ok(format!("ERROR: {e}")),
+                                    }
+                                };
+                                return (out, UsageRecord::default(), t0.elapsed().as_millis() as u64);
+                            }
+                        }
+                        let role_lbl = args
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("explorer")
+                            .to_string();
+                        let task_lbl: String = args
+                            .get("task")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(44)
+                            .collect();
+                        let sub_cb = |s_round: usize, status: &str, detail: Option<&str>, done: bool, error: bool| {
+                            if let Ok(mut cb) = ev_ref.lock() {
+                                cb(TurnEvent::SubagentProgress {
+                                    id: sub_id,
+                                    role: role_lbl.clone(),
+                                    task: task_lbl.clone(),
+                                    round: s_round,
+                                    status: status.to_string(),
+                                    detail: detail.map(|s| s.to_string()),
+                                    done,
+                                    error,
+                                });
+                            }
+                        };
+                        run_readonly_subagent(
+                            args,
+                            cwd,
+                            client_ref,
+                            ctx_ref,
+                            adapters_ref,
+                            Some(&sub_cb),
+                        )
+                        .await
+                    } else {
+                        (
+                            execute_read_only_tool(name, args, cwd, false, adapters_ref).await,
+                            UsageRecord::default(),
+                        )
+                    };
+                    (res, sub_usage, t0.elapsed().as_millis() as u64)
+                }
             });
             let results = join_all(futs).await;
 
-            for ((call_id, name, _, summary), (res, sub_usage, duration_ms)) in
+            for ((call_id, name, _, summary, _), (res, sub_usage, duration_ms)) in
                 prepared.into_iter().zip(results)
             {
                 if sub_usage.total_tokens > 0 {
@@ -261,7 +402,7 @@ async fn run_turn_inner(
                 }
                 let (result_str, error) = match res {
                     Ok(s) => {
-                        let is_err = s.starts_with("ERROR:");
+                        let is_err = is_tool_error_output(&s);
                         (s, is_err)
                     }
                     Err(e) => (format!("ERROR: {e}"), true),
@@ -291,7 +432,11 @@ async fn run_turn_inner(
                 });
 
                 let t0 = Instant::now();
-                let (res, sub_usage) = {
+                let (res, sub_usage) = if let Some(bg_res) =
+                    (name == "subagent").then(|| try_spawn_background_subagent(&args, session)).flatten()
+                {
+                    (bg_res, UsageRecord::default())
+                } else {
                     let adapters = ToolAdapters {
                         fs: session.ports.fs_tools.as_ref(),
                         shell: session.ports.shell.as_ref(),
@@ -306,13 +451,43 @@ async fn run_turn_inner(
                         }
                     };
                     let tool_name_for_out = name.clone();
+                    let ev_mutex = std::sync::Mutex::new(&mut *on_event);
                     let mut out_cb = |chunk: String| {
-                        on_event(TurnEvent::ToolOutput {
-                            name: tool_name_for_out.clone(),
-                            chunk,
-                        });
+                        if let Ok(mut cb) = ev_mutex.lock() {
+                            cb(TurnEvent::ToolOutput {
+                                name: tool_name_for_out.clone(),
+                                chunk,
+                            });
+                        }
                     };
                     if name == "subagent" {
+                        let role_lbl = args
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("worker")
+                            .to_string();
+                        let task_lbl: String = args
+                            .get("task")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(44)
+                            .collect();
+                        let sub_cb = |s_round: usize, status: &str, detail: Option<&str>, done: bool, error: bool| {
+                            if let Ok(mut cb) = ev_mutex.lock() {
+                                cb(TurnEvent::SubagentProgress {
+                                    id: 1,
+                                    role: role_lbl.clone(),
+                                    task: task_lbl.clone(),
+                                    round: s_round,
+                                    status: status.to_string(),
+                                    detail: detail.map(|s| s.to_string()),
+                                    done,
+                                    error,
+                                });
+                            }
+                        };
                         run_worker_subagent(
                             &args,
                             &session.cwd,
@@ -324,6 +499,7 @@ async fn run_turn_inner(
                             confirm,
                             Some(&mut before_write),
                             Some(&mut out_cb),
+                            Some(&sub_cb),
                         )
                         .await
                     } else {
@@ -354,7 +530,7 @@ async fn run_turn_inner(
                 let duration_ms = t0.elapsed().as_millis() as u64;
                 let (result_str, error) = match res {
                     Ok(s) => {
-                        let is_err = s.starts_with("ERROR:");
+                        let is_err = is_tool_error_output(&s);
                         (s, is_err)
                     }
                     Err(e) => (format!("ERROR: {e}"), true),

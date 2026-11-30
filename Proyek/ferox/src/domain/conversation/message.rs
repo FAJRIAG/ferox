@@ -109,11 +109,29 @@ pub fn parse_tool_arguments(raw: &str) -> Value {
     }
 }
 
+/// Deteksi seragam apakah output tool menandakan kegagalan (`ERROR:` atau `exit <kode != 0>` dari `run_bash`).
+pub fn is_tool_error_output(text: &str) -> bool {
+    let t = text.trim_start();
+    if t.starts_with("ERROR:") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("exit ") {
+        let code = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("");
+        if !code.is_empty() && code != "0" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ringkas argumen utama sebuah tool call untuk log/UI.
 pub fn summarize_tool_args(name: &str, args: &Value) -> String {
     let pick = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match name {
-        "run_bash" => pick("command"),
+        "run_bash" => pick("command").split_whitespace().collect::<Vec<_>>().join(" "),
         "write_file" | "edit_file" => pick("path"),
         "skill" => pick("name"),
         "subagent" => {
@@ -178,7 +196,7 @@ pub fn messages_to_blocks(messages: &[ChatMessage]) -> Vec<RenderBlock> {
                     .unwrap_or_else(|| ("tool".to_string(), Value::Object(Default::default())));
                 let text = m.content.clone().unwrap_or_default();
                 let summary = summarize_tool_args(&name, &args);
-                let error = text.starts_with("ERROR:");
+                let error = is_tool_error_output(&text);
                 blocks.push(RenderBlock::Tool {
                     name,
                     summary,

@@ -142,7 +142,9 @@ pub async fn compact_messages(
     let summary_prompt = vec![
         ChatMessage::system(
             "You summarize coding agent conversations concisely so work can continue seamlessly. \
-             Preserve: key goals, decisions, modified file paths, errors found, and pending tasks. \
+             Preserve strictly: explicit user constraints, negative rules (\"do not\" / \"jangan\"), \
+             requested stack/libraries, preferred response language, key goals, decisions, \
+             modified file paths, errors found, and pending tasks. \
              Use terse bullet points. Never invent details.",
         ),
         ChatMessage::user(format!(

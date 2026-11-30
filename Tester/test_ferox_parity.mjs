@@ -267,13 +267,14 @@ rl.on('line', (line) => {
     assert.match(ptyEscPlain, /Dihentikan\s+\(Esc\)|Proses\s+dihentikan/, 'TUI harus menampilkan notifikasi penghentian Esc');
     assert.match(ptyEscPlain, /echo\(\d+\):\s+lanjut-setelah-esc/, 'Setelah Esc, sesi tetap utuh dan bisa lanjut chat');
 
-    // 7d. Real PTY TUI maturity features: @file popup, bracketed paste multi-baris, & picker interaktif /resume
+    // 7d. Real PTY TUI maturity features: @file popup, bracketed paste multi-baris, copy-paste paragraf panjang, & /mouse toggle
     writeFileSync(path.join(proj, 'README_TEST.md'), 'hello workspace\n');
+    const longLinePaste = 'paragraf sangat panjang sekali ' + 'uji-tempel-utuh-'.repeat(6) + 'akhir-terbaca';
     const ptyMature = await runChild(
       'bash',
       [
         '-c',
-        `{ sleep 0.35; printf "@README"; sleep 0.3; printf "\\t"; sleep 0.25; printf "\\x1b[200~baris-satu\\nbaris-dua\\x1b[201~"; sleep 0.3; printf "\\r"; sleep 0.5; printf "/resume\\r"; sleep 0.35; printf "\\033"; sleep 0.2; printf "/q\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 110 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+        `{ sleep 0.35; printf "@README"; sleep 0.3; printf "\\t"; sleep 0.25; printf "\\x1b[200~baris-satu\\nbaris-dua\\x1b[201~"; sleep 0.3; printf "\\r"; sleep 0.5; printf "\\x1b[200~${longLinePaste}\\x1b[201~"; sleep 0.3; printf "\\r"; sleep 0.5; printf "/mouse\\r"; sleep 0.3; printf "/subagents\\r"; sleep 0.25; printf "\\033"; sleep 0.2; printf "/resume\\r"; sleep 0.35; printf "\\033"; sleep 0.2; printf "/q\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 110 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
       ],
       { cwd: proj, env },
     );
@@ -282,6 +283,9 @@ rl.on('line', (line) => {
     assert.match(ptyMaturePlain, /@\s*File\s+Workspace/, 'Popup @file autocomplete harus muncul saat mengetik @');
     assert.match(ptyMaturePlain, /2\s+baris/, 'Bracketed paste multi-baris harus membuka input multi-baris tanpa submit prematur');
     assert.match(ptyMaturePlain, /@README_TEST\.md/, 'Tab pada popup @file harus menyisipkan path file ke prompt');
+    assert.match(ptyMaturePlain, /akhir-terbaca/, 'Paste teks panjang 1 baris wajib tetap terbaca sampai akhir tanpa terpotong');
+    assert.match(ptyMaturePlain, /Mode\s+Seleksi\s+Terminal/, 'Perintah /mouse harus mengaktifkan mode seleksi terminal');
+    assert.match(ptyMaturePlain, /Pantauan\s+Subagent\s+Live/, 'Perintah /subagents harus membuka overlay pantauan live subagent');
     assert.match(ptyMaturePlain, /Lanjutkan\s+Sesi/, 'Perintah /resume di TUI harus membuka picker sesi interaktif');
 
     // 8. Uji Setup Wizard (`--setup` dengan custom URL + live /models) → auto-load tanpa flag → `--reset` hapus total

@@ -1242,11 +1242,19 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     );
     let mut saw_sub_parallel = false;
     let mut saw_worker_stream = false;
+    let mut seen_sub_progress: Vec<(usize, String, bool)> = Vec::new();
+    let mut seen_sub_details: Vec<String> = Vec::new();
     let mut sub_final = String::new();
     let mut sub_ev = |ev: TurnEvent| match ev {
         TurnEvent::Status(s) if s.contains("paralel") => saw_sub_parallel = true,
         TurnEvent::ToolOutput { name, chunk } if name == "subagent" && chunk.contains("write_file") => {
             saw_worker_stream = true;
+        }
+        TurnEvent::SubagentProgress { id, role, status, detail, done, .. } => {
+            seen_sub_progress.push((id, format!("{role}:{status}"), done));
+            if let Some(d) = detail {
+                seen_sub_details.push(d);
+            }
         }
         TurnEvent::AssistantMessage { content: Some(t), has_tool_calls: false, .. } => sub_final = t,
         _ => {}
@@ -1257,6 +1265,22 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     assert!(sub_out.converged);
     assert!(saw_sub_parallel, "explorer + reviewer harus berjalan paralel");
     assert!(saw_worker_stream, "worker subagent harus men-stream progres tool-nya");
+    assert!(
+        seen_sub_progress.iter().any(|(id, st, _)| *id == 1 && st.contains("explorer:⚙ read_file")),
+        "progres live subagent #1 explorer harus terpancar: {seen_sub_progress:?}"
+    );
+    assert!(
+        seen_sub_progress.iter().any(|(id, st, done)| *id == 2 && st.starts_with("reviewer:") && *done),
+        "progres selesai subagent #2 reviewer harus terpancar: {seen_sub_progress:?}"
+    );
+    assert!(
+        seen_sub_progress.iter().any(|(_, st, _)| st.contains("worker:⚙ write_file")),
+        "progres live tool worker subagent harus terpancar: {seen_sub_progress:?}"
+    );
+    assert!(
+        seen_sub_details.iter().any(|d| d.contains("read_file") || d.contains("write_file")),
+        "detail log langkah subagent harus terpancar: {seen_sub_details:?}"
+    );
     assert!(sub_final.contains("explorer menemukan kode auth"));
     assert!(sub_final.contains("reviewer: aman, 0 bug kritis"));
     assert!(sub_final.contains("worker membuat sub_out.txt"));
@@ -1271,6 +1295,386 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     let undo_sub = sub_session.undo(None);
     assert!(undo_sub.ok);
     assert!(!sub_dir.join("sub_out.txt").exists(), "undo harus menghapus file buatan worker subagent");
+
+    // 12. Copy-paste normalization, input soft-wrapping, seleksi kata/drag transcript, & rule adherence
+    use ferox::interfaces::{encode_osc52_copy, normalize_pasted_text};
+    use ferox::interfaces::tui::ui::{
+        build_history_rows, expand_word_at, extract_selected_text, wrap_input_visual_lines,
+        ActivityState, DashboardMeta, TextPos, TextSelection, UiSnapshot,
+    };
+    use ferox::infrastructure::skills::project_context::FileProjectContext;
+    use ferox::domain::ports::ProjectContextPort;
+    use ferox::domain::conversation::message::RenderBlock;
+
+    // 12a. Normalisasi paste menjaga multi-baris, tab, Unicode, & menghapus NUL/CR berlebih
+    assert_eq!(
+        normalize_pasted_text("baris1\r\n\tbaris2\rbaris3\0"),
+        "baris1\n\tbaris2\nbaris3"
+    );
+    assert!(encode_osc52_copy("halo").starts_with("\x1b]52;c;"));
+
+    // 12b. Soft-wrapping kotak input menampilkan seluruh paragraf panjang tanpa terpotong tepi kanan
+    let long_paste = "kata satu dua tiga empat lima enam tujuh delapan sembilan sepuluh sebelas dua belas tiga belas empat belas";
+    let wrapped = wrap_input_visual_lines(long_paste, long_paste.chars().count(), 32);
+    assert!(wrapped.rows.len() >= 3, "teks paste panjang harus ter-wrap menjadi >= 3 baris, dapat {}", wrapped.rows.len());
+    let joined_display: String = wrapped.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(joined_display.contains("empat belas"), "bagian akhir teks paste wajib tetap terbaca: {joined_display}");
+    assert_eq!(wrapped.cur_row, wrapped.rows.len() - 1);
+
+    // 12c. Seleksi kata (double-click) & drag lintas baris di TUI menyalin teks bersih tanpa simbol gutter `┃`
+    let blocks = vec![
+        RenderBlock::User {
+            text: "tolong cek fungsi hitung_pajak".into(),
+        },
+        RenderBlock::Assistant {
+            text: "Fungsi hitung_pajak menghitung total bersih setelah potongan standar pada modul keuangan utama.".into(),
+        },
+    ];
+    let dummy_meta = DashboardMeta::default();
+    let dummy_act = ActivityState::default();
+    let snap = UiSnapshot {
+        version: "0.2.7",
+        host: "localhost",
+        cwd: ".",
+        model: "gpt-test",
+        mode: "auto",
+        sandbox: false,
+        footer_usage: "0 tok",
+        meta: &dummy_meta,
+        blocks: &blocks,
+        busy: false,
+        spinner_tick: 0,
+        elapsed_ms: 0,
+        activity: &dummy_act,
+        confirm_question: None,
+        list_picker: None,
+        slash_popup: None,
+        file_popup: None,
+        input: "",
+        cursor: 0,
+        scroll_from_bottom: 0,
+        update_available: None,
+        selection: None,
+        mouse_capture: true,
+        status_toast: None,
+        queued_prompts: &[],
+        subagent_monitor: None,
+    };
+    let h_rows = build_history_rows(&snap, 44);
+    assert!(h_rows.len() >= 5);
+    let asst_row = h_rows
+        .iter()
+        .position(|r| r.cells.iter().map(|(c, _)| *c).collect::<String>().contains("hitung_pajak"))
+        .unwrap();
+    let asst_row = h_rows
+        .iter()
+        .enumerate()
+        .skip(asst_row + 1)
+        .find(|(_, r)| r.cells.iter().map(|(c, _)| *c).collect::<String>().contains("hitung_pajak"))
+        .map(|(idx, _)| idx)
+        .unwrap();
+    let line_str: String = h_rows[asst_row].cells.iter().map(|(c, _)| *c).collect();
+    let word_col = line_str.find("hitung_pajak").unwrap() + 3;
+    let word_sel = expand_word_at(&h_rows, TextPos { row: asst_row, col: word_col });
+    assert_eq!(extract_selected_text(&h_rows, word_sel), "hitung_pajak");
+
+    // Drag lintas 2 baris soft-wrapped mulai dari col 0 (melewati gutter ` ┃ `): gutter terkelupas bersih
+    let multi_sel = TextSelection {
+        anchor: TextPos { row: asst_row, col: 0 },
+        focus: TextPos {
+            row: (asst_row + 1).min(h_rows.len() - 1),
+            col: h_rows[(asst_row + 1).min(h_rows.len() - 1)].cells.len().saturating_sub(1),
+        },
+    };
+    let copied_multi = extract_selected_text(&h_rows, multi_sel);
+    assert!(!copied_multi.contains('┃'), "simbol dekoratif gutter tidak boleh ikut tersalin: {copied_multi}");
+    assert!(copied_multi.contains("hitung_pajak"), "teks tersalin harus utuh: {copied_multi}");
+
+    // 12d. System prompt tegas + `.ferox/rules.md` dimuat bersama `AGENTS.md`
+    let ctx_dir = tmp.join("ctx_rules");
+    fs::create_dir_all(ctx_dir.join(".ferox")).unwrap();
+    fs::write(ctx_dir.join("AGENTS.md"), "Gunakan Bahasa Indonesia.").unwrap();
+    fs::write(ctx_dir.join(".ferox/rules.md"), "Jangan pernah ubah file config.").unwrap();
+    let combined_ctx = FileProjectContext.load_context(&ctx_dir);
+    assert!(combined_ctx.contains("Bahasa Indonesia"));
+    assert!(combined_ctx.contains("Jangan pernah ubah file config"));
+    assert!(ferox::application::build_system_prompt::BASE_SYSTEM.contains("Follow every explicit user instruction"));
+
+    // 12e. Kartu tool sempit tetap menjaga rail `  │ ` & mendeteksi `exit 128` sebagai error (`✗`)
+    use ferox::domain::conversation::message::{is_tool_error_output, summarize_tool_args};
+    assert!(is_tool_error_output("exit 128\nfatal: not a git repository"));
+    assert!(!is_tool_error_output("exit 0\nselesai"));
+    let cmd_summary = summarize_tool_args(
+        "run_bash",
+        &json!({ "command": "git status\nwc -l 2>&1 | head -n 5" }),
+    );
+    assert!(!cmd_summary.contains('\n'), "ringkasan run_bash harus satu baris rapi");
+
+    let tool_blocks = vec![RenderBlock::Tool {
+        name: "run_bash".into(),
+        summary: "git ls-files | xargs wc -l 2>&1 | head -n 20".into(),
+        result: "exit 128\nfatal: not a git repository".into(),
+        error: true,
+        duration_ms: Some(42),
+    }];
+    let tool_snap = UiSnapshot {
+        blocks: &tool_blocks,
+        ..snap
+    };
+    let narrow_rows = build_history_rows(&tool_snap, 26);
+    let rendered_tool: Vec<String> = narrow_rows
+        .iter()
+        .map(|r| r.cells.iter().map(|(c, _)| *c).collect())
+        .collect();
+    assert!(
+        rendered_tool.iter().any(|l| l.starts_with("  ╭─ ✗ run_bash")),
+        "header error harus pakai ikon silang merah `✗`: {rendered_tool:?}"
+    );
+    assert!(
+        rendered_tool.iter().any(|l| l.starts_with("  │   ") && l.contains("2>&1")),
+        "lanjutan header sempit harus tetap berada di dalam rail `  │   ` (tidak bocor ke kolom 0): {rendered_tool:?}"
+    );
+    let hdr_row = rendered_tool.iter().position(|l| l.starts_with("  ╭─")).unwrap();
+    let hdr_end = rendered_tool.iter().position(|l| l.starts_with("  ╰─")).unwrap();
+    let full_card_copy = extract_selected_text(
+        &narrow_rows,
+        TextSelection {
+            anchor: TextPos { row: hdr_row, col: 0 },
+            focus: TextPos { row: hdr_end, col: 25 },
+        },
+    );
+    assert!(
+        !full_card_copy.contains('│') && full_card_copy.contains("2>&1 | head"),
+        "salinan drag lintas continuation tool harus bersih dari `│`: {full_card_copy}"
+    );
+
+    // 12f. Paste raksasa (~50 KB / 1.000 baris) di-wrap cepat tanpa lag (`wrap_input_visual_lines`)
+    let huge_paste = "let sample_line_value = calculate_metrics_fast(input_row, config);\n".repeat(750);
+    let t_wrap0 = std::time::Instant::now();
+    let huge_wrapped = wrap_input_visual_lines(&huge_paste, huge_paste.len(), 96);
+    let wrap_ms = t_wrap0.elapsed().as_millis();
+    assert!(huge_wrapped.rows.len() >= 750);
+    assert!(
+        wrap_ms < 250,
+        "wrapping paste ~50KB harus instan (<250ms debug), butuh {wrap_ms}ms"
+    );
+
+    // 12g. Live steering (`steer_queue`), BackgroundSubagentSpawner (`background: true`), & SubagentMonitor UI
+    use ferox::domain::ports::{BackgroundSubagentRequest, BackgroundSubagentSpawner};
+    use ferox::interfaces::tui::ui::{render_ui, SubagentMonitorState, SubagentStatus};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    struct MockBgSpawner(Mutex<Vec<BackgroundSubagentRequest>>);
+    impl BackgroundSubagentSpawner for MockBgSpawner {
+        fn spawn(&self, req: BackgroundSubagentRequest) -> std::result::Result<usize, String> {
+            self.0.lock().unwrap().push(req);
+            Ok(101)
+        }
+    }
+
+    struct SteerAndBgLlm;
+    #[async_trait]
+    impl LlmPort for SteerAndBgLlm {
+        fn base_url(&self) -> &str { "memory://steer-bg" }
+        fn model(&self) -> String { "mock-steer".into() }
+        fn set_model(&self, _: String) {}
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: Option<&[Value]>,
+            _: bool,
+            _: Option<EventCallback<'_>>,
+        ) -> Result<(ChatMessage, UsageRecord)> {
+            let u = UsageRecord {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                estimated: false,
+            };
+            let tool_cnt = messages.iter().filter(|m| m.role == "tool").count();
+            if tool_cnt == 0 {
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![
+                            ToolCall {
+                                id: "bg1".into(),
+                                call_type: "function".into(),
+                                function: ToolFunction {
+                                    name: "subagent".into(),
+                                    arguments: "{\"role\":\"explorer\",\"task\":\"scan bg project\",\"background\":true}".into(),
+                                },
+                            },
+                            ToolCall {
+                                id: "rf1".into(),
+                                call_type: "function".into(),
+                                function: ToolFunction {
+                                    name: "read_file".into(),
+                                    arguments: "{\"path\":\"steer.txt\"}".into(),
+                                },
+                            },
+                        ]),
+                    ),
+                    u,
+                ));
+            }
+            let saw_steered = messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.contains("bisa lbih dari 3 ?"));
+            let reply = if saw_steered {
+                "selesai + menjawab: bisa lbih dari 3 !"
+            } else {
+                "steer tidak masuk"
+            };
+            Ok((ChatMessage::assistant(Some(reply.into()), None), u))
+        }
+        async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> { Ok(vec![]) }
+    }
+
+    let bg_ws = tmp.join("bg_steer_ws");
+    fs::create_dir_all(&bg_ws).unwrap();
+    fs::write(bg_ws.join("steer.txt"), "ok").unwrap();
+    let spawner = Arc::new(MockBgSpawner(Mutex::new(Vec::new())));
+    let mut bg_session = AgentSession::new(
+        Arc::new(SteerAndBgLlm),
+        bg_ws.clone(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(ferox::infrastructure::skills::file_skill_repo::FileSkillRepo),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StdFsTools),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
+        },
+        None,
+        None,
+    );
+    bg_session.bg_subagent_spawner = Some(spawner.clone());
+    // Simulasikan prompt yang dikirim user saat round 1 masih sibuk
+    bg_session
+        .steer_queue
+        .lock()
+        .unwrap()
+        .push_back("bisa lbih dari 3 ?".to_string());
+
+    let mut steered_seen: Vec<String> = Vec::new();
+    let mut final_steer_reply = String::new();
+    let mut steer_ev = |ev: TurnEvent| match ev {
+        TurnEvent::SteeredUserMessage(t) => steered_seen.push(t),
+        TurnEvent::AssistantMessage { content: Some(c), has_tool_calls: false, .. } => {
+            final_steer_reply = c;
+        }
+        _ => {}
+    };
+    let steer_out = run_turn(&mut bg_session, "cek dulu", false, false, &mut yes_confirm, &mut steer_ev)
+        .await
+        .unwrap();
+    assert!(steer_out.converged);
+    assert_eq!(steered_seen, vec!["bisa lbih dari 3 ?".to_string()]);
+    assert!(
+        final_steer_reply.contains("bisa lbih dari 3 !"),
+        "prompt susulan saat sibuk harus masuk ke LLM di ronde 2: {final_steer_reply}"
+    );
+    let spawned = spawner.0.lock().unwrap();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0].role, "explorer");
+    assert_eq!(spawned[0].task, "scan bg project");
+    drop(spawned);
+
+    // Render ActivityPanel + Antrean Prompt + Overlay Monitor Subagent (`Ctrl+O`) ke TestBackend
+    let sub_act = ActivityState {
+        phase: "Agen bekerja…".into(),
+        round: 4,
+        max_rounds: 0,
+        reasoning: String::new(),
+        tool_output: String::new(),
+        live_text: String::new(),
+        subagents: vec![SubagentStatus {
+            id: 101,
+            role: "explorer".into(),
+            task: "Map the Laravel project".into(),
+            round: 14,
+            status: "✍ menulis temuan akhir…".into(),
+            logs: vec![
+                "⚙ list_files app".into(),
+                "💭 menganalisis controller routes".into(),
+                "✍ menulis temuan akhir…".into(),
+            ],
+            done: false,
+            error: false,
+        }],
+    };
+    let q_list = vec!["bisa lbih dari 3 ?".to_string()];
+    let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    let live_snap = UiSnapshot {
+        version: "0.2.7",
+        host: "localhost",
+        cwd: ".",
+        model: "gpt-test",
+        mode: "auto",
+        sandbox: false,
+        footer_usage: "0 tok",
+        meta: &dummy_meta,
+        blocks: &blocks,
+        busy: true,
+        spinner_tick: 0,
+        elapsed_ms: 1500,
+        activity: &sub_act,
+        confirm_question: None,
+        list_picker: None,
+        slash_popup: None,
+        file_popup: None,
+        input: "",
+        cursor: 0,
+        scroll_from_bottom: 0,
+        update_available: None,
+        selection: None,
+        mouse_capture: true,
+        status_toast: None,
+        queued_prompts: &q_list,
+        subagent_monitor: None,
+    };
+    term.draw(|f| render_ui(f, &live_snap)).unwrap();
+    let live_buf = term.backend().buffer().clone();
+    let live_screen: String = (0..live_buf.area.height)
+        .map(|y| {
+            (0..live_buf.area.width)
+                .map(|x| live_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(live_screen.contains("BG#1"), "tag background subagent harus terlihat:\n{live_screen}");
+    assert!(live_screen.contains("list_files app"), "log langkah terbaru harus tampil:\n{live_screen}");
+    assert!(live_screen.contains("Antrean (1)"), "bar antrean prompt harus tampil saat sibuk:\n{live_screen}");
+
+    let mon_state = SubagentMonitorState {
+        selected_idx: 0,
+        scroll_from_bottom: 0,
+    };
+    let mon_snap = UiSnapshot {
+        subagent_monitor: Some(&mon_state),
+        ..live_snap
+    };
+    term.draw(|f| render_ui(f, &mon_snap)).unwrap();
+    let mon_buf = term.backend().buffer().clone();
+    let mon_screen: String = (0..mon_buf.area.height)
+        .map(|y| {
+            (0..mon_buf.area.width)
+                .map(|x| mon_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(mon_screen.contains("Pantauan Subagent Live"));
+    assert!(mon_screen.contains("menganalisis controller routes"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

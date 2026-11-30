@@ -67,6 +67,24 @@ pub async fn run_headless(
         TurnEvent::ToolStart { name, summary, .. } => {
             eprintln!("\x1b[2m  ⚙ {name} {summary}\x1b[0m");
         }
+        TurnEvent::SubagentProgress {
+            id,
+            role,
+            round,
+            status,
+            done,
+            error,
+            ..
+        } => {
+            let color = if done && error {
+                "\x1b[31m"
+            } else if done {
+                "\x1b[32m"
+            } else {
+                "\x1b[36m"
+            };
+            eprintln!("{color}  ↳ [subagent #{id} · {role} r{round}] {status}\x1b[0m");
+        }
         TurnEvent::ToolResult {
             name,
             error,

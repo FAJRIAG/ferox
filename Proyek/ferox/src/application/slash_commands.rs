@@ -33,7 +33,9 @@ pub enum SlashAction {
         results: Vec<RemoteSkillEntry>,
         output: String,
     },
+    SubagentsPrompt,
     Copy { text: String },
+    ToggleMouseCapture,
     ResetAll,
     SandboxChanged { output: String },
     Cleared { output: String },
@@ -71,6 +73,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Lihat skill, cari & install dari skills.sh",
         category: "Tools",
         takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/subagents",
+        args: "",
+        description: "Pantau log live semua subagent aktif/selesai (Ctrl+O)",
+        category: "Tools",
+        takes_arg: false,
     },
     SlashCommandSpec {
         name: "/mcp",
@@ -146,6 +155,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/copy",
         args: "",
         description: "Salin jawaban asisten terakhir ke clipboard",
+        category: "Umum",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/mouse",
+        args: "",
+        description: "Toggle seleksi teks terminal native vs scroll mouse (Alt+M)",
         category: "Umum",
         takes_arg: false,
     },
@@ -226,6 +242,7 @@ pub fn format_help(surface: Surface) -> String {
         "/help             tampilkan bantuan ini",
         "/model [f|id]     daftar/pilih/ganti model",
         "/skills [find|add|rm] daftar skill / cari & install dari skills.sh",
+        "/subagents        pantau log live semua subagent aktif/selesai (Ctrl+O)",
         "/mcp [reload]     status server MCP & daftar tool eksternal",
         "/sandbox [on|off] status/toggle sandbox run_bash",
         "/sessions         daftar sesi tersimpan",
@@ -236,6 +253,7 @@ pub fn format_help(surface: Surface) -> String {
         "/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan",
         "/diff [staged]    lihat git status & diff perubahan workspace",
         "/copy             salin jawaban asisten terakhir ke clipboard",
+        "/mouse            toggle seleksi terminal native vs scroll mouse (Alt+M)",
         "/cd [path]        lihat atau pindah direktori workspace aktif",
         "/config           tampilkan preferensi & aturan izin tersimpan",
         "/clear            reset riwayat percakapan (mulai sesi baru)",
@@ -248,6 +266,9 @@ pub fn format_help(surface: Surface) -> String {
             let mut lines: Vec<String> = common.iter().map(|s| s.to_string()).collect();
             lines.push("@<file>           autocomplete & sisipkan path file".to_string());
             lines.push("shift+enter       baris baru (multi-line input & paste)".to_string());
+            lines.push("drag mouse / alt+m blok kata-kata untuk auto-copy / mode seleksi terminal".to_string());
+            lines.push("ctrl+o / ctrl+v   pantau log subagent live / tempel clipboard OS".to_string());
+            lines.push("enter saat sibuk  antre & sisipkan prompt baru sambil agent berjalan".to_string());
             lines.push("↑ / ↓             riwayat prompt sebelumnya".to_string());
             lines.push("shift+tab         ganti mode auto/confirm".to_string());
             lines.push("pgup/pgdn / wheel scroll riwayat percakapan".to_string());
@@ -284,6 +305,26 @@ pub async fn dispatch_slash_command(
         return SlashAction::Message {
             output: format_help(surface),
             tone: Tone::Info,
+        };
+    }
+
+    if text == "/subagents" {
+        return match surface {
+            Surface::Tui => SlashAction::SubagentsPrompt,
+            Surface::Repl => SlashAction::Message {
+                output: "Gunakan Ctrl+O atau `/subagents` di mode TUI interaktif untuk membuka panel monitor log subagent.".to_string(),
+                tone: Tone::Info,
+            },
+        };
+    }
+
+    if text == "/mouse" {
+        return match surface {
+            Surface::Tui => SlashAction::ToggleMouseCapture,
+            Surface::Repl => SlashAction::Message {
+                output: "/mouse hanya berlaku di TUI interaktif (di REPL seleksi terminal sudah aktif secara default)".to_string(),
+                tone: Tone::Info,
+            },
         };
     }
 

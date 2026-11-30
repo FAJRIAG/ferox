@@ -248,6 +248,9 @@ pub async fn run_repl(
                 println!("{output}");
                 continue;
             }
+            SlashAction::ToggleMouseCapture | SlashAction::SubagentsPrompt => {
+                continue;
+            }
             SlashAction::Cleared { output } => {
                 println!("{DIM}{output}{RESET}");
                 continue;
@@ -347,6 +350,25 @@ pub async fn run_repl(
                     tool_ended_nl = chunk.ends_with('\n');
                 }
             }
+            TurnEvent::SubagentProgress {
+                id,
+                role,
+                round,
+                status,
+                done,
+                error,
+                ..
+            } => {
+                let (col, icon) = if done && error {
+                    (RED, "✗")
+                } else if done {
+                    (GREEN, "✓")
+                } else {
+                    (CYAN, "↳")
+                };
+                println!("{col}  {icon} [subagent #{id} · {role} r{round}] {status}{RESET}");
+                tool_ended_nl = true;
+            }
             TurnEvent::ToolResult {
                 name,
                 result,
@@ -374,6 +396,9 @@ pub async fn run_repl(
                 println!(
                     "{YELLOW}⏸ Mencapai batas {max} langkah tool dalam 1 giliran — ketik 'lanjutkan' untuk meneruskan.{RESET}"
                 );
+            }
+            TurnEvent::SteeredUserMessage(text) => {
+                println!("\n❯ {text}");
             }
             TurnEvent::Usage(_) => {}
         };

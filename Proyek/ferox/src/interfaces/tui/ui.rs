@@ -32,6 +32,24 @@ const TEXT_SOFT: Color = Color::Rgb(196, 206, 222);
 const SURFACE_SELECT: Color = Color::Rgb(30, 50, 74);
 const SURFACE_CODE: Color = Color::Rgb(22, 30, 44);
 
+#[derive(Debug, Clone)]
+pub struct SubagentStatus {
+    pub id: usize,
+    pub role: String,
+    pub task: String,
+    pub round: usize,
+    pub status: String,
+    pub logs: Vec<String>,
+    pub done: bool,
+    pub error: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubagentMonitorState {
+    pub selected_idx: usize,
+    pub scroll_from_bottom: u16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActivityState {
     pub phase: String,
@@ -40,6 +58,7 @@ pub struct ActivityState {
     pub reasoning: String,
     pub tool_output: String,
     pub live_text: String,
+    pub subagents: Vec<SubagentStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,44 +176,162 @@ pub struct UiSnapshot<'a> {
     pub cursor: usize,
     pub scroll_from_bottom: u16,
     pub update_available: Option<&'a str>,
+    pub selection: Option<TextSelection>,
+    pub mouse_capture: bool,
+    pub status_toast: Option<&'a str>,
+    pub queued_prompts: &'a [String],
+    pub subagent_monitor: Option<&'a SubagentMonitorState>,
 }
 
-pub fn short_model(m: &str) -> &str {
-    m.rsplit('/').next().unwrap_or(m)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub row: usize,
+    pub col: usize,
 }
 
-pub fn format_duration(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", ms as f64 / 1000.0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: TextPos,
+    pub focus: TextPos,
+}
+
+impl TextSelection {
+    pub fn normalized(self) -> (TextPos, TextPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.focus
     }
 }
 
-pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
-    let area = frame.area();
+#[derive(Debug, Clone)]
+pub struct HistoryRow {
+    pub cells: Vec<(char, Style)>,
+    pub gutter_cols: usize,
+    pub soft_wrapped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChatViewport {
+    pub rect: Rect,
+    pub scroll_y: usize,
+    pub total_rows: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct HistoryCache {
+    pub sig: u64,
+    pub width: u16,
+    pub rows: Vec<HistoryRow>,
+}
+
+fn compute_history_sig(state: &UiSnapshot<'_>) -> u64 {
+    let mut h: u64 = (state.blocks.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= u64::from(state.busy);
+    h = h.rotate_left(7) ^ (state.activity.live_text.len() as u64);
+    for byte in state.activity.live_text.as_bytes().iter().rev().take(16) {
+        h = h.wrapping_mul(1_099_511_628_211) ^ u64::from(*byte);
+    }
+    for b in state.blocks {
+        match b {
+            RenderBlock::User { text } => {
+                h = h.wrapping_mul(1_099_511_628_211) ^ (text.len() as u64).wrapping_add(1);
+            }
+            RenderBlock::Assistant { text } => {
+                h = h.wrapping_mul(1_099_511_628_211) ^ (text.len() as u64).wrapping_add(2);
+            }
+            RenderBlock::Tool {
+                name,
+                summary,
+                result,
+                error,
+                ..
+            } => {
+                h = h.wrapping_mul(1_099_511_628_211)
+                    ^ ((name.len() + summary.len() + result.len()) as u64)
+                    ^ u64::from(*error);
+            }
+        }
+    }
+    h
+}
+
+const INPUT_MAX_VISIBLE_ROWS: usize = 8;
+
+fn input_text_width(area_width: u16) -> usize {
+    // Border kiri+kanan (2) + Padding::horizontal(1) (2) + prefix `"❯ "` (2) + sel kursor akhir (1)
+    area_width.saturating_sub(7).max(1) as usize
+}
+
+fn has_active_subagents(state: &UiSnapshot<'_>) -> bool {
+    state.activity.subagents.iter().any(|s| !s.done)
+}
+
+fn format_subagent_tag(id: usize) -> String {
+    if id >= 100 {
+        format!("BG#{}", id - 100)
+    } else {
+        format!("#{id}")
+    }
+}
+
+fn activity_inner_rows(state: &UiSnapshot<'_>) -> usize {
+    let mut rows = 0usize;
+    if !state.activity.subagents.is_empty() {
+        let sub_cnt = state.activity.subagents.len().min(4);
+        rows += sub_cnt;
+        let focus_sub = state
+            .activity
+            .subagents
+            .iter()
+            .rev()
+            .find(|s| !s.done && !s.logs.is_empty())
+            .or_else(|| state.activity.subagents.iter().rev().find(|s| !s.logs.is_empty()));
+        if let Some(sub) = focus_sub {
+            rows += sub.logs.len().min(3);
+        }
+    }
+    if !state.activity.reasoning.trim().is_empty() && state.activity.live_text.is_empty() {
+        rows += state.activity.reasoning.trim().lines().count().min(4);
+    }
+    if !state.activity.tool_output.trim().is_empty() {
+        rows += state.activity.tool_output.trim_end().lines().count().min(4);
+    }
+    rows.max(1)
+}
+
+fn layout_sections_with_input(
+    area: Rect,
+    state: &UiSnapshot<'_>,
+) -> Option<([Rect; 5], WrappedInput)> {
     if area.width < 8 || area.height < 6 {
-        return;
+        return None;
     }
 
     let top_h: u16 = if area.height >= 12 { 2 } else { 0 };
-
-    // Tinggi dinamis kotak input multi-baris (1..=6 baris teks + 2 border + 1 footer)
-    let input_line_count = state.input.split('\n').count().clamp(1, 6) as u16;
+    let wrapped = if state.input.is_empty() {
+        WrappedInput {
+            rows: Vec::new(),
+            cur_row: 0,
+        }
+    } else {
+        wrap_input_visual_lines(state.input, state.cursor, input_text_width(area.width))
+    };
+    let input_line_count = wrapped.rows.len().clamp(1, INPUT_MAX_VISIBLE_ROWS) as u16;
+    let queue_h: u16 = u16::from(!state.queued_prompts.is_empty());
     let input_box_h = input_line_count + 2;
-    let input_h = (input_box_h + 1).min(area.height.saturating_sub(top_h + 3).max(4));
+    let input_h = (input_box_h + 1 + queue_h).min(area.height.saturating_sub(top_h + 3).max(4));
 
-    let activity_h: u16 = if state.busy {
-        let mut h = 3u16;
-        if !state.activity.reasoning.trim().is_empty() && state.activity.live_text.is_empty() {
-            let lines = state.activity.reasoning.trim().lines().count().min(5) as u16;
-            h += lines + 1;
-        }
-        if !state.activity.tool_output.trim().is_empty() {
-            let lines = state.activity.tool_output.trim_end().lines().count().min(6) as u16;
-            h += lines + 1;
-        }
-        h.min(12)
+    let show_activity = state.busy || has_active_subagents(state);
+    let activity_h: u16 = if show_activity {
+        ((activity_inner_rows(state) as u16) + 2)
+            .min(13)
+            .min(area.height.saturating_sub(top_h + input_h + 3))
     } else {
         0
     };
@@ -226,22 +363,50 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
             Constraint::Length(input_h),
         ])
         .split(area);
+    Some(([chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]], wrapped))
+}
 
-    if top_h > 0 {
+pub fn short_model(m: &str) -> &str {
+    m.rsplit('/').next().unwrap_or(m)
+}
+
+pub fn format_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
+    let mut tmp = HistoryCache::default();
+    let _ = render_ui_cached(frame, state, &mut tmp);
+}
+
+pub fn render_ui_cached(
+    frame: &mut Frame<'_>,
+    state: &UiSnapshot<'_>,
+    cache: &mut HistoryCache,
+) -> Option<ChatViewport> {
+    let area = frame.area();
+    let (chunks, wrapped) = layout_sections_with_input(area, state)?;
+
+    if chunks[0].height > 0 {
         render_top_bar(frame, chunks[0], state);
     }
 
-    if state.blocks.is_empty() && !state.busy {
+    let captured = if state.blocks.is_empty() && !state.busy {
         render_welcome(frame, chunks[1], state);
+        None
     } else {
-        render_history(frame, chunks[1], state);
-    }
+        render_history(frame, chunks[1], state, cache)
+    };
 
-    if state.busy && activity_h > 0 {
+    if (state.busy || has_active_subagents(state)) && chunks[2].height >= 3 {
         render_activity(frame, chunks[2], state);
     }
 
-    if popup_h >= 3 {
+    if chunks[3].height >= 3 {
         if let Some(ref popup) = state.slash_popup {
             render_slash_popup(frame, chunks[3], popup);
         } else if let Some(ref fpop) = state.file_popup {
@@ -249,14 +414,18 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &UiSnapshot<'_>) {
         }
     }
 
-    render_input_and_footer(frame, chunks[4], state);
+    render_input_and_footer(frame, chunks[4], state, &wrapped);
 
-    // Overlay modal (ConfirmDialog atau Unified ListPicker)
+    // Overlay modal (ConfirmDialog, Unified ListPicker, atau Subagent Monitor)
     if let Some(question) = state.confirm_question {
         render_confirm_overlay(frame, area, question);
     } else if let Some(picker) = state.list_picker {
         render_list_picker_overlay(frame, area, picker);
+    } else if let Some(monitor) = state.subagent_monitor {
+        render_subagent_monitor_overlay(frame, area, state, monitor);
     }
+
+    captured
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
@@ -281,6 +450,18 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
     ]);
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if let Some(toast) = state.status_toast {
+        right_spans.push(Span::styled(
+            format!("[{toast}] "),
+            Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !state.mouse_capture {
+        right_spans.push(Span::styled(
+            "[SELECT] ",
+            Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(ver) = state.update_available {
         right_spans.push(Span::styled(
             format!("[⬆ v{ver} · /update] "),
@@ -600,16 +781,34 @@ fn kv_line(key: &str, val: &str, val_color: Color) -> Line<'static> {
     ])
 }
 
-fn render_history(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::raw(""));
+struct LogicalLine {
+    gutter: usize,
+    cont_prefix: Vec<(char, Style)>,
+    line: Line<'static>,
+}
+
+fn rail_cells(text: &str, style: Style) -> Vec<(char, Style)> {
+    text.chars().map(|ch| (ch, style)).collect()
+}
+
+fn build_history_logical_lines(state: &UiSnapshot<'_>) -> Vec<LogicalLine> {
+    let mut lines: Vec<LogicalLine> = Vec::new();
+    lines.push(LogicalLine {
+        gutter: 0,
+        cont_prefix: Vec::new(),
+        line: Line::raw(""),
+    });
+
+    let user_cont = rail_cells(" ┃   ", Style::default().fg(ACCENT_BLUE));
+    let tool_hdr_cont = rail_cells("  │   ", Style::default().fg(BORDER_MUTED));
+    let tool_body_cont = rail_cells("  │ ", Style::default().fg(BORDER_MUTED));
 
     for block in state.blocks {
         match block {
             RenderBlock::User { text } => {
-                for (i, l) in text.lines().enumerate() {
-                    if i == 0 {
-                        lines.push(Line::from(vec![
+                for (i, l) in text.split('\n').enumerate() {
+                    let line = if i == 0 {
+                        Line::from(vec![
                             Span::styled(" ┃ ", Style::default().fg(ACCENT_BLUE)),
                             Span::styled(
                                 "❯ ",
@@ -619,20 +818,33 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                                 l.to_string(),
                                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                             ),
-                        ]));
+                        ])
                     } else {
-                        lines.push(Line::from(vec![
+                        Line::from(vec![
                             Span::styled(" ┃ ", Style::default().fg(ACCENT_BLUE)),
                             Span::raw("  "),
                             Span::styled(l.to_string(), Style::default().fg(Color::White)),
-                        ]));
-                    }
+                        ])
+                    };
+                    lines.push(LogicalLine {
+                        gutter: 5,
+                        cont_prefix: user_cont.clone(),
+                        line,
+                    });
                 }
-                lines.push(Line::raw(""));
+                lines.push(LogicalLine {
+                    gutter: 0,
+                    cont_prefix: Vec::new(),
+                    line: Line::raw(""),
+                });
             }
             RenderBlock::Assistant { text } => {
                 push_markdown_lines(&mut lines, text, false);
-                lines.push(Line::raw(""));
+                lines.push(LogicalLine {
+                    gutter: 0,
+                    cont_prefix: Vec::new(),
+                    line: Line::raw(""),
+                });
             }
             RenderBlock::Tool {
                 name,
@@ -649,15 +861,19 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                 let dur = duration_ms
                     .map(|ms| format!(" ({})", format_duration(ms)))
                     .unwrap_or_default();
-                lines.push(Line::from(vec![
-                    Span::styled("  ╭─ ", Style::default().fg(BORDER_MUTED)),
-                    Span::styled(
-                        format!("{icon} {name}"),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {summary}"), Style::default().fg(TEXT_SOFT)),
-                    Span::styled(dur, Style::default().fg(TEXT_MUTED)),
-                ]));
+                lines.push(LogicalLine {
+                    gutter: 5,
+                    cont_prefix: tool_hdr_cont.clone(),
+                    line: Line::from(vec![
+                        Span::styled("  ╭─ ", Style::default().fg(BORDER_MUTED)),
+                        Span::styled(
+                            format!("{icon} {name}"),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!(" {summary}"), Style::default().fg(TEXT_SOFT)),
+                        Span::styled(dur, Style::default().fg(TEXT_MUTED)),
+                    ]),
+                });
                 for l in result.lines().take(10) {
                     let line_color = if l.starts_with('+') && !l.starts_with("+++") {
                         ACCENT_GREEN
@@ -668,63 +884,317 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
                     } else {
                         TEXT_MUTED
                     };
-                    lines.push(Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(BORDER_MUTED)),
-                        Span::styled(l.to_string(), Style::default().fg(line_color)),
-                    ]));
+                    lines.push(LogicalLine {
+                        gutter: 4,
+                        cont_prefix: tool_body_cont.clone(),
+                        line: Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(BORDER_MUTED)),
+                            Span::styled(l.to_string(), Style::default().fg(line_color)),
+                        ]),
+                    });
                 }
                 let total_result_lines = result.lines().count();
                 if total_result_lines > 10 {
-                    lines.push(Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(BORDER_MUTED)),
-                        Span::styled(
-                            format!("… (+{} baris lagi)", total_result_lines - 10),
-                            Style::default().fg(TEXT_MUTED).add_modifier(Modifier::ITALIC),
-                        ),
-                    ]));
+                    lines.push(LogicalLine {
+                        gutter: 4,
+                        cont_prefix: tool_body_cont.clone(),
+                        line: Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(BORDER_MUTED)),
+                            Span::styled(
+                                format!("… (+{} baris lagi)", total_result_lines - 10),
+                                Style::default().fg(TEXT_MUTED).add_modifier(Modifier::ITALIC),
+                            ),
+                        ]),
+                    });
                 }
-                lines.push(Line::styled("  ╰─", Style::default().fg(BORDER_MUTED)));
-                lines.push(Line::raw(""));
+                lines.push(LogicalLine {
+                    gutter: 4,
+                    cont_prefix: Vec::new(),
+                    line: Line::styled("  ╰─", Style::default().fg(BORDER_MUTED)),
+                });
+                lines.push(LogicalLine {
+                    gutter: 0,
+                    cont_prefix: Vec::new(),
+                    line: Line::raw(""),
+                });
             }
         }
     }
 
     if state.busy && !state.activity.live_text.is_empty() {
         push_markdown_lines(&mut lines, &state.activity.live_text, true);
-        lines.push(Line::raw(""));
+        lines.push(LogicalLine {
+            gutter: 0,
+            cont_prefix: Vec::new(),
+            line: Line::raw(""),
+        });
     }
 
-    let width = area.width.max(1) as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(width)
-            }
-        })
-        .sum();
-    let view_h = area.height as usize;
-    let max_scroll = total_visual_lines.saturating_sub(view_h) as u16;
-    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom);
-
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, area);
+    lines
 }
 
-fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_cursor: bool) {
+fn wrap_logical_line_cells(item: &LogicalLine, width: usize, out: &mut Vec<HistoryRow>) {
+    let w = width.max(1);
+    let mut cells: Vec<(char, Style)> = Vec::new();
+    for span in &item.line.spans {
+        let base_style = item.line.style.patch(span.style);
+        for ch in span.content.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\t' {
+                for _ in 0..4 {
+                    cells.push((' ', base_style));
+                }
+            } else {
+                cells.push((ch, base_style));
+            }
+        }
+    }
+
+    if cells.is_empty() {
+        out.push(HistoryRow {
+            cells,
+            gutter_cols: item.gutter,
+            soft_wrapped: false,
+        });
+        return;
+    }
+
+    // Jika lebar pane cukup, setiap baris lanjutan tetap memakai rail vertikal kiri
+    let use_cont_prefix = !item.cont_prefix.is_empty() && item.cont_prefix.len() * 2 < w;
+    let mut idx = 0usize;
+    let mut first = true;
+    while idx < cells.len() {
+        let prefix: &[(char, Style)] = if !first && use_cont_prefix {
+            &item.cont_prefix
+        } else {
+            &[]
+        };
+        let avail = w.saturating_sub(prefix.len()).max(1);
+        let remaining = cells.len() - idx;
+        let cut = if remaining <= avail {
+            cells.len()
+        } else {
+            let hard_end = idx + avail;
+            let min_break = idx + (avail / 3).max(1);
+            let mut chosen = hard_end;
+            for j in (min_break..=hard_end.saturating_sub(1)).rev() {
+                if cells[j].0 == ' ' {
+                    chosen = j + 1;
+                    break;
+                }
+            }
+            chosen
+        };
+        let mut row_cells = Vec::with_capacity(prefix.len() + (cut - idx));
+        row_cells.extend_from_slice(prefix);
+        row_cells.extend_from_slice(&cells[idx..cut]);
+        out.push(HistoryRow {
+            cells: row_cells,
+            gutter_cols: if first { item.gutter } else { prefix.len() },
+            soft_wrapped: !first,
+        });
+        idx = cut;
+        first = false;
+    }
+}
+
+pub fn build_history_rows(state: &UiSnapshot<'_>, width: usize) -> Vec<HistoryRow> {
+    let logical = build_history_logical_lines(state);
+    let mut out = Vec::with_capacity(logical.len());
+    for item in &logical {
+        wrap_logical_line_cells(item, width, &mut out);
+    }
+    out
+}
+
+pub fn chat_viewport(area: Rect, state: &UiSnapshot<'_>) -> Option<(ChatViewport, Vec<HistoryRow>)> {
+    if state.blocks.is_empty() && !state.busy {
+        return None;
+    }
+    let (chunks, _) = layout_sections_with_input(area, state)?;
+    let chat_rect = chunks[1];
+    if chat_rect.width == 0 || chat_rect.height == 0 {
+        return None;
+    }
+    let rows = build_history_rows(state, chat_rect.width as usize);
+    let view_h = chat_rect.height as usize;
+    let total_rows = rows.len();
+    let max_scroll = total_rows.saturating_sub(view_h);
+    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize);
+    Some((
+        ChatViewport {
+            rect: chat_rect,
+            scroll_y,
+            total_rows,
+        },
+        rows,
+    ))
+}
+
+pub fn expand_word_at(rows: &[HistoryRow], pos: TextPos) -> TextSelection {
+    let Some(row) = rows.get(pos.row) else {
+        return TextSelection { anchor: pos, focus: pos };
+    };
+    if row.cells.is_empty() {
+        return TextSelection { anchor: pos, focus: pos };
+    }
+    let col = pos.col.min(row.cells.len() - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if !is_word(row.cells[col].0) {
+        let p = TextPos { row: pos.row, col };
+        return TextSelection { anchor: p, focus: p };
+    }
+    let mut left = col;
+    while left > row.gutter_cols.min(col) && is_word(row.cells[left - 1].0) {
+        left -= 1;
+    }
+    let mut right = col;
+    while right + 1 < row.cells.len() && is_word(row.cells[right + 1].0) {
+        right += 1;
+    }
+    TextSelection {
+        anchor: TextPos { row: pos.row, col: left },
+        focus: TextPos { row: pos.row, col: right },
+    }
+}
+
+pub fn extract_selected_text(rows: &[HistoryRow], sel: TextSelection) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let (start, end) = sel.normalized();
+    let r_start = start.row.min(rows.len() - 1);
+    let r_end = end.row.min(rows.len() - 1);
+    let mut out = String::new();
+
+    for r in r_start..=r_end {
+        let row = &rows[r];
+        if r > r_start && !row.soft_wrapped {
+            out.push('\n');
+        }
+        let raw_c0 = if r == r_start { start.col } else { 0 }.min(row.cells.len());
+        let raw_c1 = if r == r_end {
+            end.col.saturating_add(1).min(row.cells.len())
+        } else {
+            row.cells.len()
+        };
+        let skip_gutter_only = raw_c1 <= row.gutter_cols && (r > r_start || r < r_end);
+        let c0 = if raw_c0 < row.gutter_cols && raw_c1 > row.gutter_cols {
+            row.gutter_cols
+        } else {
+            raw_c0
+        };
+        if !skip_gutter_only && c0 < raw_c1 {
+            let seg: String = row.cells[c0..raw_c1].iter().map(|(ch, _)| *ch).collect();
+            let next_soft = rows.get(r + 1).is_some_and(|nxt| nxt.soft_wrapped);
+            if raw_c1 == row.cells.len() && (!next_soft || r == r_end) {
+                out.push_str(seg.trim_end());
+            } else {
+                out.push_str(&seg);
+            }
+        }
+    }
+    out
+}
+
+fn row_to_highlighted_line(
+    row: &HistoryRow,
+    doc_row: usize,
+    sel_bounds: Option<(TextPos, TextPos)>,
+) -> Line<'static> {
+    if row.cells.is_empty() {
+        return Line::raw("");
+    }
+    let hl_style = Style::default()
+        .bg(Color::Rgb(54, 96, 158))
+        .fg(Color::White);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_style = row.cells[0].1;
+    let cell_style = |col: usize, base: Style| -> Style {
+        let Some((s, e)) = sel_bounds else {
+            return base;
+        };
+        let pos = TextPos { row: doc_row, col };
+        if pos >= s && pos <= e {
+            base.patch(hl_style)
+        } else {
+            base
+        }
+    };
+
+    cur_style = cell_style(0, cur_style);
+    let mut buf = String::new();
+    for (col, &(ch, base_style)) in row.cells.iter().enumerate() {
+        let st = cell_style(col, base_style);
+        if col == 0 || st == cur_style {
+            buf.push(ch);
+        } else {
+            spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
+            cur_style = st;
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, cur_style));
+    }
+    Line::from(spans)
+}
+
+fn render_history(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &UiSnapshot<'_>,
+    cache: &mut HistoryCache,
+) -> Option<ChatViewport> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let sig = compute_history_sig(state);
+    if cache.sig != sig || cache.width != area.width {
+        cache.rows = build_history_rows(state, area.width as usize);
+        cache.sig = sig;
+        cache.width = area.width;
+    }
+    let view_h = area.height as usize;
+    let total_rows = cache.rows.len();
+    let max_scroll = total_rows.saturating_sub(view_h);
+    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize);
+    let sel_bounds = state.selection.map(|s| s.normalized());
+
+    let visible: Vec<Line<'static>> = cache
+        .rows
+        .iter()
+        .enumerate()
+        .skip(scroll_y)
+        .take(view_h)
+        .map(|(doc_row, row)| row_to_highlighted_line(row, doc_row, sel_bounds))
+        .collect();
+
+    frame.render_widget(Paragraph::new(visible), area);
+    Some(ChatViewport {
+        rect: area,
+        scroll_y,
+        total_rows,
+    })
+}
+
+fn push_markdown_lines(out: &mut Vec<LogicalLine>, text: &str, streaming_cursor: bool) {
     let raw_lines: Vec<&str> = if text.is_empty() {
         vec![""]
     } else {
-        text.lines().collect()
+        text.split('\n').collect()
     };
     let last_idx = raw_lines.len().saturating_sub(1);
     let mut in_code = false;
     let mut code_lang = String::new();
+
+    let prose_rail = rail_cells(" ┃ ", Style::default().fg(ACCENT_GREEN));
+    let bullet_rail = rail_cells(" ┃   ", Style::default().fg(ACCENT_GREEN));
+    let mut code_rail = rail_cells(" ┃ ", Style::default().fg(ACCENT_GREEN));
+    code_rail.extend(rail_cells("│ ", Style::default().fg(BORDER_MUTED)));
 
     for (i, line) in raw_lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -737,22 +1207,34 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
                 } else {
                     format!("┌─ {code_lang} ────────────────────────")
                 };
-                out.push(Line::from(vec![
-                    Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
-                    Span::styled(header, Style::default().fg(BORDER_MUTED)),
-                ]));
+                out.push(LogicalLine {
+                    gutter: 3,
+                    cont_prefix: prose_rail.clone(),
+                    line: Line::from(vec![
+                        Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
+                        Span::styled(header, Style::default().fg(BORDER_MUTED)),
+                    ]),
+                });
             } else {
                 code_lang.clear();
-                out.push(Line::from(vec![
-                    Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
-                    Span::styled("└───────────────────────────────", Style::default().fg(BORDER_MUTED)),
-                ]));
+                out.push(LogicalLine {
+                    gutter: 3,
+                    cont_prefix: prose_rail.clone(),
+                    line: Line::from(vec![
+                        Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN)),
+                        Span::styled("└───────────────────────────────", Style::default().fg(BORDER_MUTED)),
+                    ]),
+                });
             }
             continue;
         }
 
+        let mut gutter = 3;
+        let mut cont_prefix = prose_rail.clone();
         let mut spans: Vec<Span<'static>> = vec![Span::styled(" ┃ ", Style::default().fg(ACCENT_GREEN))];
         if in_code {
+            gutter = 5;
+            cont_prefix = code_rail.clone();
             spans.push(Span::styled("│ ", Style::default().fg(BORDER_MUTED)));
             spans.extend(highlight_code_line(&code_lang, line));
         } else if let Some(h) = trimmed
@@ -768,6 +1250,8 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
+            gutter = 5;
+            cont_prefix = bullet_rail.clone();
             let indent_len = line.len() - trimmed.len();
             if indent_len > 0 {
                 spans.push(Span::raw(" ".repeat(indent_len)));
@@ -787,7 +1271,11 @@ fn push_markdown_lines(out: &mut Vec<Line<'static>>, text: &str, streaming_curso
         if streaming_cursor && i == last_idx {
             spans.push(Span::styled("▋", Style::default().fg(ACCENT_CYAN)));
         }
-        out.push(Line::from(spans));
+        out.push(LogicalLine {
+            gutter,
+            cont_prefix,
+            line: Line::from(spans),
+        });
     }
 }
 
@@ -1054,12 +1542,17 @@ fn parse_inline_spans(s: &str) -> Vec<Span<'static>> {
 
 fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
     let spin = SPINNER_FRAMES[state.spinner_tick % SPINNER_FRAMES.len()];
-    let phase = if state.activity.phase.is_empty() {
-        "Memproses…"
+    let raw_phase = if state.busy {
+        if state.activity.phase.is_empty() {
+            "Memproses…".to_string()
+        } else {
+            state.activity.phase.clone()
+        }
     } else {
-        &state.activity.phase
+        let active_bg = state.activity.subagents.iter().filter(|s| !s.done).count();
+        format!("Subagent aktif ({active_bg} background)")
     };
-    let round_str = if state.activity.round > 0 {
+    let round_str = if state.busy && state.activity.round > 0 {
         if state.activity.max_rounds == 0 {
             format!(" · ronde {}", state.activity.round)
         } else {
@@ -1068,36 +1561,126 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
     } else {
         String::new()
     };
-    let time_str = if state.elapsed_ms > 0 {
+    let time_str = if state.busy && state.elapsed_ms > 0 {
         format!(" · {}", format_duration(state.elapsed_ms))
     } else {
         String::new()
     };
+    let meta_len = round_str.chars().count() + time_str.chars().count() + 8;
+    let phase = truncate_chars(&raw_phase, (area.width as usize).saturating_sub(meta_len).max(12));
 
     let title = Line::from(vec![
         Span::styled(format!(" {spin} "), Style::default().fg(ACCENT_CYAN)),
         Span::styled(
-            phase.to_string(),
+            phase,
             Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{round_str}{time_str} "), Style::default().fg(TEXT_MUTED)),
     ]);
 
-    let block = Block::default()
+    let bottom_hint = if !state.activity.subagents.is_empty() {
+        " Ctrl+O log subagent · Esc hentikan "
+    } else {
+        " Esc hentikan proses "
+    };
+    let mut block = Block::default()
         .title(title)
-        .title_bottom(
-            Line::styled(" Esc hentikan proses ", Style::default().fg(TEXT_MUTED))
-                .alignment(Alignment::Right),
-        )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT_CYAN))
         .padding(Padding::horizontal(1));
+    if area.width >= 38 {
+        block = block.title_bottom(
+            Line::styled(bottom_hint, Style::default().fg(TEXT_MUTED)).alignment(Alignment::Right),
+        );
+    }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let max_line_w = area.width.saturating_sub(6) as usize;
+
+    if !state.activity.subagents.is_empty() {
+        let total_sub = state.activity.subagents.len();
+        let skip_sub = total_sub.saturating_sub(4);
+        for sub in state.activity.subagents.iter().skip(skip_sub) {
+            let (glyph, glyph_color) = if sub.done && sub.error {
+                ("✗", ACCENT_RED)
+            } else if sub.done {
+                ("✓", ACCENT_GREEN)
+            } else {
+                (spin, ACCENT_CYAN)
+            };
+            let role_color = match sub.role.as_str() {
+                "explorer" => ACCENT_CYAN,
+                "reviewer" => ACCENT_AMBER,
+                _ => ACCENT_PURPLE,
+            };
+            let round_part = if sub.round > 0 {
+                format!(" r{}", sub.round)
+            } else {
+                String::new()
+            };
+            let tag = format_subagent_tag(sub.id);
+            let hdr_prefix = format!("{tag} [{}]{round_part} ", sub.role);
+            let task_clip = truncate_chars(&sub.task, 24);
+            let suffix_len = hdr_prefix.chars().count() + task_clip.chars().count() + 8;
+            let status_clip = truncate_chars(
+                &sub.status,
+                max_line_w.saturating_sub(suffix_len).max(16),
+            );
+            let mut spans = vec![
+                Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
+                Span::styled(
+                    hdr_prefix,
+                    Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("· {status_clip}"),
+                    Style::default().fg(if sub.done && sub.error {
+                        ACCENT_RED
+                    } else if sub.done {
+                        ACCENT_GREEN
+                    } else {
+                        Color::White
+                    }),
+                ),
+            ];
+            if !task_clip.is_empty() {
+                spans.push(Span::styled(
+                    format!(" ({task_clip})"),
+                    Style::default().fg(TEXT_MUTED),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        // Tampilkan 3 langkah log terakhir dari subagent yang sedang aktif agar langsung terbaca!
+        let focus_sub = state
+            .activity
+            .subagents
+            .iter()
+            .rev()
+            .find(|s| !s.done && !s.logs.is_empty())
+            .or_else(|| state.activity.subagents.iter().rev().find(|s| !s.logs.is_empty()));
+        if let Some(sub) = focus_sub {
+            let log_n = sub.logs.len().min(3);
+            let start_l = sub.logs.len() - log_n;
+            let focus_tag = format_subagent_tag(sub.id);
+            for (k, entry) in sub.logs.iter().enumerate().skip(start_l) {
+                let branch = if k + 1 == sub.logs.len() { "└─" } else { "├─" };
+                let entry_clip = truncate_chars(entry, max_line_w.saturating_sub(10).max(16));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {branch} {focus_tag} "),
+                        Style::default().fg(BORDER_MUTED),
+                    ),
+                    Span::styled(entry_clip, Style::default().fg(TEXT_SOFT)),
+                ]));
+            }
+        }
+    }
 
     if !state.activity.reasoning.trim().is_empty() && state.activity.live_text.is_empty() {
-        let tail: Vec<&str> = state.activity.reasoning.trim().lines().rev().take(5).collect();
+        let tail: Vec<&str> = state.activity.reasoning.trim().lines().rev().take(4).collect();
         for (i, l) in tail.into_iter().rev().enumerate() {
             let prefix = if i == 0 { "💭 " } else { "   " };
             lines.push(Line::styled(
@@ -1116,7 +1699,7 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             .trim_end()
             .lines()
             .rev()
-            .take(6)
+            .take(4)
             .collect();
         for l in tail.into_iter().rev() {
             lines.push(Line::from(vec![
@@ -1339,12 +1922,49 @@ fn render_file_popup(frame: &mut Frame<'_>, area: Rect, popup: &FilePopupSnapsho
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
-    let box_h = area.height.saturating_sub(1).max(3);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(box_h), Constraint::Length(1)])
-        .split(area);
+fn render_input_and_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &UiSnapshot<'_>,
+    wrapped: &WrappedInput,
+) {
+    let queue_h: u16 = if !state.queued_prompts.is_empty() && area.height >= 5 {
+        1
+    } else {
+        0
+    };
+    let box_h = area.height.saturating_sub(1 + queue_h).max(3);
+    let rows = if queue_h == 1 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(box_h),
+                Constraint::Length(1),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(box_h), Constraint::Length(1)])
+            .split(area)
+    };
+    let (input_rect, footer_rect) = if queue_h == 1 {
+        let q_count = state.queued_prompts.len();
+        let first_q = truncate_chars(&state.queued_prompts[0], area.width.saturating_sub(36) as usize);
+        let q_line = Line::from(vec![
+            Span::styled(
+                format!(" 📥 Antrean ({q_count}): "),
+                Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(first_q, Style::default().fg(Color::White)),
+            Span::styled("  · Alt+X hapus antrean", Style::default().fg(TEXT_MUTED)),
+        ]);
+        frame.render_widget(Paragraph::new(q_line), rows[0]);
+        (rows[1], rows[2])
+    } else {
+        (rows[0], rows[1])
+    };
 
     let border_color = if state.busy {
         BORDER_MUTED
@@ -1362,10 +1982,23 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
         ACCENT_AMBER
     };
 
-    let total_input_lines = state.input.split('\n').count();
+    let total_input_lines = wrapped.rows.len().max(1);
+    let inner_h = box_h.saturating_sub(2).max(1) as usize;
     let top_left = if state.busy {
+        let active_subs = state
+            .activity
+            .subagents
+            .iter()
+            .filter(|s| !s.done)
+            .count();
+        let total_subs = state.activity.subagents.len();
+        let msg = if total_subs > 0 {
+            format!(" ● Agent + {active_subs}/{total_subs} subagent · Enter kirim/antre · Ctrl+O pantau · Esc stop ")
+        } else {
+            " ● Agent bekerja… (Enter antre prompt · Esc stop · Ctrl+C keluar) ".to_string()
+        };
         Line::from(vec![Span::styled(
-            " ● Agent sedang bekerja… (Esc hentikan · /quit atau Ctrl+C keluar) ",
+            msg,
             Style::default().fg(ACCENT_AMBER),
         )])
     } else if state.slash_popup.is_some() {
@@ -1379,10 +2012,15 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
             Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
         )])
     } else if total_input_lines > 1 {
+        let total_chars = if state.input.is_ascii() {
+            state.input.len()
+        } else {
+            state.input.chars().count()
+        };
         Line::from(vec![
             Span::styled(" ❯ ", Style::default().fg(ACCENT_CYAN)),
             Span::styled(
-                format!("Pesan ({total_input_lines} baris) "),
+                format!("Pesan ({total_input_lines} baris · {total_chars} kar) "),
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
             Span::styled("· Enter kirim · Shift+Enter baris baru ", Style::default().fg(TEXT_MUTED)),
@@ -1415,9 +2053,8 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
         .border_style(Style::default().fg(border_color))
         .padding(Padding::horizontal(1));
 
-    let inner_h = box_h.saturating_sub(2).max(1) as usize;
     let input_lines: Vec<Line<'static>> = if !state.input.is_empty() {
-        render_multiline_input_lines(state.input, state.cursor, inner_h)
+        render_wrapped_input_lines(wrapped, inner_h)
     } else {
         let placeholder = if state.confirm_question.is_some() || state.list_picker.is_some() {
             "pilih opsi pada dialog di atas…"
@@ -1429,7 +2066,7 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
             Span::styled(placeholder, Style::default().fg(TEXT_MUTED)),
         ])]
     };
-    frame.render_widget(Paragraph::new(input_lines).block(input_block), rows[0]);
+    frame.render_widget(Paragraph::new(input_lines).block(input_block), input_rect);
 
     // Footer kiri & kanan dengan lebar dinamis
     let left = Line::from(vec![
@@ -1437,10 +2074,12 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
         Span::styled(" cmd · ", Style::default().fg(TEXT_MUTED)),
         Span::styled("@", Style::default().fg(ACCENT_PURPLE)),
         Span::styled(" file · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled("Shift+Enter", Style::default().fg(TEXT_SOFT)),
-        Span::styled(" baris · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled("↑↓", Style::default().fg(TEXT_SOFT)),
-        Span::styled(" riwayat · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Ctrl+O", Style::default().fg(TEXT_SOFT)),
+        Span::styled(" subagent · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Drag", Style::default().fg(TEXT_SOFT)),
+        Span::styled("/", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Alt+M", Style::default().fg(TEXT_SOFT)),
+        Span::styled(" salin · ", Style::default().fg(TEXT_MUTED)),
         Span::styled("Ctrl+C", Style::default().fg(TEXT_SOFT)),
         Span::styled(" keluar", Style::default().fg(TEXT_MUTED)),
     ]);
@@ -1461,7 +2100,7 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
     let footer_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(14), Constraint::Length(right_w)])
-        .split(rows[1]);
+        .split(footer_rect);
 
     frame.render_widget(Paragraph::new(left), footer_cols[0]);
     frame.render_widget(
@@ -1470,55 +2109,230 @@ fn render_input_and_footer(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot
     );
 }
 
-fn render_multiline_input_lines(input: &str, cursor: usize, max_visible: usize) -> Vec<Line<'static>> {
-    let chars: Vec<char> = input.chars().collect();
-    let cur = cursor.min(chars.len());
+#[derive(Debug, Clone)]
+pub struct WrappedInputRow {
+    pub text: String,
+    pub hard_idx: usize,
+    pub soft_cont: bool,
+    pub cursor_col: Option<usize>,
+}
 
-    // Pecah ke baris per `\n` sambil mencatat indeks baris & kolom kursor
-    let mut raw_lines: Vec<Vec<char>> = vec![Vec::new()];
-    let mut cur_row = 0usize;
-    let mut cur_col = 0usize;
-    for (idx, &ch) in chars.iter().enumerate() {
-        if idx == cur {
-            cur_row = raw_lines.len() - 1;
-            cur_col = raw_lines[cur_row].len();
+#[derive(Debug, Clone)]
+pub struct WrappedInput {
+    pub rows: Vec<WrappedInputRow>,
+    pub cur_row: usize,
+}
+
+fn push_input_line_wrapped(
+    line: &str,
+    hard_idx: usize,
+    cur_in_line: Option<usize>,
+    w: usize,
+    rows: &mut Vec<WrappedInputRow>,
+    cur_row: &mut usize,
+    scratch: &mut Vec<char>,
+) {
+    if line.is_ascii() && !line.contains('\t') {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let cur_at_end = cur_in_line == Some(len);
+        let eff_len = len + usize::from(cur_at_end);
+        if eff_len == 0 {
+            rows.push(WrappedInputRow {
+                text: String::new(),
+                hard_idx,
+                soft_cont: false,
+                cursor_col: None,
+            });
+            return;
         }
-        if ch == '\n' {
-            raw_lines.push(Vec::new());
+        let mut start = 0usize;
+        let mut soft_cont = false;
+        while start < eff_len {
+            let rem = eff_len - start;
+            let cut = if rem <= w {
+                eff_len
+            } else {
+                let hard_end = start + w;
+                let min_break = start + (w / 3).max(1);
+                let mut chosen = hard_end;
+                for j in (min_break..=hard_end.saturating_sub(1)).rev() {
+                    if j < len && bytes[j] == b' ' {
+                        chosen = j + 1;
+                        break;
+                    }
+                }
+                chosen
+            };
+            let slice_end = cut.min(len);
+            let mut text = line[start..slice_end].to_string();
+            if cut > len {
+                text.push(' ');
+            }
+            let cursor_col = cur_in_line
+                .filter(|&c| c >= start && c < cut)
+                .map(|c| {
+                    *cur_row = rows.len();
+                    c - start
+                });
+            rows.push(WrappedInputRow {
+                text,
+                hard_idx,
+                soft_cont,
+                cursor_col,
+            });
+            start = cut;
+            soft_cont = true;
+        }
+        return;
+    }
+
+    scratch.clear();
+    let mut expanded_cur: Option<usize> = None;
+    let mut raw_ci = 0usize;
+    for ch in line.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if cur_in_line == Some(raw_ci) {
+            expanded_cur = Some(scratch.len());
+        }
+        raw_ci += 1;
+        if ch == '\t' {
+            scratch.extend([' ', ' ', ' ', ' ']);
         } else {
-            raw_lines.last_mut().unwrap().push(ch);
+            scratch.push(ch);
         }
     }
-    if cur == chars.len() {
-        cur_row = raw_lines.len() - 1;
-        cur_col = raw_lines[cur_row].len();
+    if cur_in_line == Some(raw_ci) {
+        expanded_cur = Some(scratch.len());
+        scratch.push(' ');
+    }
+    if scratch.is_empty() {
+        rows.push(WrappedInputRow {
+            text: String::new(),
+            hard_idx,
+            soft_cont: false,
+            cursor_col: None,
+        });
+        return;
+    }
+    let mut start = 0usize;
+    let mut soft_cont = false;
+    while start < scratch.len() {
+        let rem = scratch.len() - start;
+        let cut = if rem <= w {
+            scratch.len()
+        } else {
+            let hard_end = start + w;
+            let min_break = start + (w / 3).max(1);
+            let mut chosen = hard_end;
+            for j in (min_break..=hard_end.saturating_sub(1)).rev() {
+                if scratch[j] == ' ' {
+                    chosen = j + 1;
+                    break;
+                }
+            }
+            chosen
+        };
+        let cursor_col = expanded_cur
+            .filter(|&c| c >= start && c < cut)
+            .map(|c| {
+                *cur_row = rows.len();
+                c - start
+            });
+        let text: String = scratch[start..cut].iter().collect();
+        rows.push(WrappedInputRow {
+            text,
+            hard_idx,
+            soft_cont,
+            cursor_col,
+        });
+        start = cut;
+        soft_cont = true;
+    }
+}
+
+/// Pecah input multi-baris sekaligus soft-wrap sesuai lebar kotak input (`text_width`)
+/// dengan jalur cepat zero-alloc untuk ASCII sehingga teks copy-paste raksasa tetap mulus.
+pub fn wrap_input_visual_lines(input: &str, cursor: usize, text_width: usize) -> WrappedInput {
+    let w = text_width.max(1);
+    let total_chars = if input.is_ascii() {
+        input.len()
+    } else {
+        input.chars().filter(|&c| c != '\r').count()
+    };
+    let cur = cursor.min(total_chars);
+
+    let mut rows: Vec<WrappedInputRow> = Vec::new();
+    let mut cur_row = 0usize;
+    let mut scratch: Vec<char> = Vec::new();
+    let mut char_offset = 0usize;
+
+    for (hard_idx, line) in input.split('\n').enumerate() {
+        let line_chars = if line.is_ascii() {
+            line.len()
+        } else {
+            line.chars().filter(|&c| c != '\r').count()
+        };
+        let cur_in_line = if cur >= char_offset && cur <= char_offset + line_chars {
+            Some(cur - char_offset)
+        } else {
+            None
+        };
+        push_input_line_wrapped(
+            line,
+            hard_idx,
+            cur_in_line,
+            w,
+            &mut rows,
+            &mut cur_row,
+            &mut scratch,
+        );
+        char_offset += line_chars + 1;
     }
 
-    let total = raw_lines.len();
-    let start = if total <= max_visible || cur_row < max_visible {
+    WrappedInput { rows, cur_row }
+}
+
+fn render_wrapped_input_lines(wrapped: &WrappedInput, max_visible: usize) -> Vec<Line<'static>> {
+    let total = wrapped.rows.len();
+    let mv = max_visible.max(1);
+    let start = if total <= mv || wrapped.cur_row < mv {
         0
     } else {
-        cur_row + 1 - max_visible
+        wrapped.cur_row + 1 - mv
     };
-    let end = (start + max_visible).min(total);
+    let end = (start + mv).min(total);
 
     let mut out = Vec::new();
-    for (row_idx, row_chars) in raw_lines.iter().enumerate().take(end).skip(start) {
-        let prefix = if row_idx == 0 { "❯ " } else { "· " };
-        let prefix_color = if row_idx == 0 { ACCENT_CYAN } else { BORDER_MUTED };
+    for row in wrapped.rows.iter().take(end).skip(start) {
+        let prefix = if row.hard_idx == 0 && !row.soft_cont {
+            "❯ "
+        } else if !row.soft_cont {
+            "· "
+        } else {
+            "  "
+        };
+        let prefix_color = if row.hard_idx == 0 && !row.soft_cont {
+            ACCENT_CYAN
+        } else {
+            BORDER_MUTED
+        };
         let mut spans = vec![Span::styled(
             prefix.to_string(),
             Style::default().fg(prefix_color).add_modifier(Modifier::BOLD),
         )];
-        if row_idx == cur_row {
-            let before: String = row_chars[..cur_col].iter().collect();
-            let at_cur: String = if cur_col < row_chars.len() {
-                row_chars[cur_col].to_string()
-            } else {
-                " ".to_string()
-            };
-            let after: String = if cur_col < row_chars.len() {
-                row_chars[cur_col + 1..].iter().collect()
+        if let Some(cur_col) = row.cursor_col {
+            let row_chars: Vec<char> = row.text.chars().collect();
+            let c = cur_col.min(row_chars.len().saturating_sub(1));
+            let before: String = row_chars[..c].iter().collect();
+            let at_cur: String = row_chars
+                .get(c)
+                .map(|ch| ch.to_string())
+                .unwrap_or_else(|| " ".to_string());
+            let after: String = if c + 1 < row_chars.len() {
+                row_chars[c + 1..].iter().collect()
             } else {
                 String::new()
             };
@@ -1533,8 +2347,10 @@ fn render_multiline_input_lines(input: &str, cursor: usize, max_visible: usize) 
                 spans.push(Span::styled(after, Style::default().fg(Color::White)));
             }
         } else {
-            let line_str: String = row_chars.iter().collect();
-            spans.push(Span::styled(line_str, Style::default().fg(Color::White)));
+            spans.push(Span::styled(
+                row.text.clone(),
+                Style::default().fg(Color::White),
+            ));
         }
         out.push(Line::from(spans));
     }
@@ -1790,6 +2606,160 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
     }
 
     frame.render_widget(Paragraph::new(lines), modal_chunks[1]);
+}
+
+fn render_subagent_monitor_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &UiSnapshot<'_>,
+    monitor: &SubagentMonitorState,
+) {
+    let total = state.activity.subagents.len();
+    let h = (area.height * 78 / 100).max(12).min(area.height.saturating_sub(2));
+    let rect = centered_rect(88, h, area);
+    frame.render_widget(Clear, rect);
+
+    let spin = SPINNER_FRAMES[state.spinner_tick % SPINNER_FRAMES.len()];
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" ◆ Pantauan Subagent Live ({total} total) "),
+            Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::styled(
+                " Tab / ←→ ganti subagent · ↑↓ / PgUpPgDn scroll log · Esc / Ctrl+O tutup ",
+                Style::default().fg(TEXT_MUTED),
+            )
+            .alignment(Alignment::Right),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if total == 0 {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::styled(
+                    "  Belum ada subagent yang berjalan pada giliran/sesi ini.",
+                    Style::default().fg(TEXT_SOFT),
+                ),
+                Line::styled(
+                    "  Subagent otomatis tampil di sini saat agen mendelegasikan tugas (`explorer`, `reviewer`, `worker`).",
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let sel_idx = monitor.selected_idx.min(total - 1);
+    let sub = &state.activity.subagents[sel_idx];
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    // 1. Strip tab daftar subagent + ringkasan status aktif
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    for (i, s) in state.activity.subagents.iter().enumerate() {
+        let icon = if s.done && s.error {
+            "✗"
+        } else if s.done {
+            "✓"
+        } else {
+            spin
+        };
+        let label = format!(" {icon} {} [{}] ", format_subagent_tag(s.id), s.role);
+        let style = if i == sel_idx {
+            Style::default()
+                .bg(SURFACE_SELECT)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else if s.done && !s.error {
+            Style::default().fg(ACCENT_GREEN)
+        } else if s.done && s.error {
+            Style::default().fg(ACCENT_RED)
+        } else {
+            Style::default().fg(TEXT_MUTED)
+        };
+        tab_spans.push(Span::styled(label, style));
+        tab_spans.push(Span::raw(" "));
+    }
+    let meta_line = Line::from(vec![
+        Span::styled("Tugas: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            truncate_chars(&sub.task, inner.width.saturating_sub(26) as usize),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled(
+            format!(" · r{} · {}", sub.round, sub.status),
+            Style::default().fg(if sub.done && sub.error {
+                ACCENT_RED
+            } else if sub.done {
+                ACCENT_GREEN
+            } else {
+                ACCENT_CYAN
+            }),
+        ),
+    ]);
+    let hdr_lines = vec![
+        Line::from(tab_spans),
+        meta_line,
+        Line::styled("─".repeat(inner.width as usize), Style::default().fg(BORDER_MUTED)),
+    ];
+    frame.render_widget(Paragraph::new(hdr_lines), chunks[0]);
+
+    // 2. Log aktivitas scrollable untuk subagent terpilih
+    let mut log_lines: Vec<Line<'static>> = if sub.logs.is_empty() {
+        vec![Line::styled(
+            format!("{} Menunggu aktivitas… ({})", spin, sub.status),
+            Style::default().fg(TEXT_MUTED),
+        )]
+    } else {
+        sub.logs
+            .iter()
+            .map(|entry| {
+                let color = if entry.contains("✗") || entry.contains("gagal") {
+                    ACCENT_RED
+                } else if entry.contains("✓") {
+                    ACCENT_GREEN
+                } else if entry.contains("⚙") {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_SOFT
+                };
+                Line::from(vec![
+                    Span::styled(" │ ", Style::default().fg(BORDER_MUTED)),
+                    Span::styled(entry.clone(), Style::default().fg(color)),
+                ])
+            })
+            .collect()
+    };
+    if !sub.done {
+        log_lines.push(Line::from(vec![
+            Span::styled(format!(" {spin} "), Style::default().fg(ACCENT_CYAN)),
+            Span::styled(sub.status.clone(), Style::default().fg(ACCENT_CYAN)),
+        ]));
+    }
+    let w = chunks[1].width.max(1) as usize;
+    let total_vis: usize = log_lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(w))
+        .sum();
+    let max_sc = total_vis.saturating_sub(chunks[1].height as usize) as u16;
+    let sc_y = max_sc.saturating_sub(monitor.scroll_from_bottom);
+    frame.render_widget(
+        Paragraph::new(log_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((sc_y, 0)),
+        chunks[1],
+    );
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

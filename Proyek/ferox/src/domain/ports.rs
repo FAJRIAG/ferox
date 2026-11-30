@@ -91,6 +91,19 @@ pub enum TurnEvent {
         name: String,
         chunk: String,
     },
+    /// Progres langsung subagent paralel/worker agar user bisa memantau ronde, role, & aktivitasnya.
+    SubagentProgress {
+        id: usize,
+        role: String,
+        task: String,
+        round: usize,
+        status: String,
+        detail: Option<String>,
+        done: bool,
+        error: bool,
+    },
+    /// Prompt antrean pengguna yang disisipkan ke turn aktif di sela ronde tool.
+    SteeredUserMessage(String),
     ToolResult {
         name: String,
         summary: String,
@@ -264,6 +277,20 @@ pub trait FsToolsPort: Send + Sync {
     fn resolve_dir(&self, cwd: &Path, raw: &str) -> Result<PathBuf> {
         Ok(cwd.join(raw))
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackgroundSubagentRequest {
+    pub role: String,
+    pub task: String,
+    pub skill: Option<String>,
+    pub cwd: PathBuf,
+    pub sandbox: bool,
+}
+
+/// Port opsional untuk menjalankan subagent secara asinkron di background (mis. TUI).
+pub trait BackgroundSubagentSpawner: Send + Sync {
+    fn spawn(&self, req: BackgroundSubagentRequest) -> Result<usize, String>;
 }
 
 #[async_trait]

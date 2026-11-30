@@ -10,16 +10,18 @@ use crate::domain::conversation::session::{create_session_id, SessionRecord, Ses
 use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
-    CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort, LlmPort, McpGatewayPort,
-    ProjectContextPort, SessionRepoPort, ShellRunnerPort, SkillRegistryPort, SkillRepoPort,
-    UndoOutcome, UpdaterPort, WebClientPort,
+    BackgroundSubagentSpawner, CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort,
+    LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
+    SkillRegistryPort, SkillRepoPort, UndoOutcome, UpdaterPort, WebClientPort,
 };
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct SessionPorts {
     pub sessions: Arc<dyn SessionRepoPort>,
     pub skills: Arc<dyn SkillRepoPort>,
@@ -53,6 +55,8 @@ pub struct AgentSession {
     pub auto_compact_pct: u8,
     pub max_rounds: usize,
     pub active_skills: Vec<String>,
+    pub steer_queue: Arc<Mutex<VecDeque<String>>>,
+    pub bg_subagent_spawner: Option<Arc<dyn BackgroundSubagentSpawner>>,
 }
 
 impl AgentSession {
@@ -88,6 +92,8 @@ impl AgentSession {
             auto_compact_pct,
             max_rounds,
             active_skills: Vec::new(),
+            steer_queue: Arc::new(Mutex::new(VecDeque::new())),
+            bg_subagent_spawner: None,
         };
         if let Some(cp) = s.checkpoints.as_mut() {
             cp.reset(&s.id);
