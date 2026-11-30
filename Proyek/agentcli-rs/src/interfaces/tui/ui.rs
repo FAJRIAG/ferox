@@ -317,7 +317,7 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
         Line::from(vec![
             Span::styled(" ██    ██ ", Style::default().fg(ACCENT_PURPLE)),
             Span::raw("  "),
-            Span::styled("Universal Agentic CLI — Clean Architecture + DDD", Style::default().fg(TEXT_SOFT)),
+            Span::styled("Universal Agentic CLI", Style::default().fg(TEXT_SOFT)),
         ]),
         Line::from(vec![
             Span::styled(" ████████ ", Style::default().fg(ACCENT_GREEN)),
