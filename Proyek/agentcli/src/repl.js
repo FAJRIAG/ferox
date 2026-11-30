@@ -65,10 +65,19 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
   // Versi readline/promises: rl.question() langsung mengembalikan Promise,
   // enak di-await di dalam async loop.
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  // stdin habis (Ctrl+D atau pipe tanpa /exit): readline/promises membiarkan
-  // question yang masih pending tidak pernah resolve, sehingga top-level await
-  // di main.js menggantung dan Node keluar dengan warning. Tutup = keluar bersih.
-  rl.on('close', () => process.exit(0));
+  // stdin habis (Ctrl+D atau pipe tanpa /exit): question() yang masih pending
+  // tidak pernah settle. Balapan dengan event 'close' → loop berhenti bersih.
+  // Jangan process.exit() di sini: output yang masih ter-buffer (pipe/tee) bisa
+  // terpotong sebelum sempat di-flush.
+  const closed = new Promise((resolve) => rl.once('close', () => resolve(null)));
+  /** Tanya satu baris; null berarti stdin ditutup (termasuk error use-after-close). */
+  const ask = async (q) => {
+    try {
+      return await Promise.race([rl.question(q), closed]);
+    } catch {
+      return null;
+    }
+  };
   const messages = [{ role: 'system', content: SYSTEM }];
 
   /**
@@ -76,16 +85,20 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
    * Mode REPL langsung tanya user di terminal; jawaban y/Y berarti izinkan,
    * selain itu dibatalkan.
    */
-  const confirm = (q) => rl.question(yellow(`\n? ${q} (y/N) `)).then((a) => /^y/i.test(a.trim()));
+  const confirm = (q) => ask(yellow(`\n? ${q} (y/N) `)).then((a) => /^y/i.test((a ?? '').trim()));
 
   console.log(dim(`agent ${client.model} @ ${client.baseURL} — cwd ${cwd}`));
   console.log(dim('type your request; /clear reset context, /exit quit\n'));
 
   for (;;) {
-    let input = await rl.question(cyan('you> '));
+    let input = await ask(cyan('you> '));
+    if (input === null) {
+      console.log(dim('\nstdin ditutup'));
+      return;
+    }
     if (!input.trim()) continue;
     if (input === '/model' || input.startsWith('/model ')) {
-      await handleModelCommand(client, rl, input.slice('/model'.length).trim());
+      await handleModelCommand(client, ask, input.slice('/model'.length).trim());
       continue;
     }
     if (input === '/skills' || input.startsWith('/skills ')) {
@@ -218,10 +231,10 @@ export async function runRepl(client, cwd, { noStream = false } = {}) {
  * daftar yang ditampilkan → nomor pilihan; selain itu → ID model literal.
  *
  * @param {LLMClient} client  - klien aktif (model di-mutasi lewat switchModel)
- * @param {readline}  rl      - interface readline untuk input pemilihan
+ * @param {Function}  ask     - fungsi tanya satu baris (null = stdin ditutup)
  * @param {string}    arg     - argumen setelah "/model " (bisa kosong)
  */
-async function handleModelCommand(client, rl, arg) {
+async function handleModelCommand(client, ask, arg) {
   // 1. Ambil daftar model. Kalau argumen kosong ATAU tidak cocok dengan ID mana pun,
   //    tampilkan picker. Kalau provider tidak mendukung /models, user masih bisa
   //    ketik ID manual — error tidak boleh mematikan sesi.
@@ -257,8 +270,8 @@ async function handleModelCommand(client, rl, arg) {
 
   // 4. Minta pilihan. Kosong = batal; nomor valid = ganti model; teks lain =
   //    anggap user mengetik ID model langsung.
-  const pick = await rl.question(yellow('pilih nomor (enter=batal, atau ketik model-id): '));
-  const trimmed = pick.trim();
+  const pick = await ask(yellow('pilih nomor (enter=batal, atau ketik model-id): '));
+  const trimmed = (pick ?? '').trim();
   if (!trimmed) { console.log(dim('dibatalkan')); return; }
 
   const idx = parseInt(trimmed, 10);
