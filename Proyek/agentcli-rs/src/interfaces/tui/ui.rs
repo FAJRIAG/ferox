@@ -70,16 +70,24 @@ pub struct ListPickerState {
 
 impl ListPickerState {
     pub fn filtered(&self) -> Vec<&PickerItem> {
-        if self.filter.is_empty() {
+        let terms: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+        if terms.is_empty() {
             self.items.iter().collect()
         } else {
-            let f = self.filter.to_lowercase();
             self.items
                 .iter()
                 .filter(|it| {
-                    it.primary.to_lowercase().contains(&f)
-                        || it.secondary.to_lowercase().contains(&f)
-                        || it.id.to_lowercase().contains(&f)
+                    let hay = format!(
+                        "{} {} {}",
+                        it.primary.to_lowercase(),
+                        it.secondary.to_lowercase(),
+                        it.id.to_lowercase()
+                    );
+                    terms.iter().all(|t| hay.contains(t))
                 })
                 .collect()
         }
@@ -1553,15 +1561,14 @@ fn render_confirm_overlay(frame: &mut Frame<'_>, area: Rect, question: &str) {
 }
 
 fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPickerState) {
-    const MAX_VISIBLE: usize = 10;
     let filtered = picker.filtered();
-    let idx = picker.index.min(filtered.len().saturating_sub(1));
-    let start = idx
-        .saturating_sub(MAX_VISIBLE / 2)
-        .min(filtered.len().saturating_sub(MAX_VISIBLE));
-    let visible = &filtered[start..(start + MAX_VISIBLE).min(filtered.len())];
+    let total = filtered.len();
+    let idx = picker.index.min(total.saturating_sub(1));
 
-    let rect = centered_rect(84, (visible.len() as u16).max(2) + 6, area);
+    let max_list_rows = area.height.saturating_sub(10).clamp(4, 16) as usize;
+    let list_rows = total.clamp(2, max_list_rows);
+    let modal_h = (list_rows as u16) + 8;
+    let rect = centered_rect(86, modal_h, area);
     frame.render_widget(Clear, rect);
 
     let border_col = match picker.kind {
@@ -1571,26 +1578,75 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
         PickerKind::Skill => ACCENT_PURPLE,
     };
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                if picker.filter.is_empty() {
-                    "(ketik untuk menyaring atau nomor)".to_string()
-                } else {
-                    picker.filter.clone()
-                },
-                Style::default().fg(if picker.filter.is_empty() {
-                    TEXT_MUTED
-                } else {
-                    Color::White
-                }),
-            ),
-        ]),
-        Line::raw(""),
-    ];
+    let outer_block = Block::default()
+        .title(Span::styled(
+            format!(" ◆ {} ({} total) ", picker.title, picker.items.len()),
+            Style::default().fg(border_col).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Line::styled(
+            " ↑/↓ pilih · PgUp/PgDn/Wheel scroll · Ketik cari · Ctrl+U hapus · Enter pilih · Esc batal ",
+            Style::default().fg(TEXT_MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_col))
+        .padding(Padding::horizontal(1));
+    let inner = outer_block.inner(rect);
+    frame.render_widget(outer_block, rect);
 
-    if visible.is_empty() {
+    if inner.height < 4 || inner.width < 12 {
+        return;
+    }
+
+    let modal_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    // 1. Kotak Pencarian dedicated di bagian atas modal
+    let match_badge = if total == 0 {
+        " 0 cocok ".to_string()
+    } else {
+        format!(" {}/{total} ", idx + 1)
+    };
+    let search_block = Block::default()
+        .title(Span::styled(
+            " Cari ",
+            Style::default().fg(border_col).add_modifier(Modifier::BOLD),
+        ))
+        .title(
+            Line::styled(match_badge, Style::default().fg(TEXT_MUTED))
+                .alignment(Alignment::Right),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED))
+        .padding(Padding::horizontal(1));
+
+    let search_line = if picker.filter.is_empty() {
+        Line::from(vec![
+            Span::styled("❯ ", Style::default().fg(border_col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "ketik kata kunci (mis. deepseek free, claude, flash)…",
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("❯ ", Style::default().fg(border_col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                picker.filter.clone(),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(border_col).fg(Color::Black)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(search_line).block(search_block), modal_chunks[0]);
+
+    // 2. Daftar item yang bisa di-scroll penuh
+    let visible_n = modal_chunks[1].height.max(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if total == 0 {
         let msg = if picker.allow_literal && !picker.filter.trim().is_empty() {
             format!(
                 "  Tidak ada yang cocok — Enter untuk memakai \"{}\" sebagai ID literal",
@@ -1601,13 +1657,19 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
         };
         lines.push(Line::styled(msg, Style::default().fg(ACCENT_AMBER)));
     } else {
-        let inner_w = rect.width.saturating_sub(4) as usize;
-        for (i, item) in visible.iter().enumerate() {
+        let start = idx
+            .saturating_sub(visible_n / 2)
+            .min(total.saturating_sub(visible_n));
+        let end = (start + visible_n).min(total);
+        let inner_w = modal_chunks[1].width as usize;
+        let num_w = total.to_string().len().max(2);
+
+        for (i, item) in filtered[start..end].iter().enumerate() {
             let real_idx = start + i;
             let selected = real_idx == idx;
             let row_bg = if selected { SURFACE_SELECT } else { Color::Reset };
             let marker = if selected { "▸ " } else { "  " };
-            let num = format!("{marker}{:>2}. ", real_idx + 1);
+            let num = format!("{marker}{:>width$}. ", real_idx + 1, width = num_w);
             let badge_str = if item.badge.is_empty() {
                 String::new()
             } else {
@@ -1618,8 +1680,9 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
             } else {
                 format!("  — {}", item.secondary)
             };
-            let avail_sec = inner_w
-                .saturating_sub(num.chars().count() + item.primary.chars().count() + badge_str.chars().count());
+            let avail_sec = inner_w.saturating_sub(
+                num.chars().count() + item.primary.chars().count() + badge_str.chars().count(),
+            );
             let clipped_sec = if avail_sec > 4 && !sec_str.is_empty() {
                 truncate_chars(&sec_str, avail_sec)
             } else {
@@ -1662,25 +1725,7 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
         }
     }
 
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        format!(
-            "↑/↓ atau scroll geser · Enter pilih · Esc batal ({} item)",
-            filtered.len()
-        ),
-        Style::default().fg(TEXT_MUTED),
-    ));
-
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" ◆ {} ", picker.title),
-            Style::default().fg(border_col).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_col))
-        .padding(Padding::horizontal(1));
-    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    frame.render_widget(Paragraph::new(lines), modal_chunks[1]);
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

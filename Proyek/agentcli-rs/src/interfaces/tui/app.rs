@@ -669,7 +669,10 @@ pub async fn run_tui(
                 let Some(Ok(ev)) = maybe_ev else { break; };
                 match ev {
                     Event::Paste(raw) => {
-                        if pending_confirm.is_none() && list_picker.is_none() {
+                        if let Some(picker) = list_picker.as_mut() {
+                            picker.filter.push_str(raw.trim());
+                            picker.index = 0;
+                        } else if pending_confirm.is_none() {
                             let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
                             insert_str_at(&mut input, &mut cursor, &normalized);
                             history_pos = None;
@@ -1178,13 +1181,54 @@ fn handle_list_picker_key(key: KeyEvent, picker: &mut ListPickerState) -> Picker
     match key.code {
         KeyCode::Esc => PickerAction::Cancelled,
         KeyCode::Up => {
-            picker.index = picker.index.saturating_sub(1);
+            if filtered_len > 0 {
+                picker.index = if picker.index == 0 {
+                    filtered_len - 1
+                } else {
+                    picker.index - 1
+                };
+            }
             PickerAction::KeepOpen
         }
         KeyCode::Down => {
             if filtered_len > 0 {
+                picker.index = (picker.index + 1) % filtered_len;
+            }
+            PickerAction::KeepOpen
+        }
+        KeyCode::PageUp => {
+            picker.index = picker.index.saturating_sub(10);
+            PickerAction::KeepOpen
+        }
+        KeyCode::PageDown => {
+            if filtered_len > 0 {
+                picker.index = (picker.index + 10).min(filtered_len - 1);
+            }
+            PickerAction::KeepOpen
+        }
+        KeyCode::Home => {
+            picker.index = 0;
+            PickerAction::KeepOpen
+        }
+        KeyCode::End => {
+            if filtered_len > 0 {
+                picker.index = filtered_len - 1;
+            }
+            PickerAction::KeepOpen
+        }
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            picker.index = picker.index.saturating_sub(1);
+            PickerAction::KeepOpen
+        }
+        KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if filtered_len > 0 {
                 picker.index = (picker.index + 1).min(filtered_len - 1);
             }
+            PickerAction::KeepOpen
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            picker.filter.clear();
+            picker.index = 0;
             PickerAction::KeepOpen
         }
         KeyCode::Backspace => {
