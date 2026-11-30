@@ -1,0 +1,171 @@
+//! Kontrak Port (Dependency Inversion) — `trait` murni yang diimplementasikan oleh `infrastructure/`.
+
+use crate::domain::conversation::message::ChatMessage;
+use crate::domain::conversation::session::{SessionRecord, SessionSummary};
+use crate::domain::conversation::usage::UsageRecord;
+use crate::domain::skill::SkillInfo;
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+
+/// Event live dari satu giliran agent (`run_turn`) ke delivery interface (TUI/REPL/Headless).
+#[derive(Debug, Clone)]
+pub enum TurnEvent {
+    RoundStart {
+        round: usize,
+        max_rounds: usize,
+    },
+    ReasoningDelta(String),
+    ToolCallDelta {
+        index: usize,
+        name: String,
+        arg_bytes: usize,
+    },
+    ContentDelta(String),
+    Usage(UsageRecord),
+    AssistantMessage {
+        content: Option<String>,
+        streamed_text: String,
+        has_tool_calls: bool,
+    },
+    ToolStart {
+        name: String,
+        summary: String,
+        round: usize,
+    },
+    ToolOutput {
+        name: String,
+        chunk: String,
+    },
+    ToolResult {
+        name: String,
+        summary: String,
+        result: String,
+        error: bool,
+        duration_ms: u64,
+    },
+    MaxRounds(usize),
+}
+
+pub type EventCallback<'a> = &'a mut (dyn FnMut(TurnEvent) + Send);
+pub type ConfirmFn<'a> = &'a mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send);
+pub type OutputFn<'a> = &'a mut (dyn FnMut(String) + Send);
+pub type BeforeWriteFn<'a> = &'a mut (dyn FnMut(&Path) + Send);
+
+#[async_trait]
+pub trait LlmPort: Send + Sync {
+    fn base_url(&self) -> &str;
+    fn model(&self) -> String;
+    fn set_model(&self, model: String);
+
+    async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Value]>,
+        stream: bool,
+        on_event: Option<EventCallback<'_>>,
+    ) -> Result<(ChatMessage, UsageRecord)>;
+
+    async fn fetch_models(&self, filter: Option<&str>) -> Result<Vec<String>>;
+}
+
+pub trait SessionRepoPort: Send + Sync {
+    fn save(&self, record: &SessionRecord) -> Result<String>;
+    fn list(&self, cwd: Option<&str>, limit: usize) -> Vec<SessionSummary>;
+    fn load(&self, reference: &str) -> Option<SessionRecord>;
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoOutcome {
+    pub ok: bool,
+    pub reason: String,
+    pub undone_count: usize,
+    pub label: String,
+    pub restored: Vec<String>,
+    pub deleted: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+pub trait CheckpointPort: Send + Sync {
+    fn reset(&mut self, session_id: &str);
+    fn begin_turn(&mut self, label: &str, convo_len: usize);
+    fn capture_file(&mut self, abs_path: &Path);
+    fn commit_turn(&mut self) -> bool;
+    fn undo(&mut self, reference: Option<&str>, messages: &mut Vec<ChatMessage>) -> UndoOutcome;
+    fn format_list(&self, cwd: &Path) -> String;
+    fn format_undo_result(&self, res: &UndoOutcome, cwd: &Path) -> String;
+}
+
+pub trait SkillRepoPort: Send + Sync {
+    fn discover(&self, cwd: &Path) -> Vec<SkillInfo>;
+    fn load(&self, cwd: &Path, name: &str) -> Option<String>;
+}
+
+pub trait ProjectContextPort: Send + Sync {
+    fn load_context(&self, cwd: &Path) -> String;
+}
+
+#[async_trait]
+pub trait McpGatewayPort: Send + Sync {
+    async fn reload(&mut self);
+    fn tool_defs(&self) -> Vec<Value>;
+    fn is_mcp_tool(&self, name: &str) -> bool;
+    async fn call_tool(&self, name: &str, args: &Value) -> String;
+    fn format_status(&self) -> String;
+    fn connected_count(&self) -> usize;
+    fn close_all(&mut self);
+}
+
+#[async_trait]
+pub trait ShellRunnerPort: Send + Sync {
+    async fn exec_direct(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout_ms: u64,
+        max_bytes: usize,
+        on_output: Option<OutputFn<'_>>,
+    ) -> String;
+
+    async fn exec_sandboxed(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout_ms: u64,
+        max_bytes: usize,
+        on_output: Option<OutputFn<'_>>,
+    ) -> String;
+
+    fn format_sandbox_status(&self, enabled: bool) -> String;
+}
+
+#[async_trait]
+pub trait WebClientPort: Send + Sync {
+    async fn fetch(&self, url: &str, max_chars: usize, allow_private: bool) -> String;
+    async fn search(&self, query: &str, max_results: usize, allow_private: bool) -> String;
+}
+
+#[async_trait]
+pub trait FsToolsPort: Send + Sync {
+    fn read_file(&self, args: &Value, cwd: &Path) -> Result<String>;
+    async fn write_file(
+        &self,
+        args: &Value,
+        cwd: &Path,
+        confirm: ConfirmFn<'_>,
+        on_before_write: Option<BeforeWriteFn<'_>>,
+    ) -> Result<String>;
+    async fn edit_file(
+        &self,
+        args: &Value,
+        cwd: &Path,
+        confirm: ConfirmFn<'_>,
+        on_before_write: Option<BeforeWriteFn<'_>>,
+    ) -> Result<String>;
+    fn list_dir(&self, args: &Value, cwd: &Path) -> Result<String>;
+    fn glob(&self, args: &Value, cwd: &Path) -> Result<String>;
+    fn grep(&self, args: &Value, cwd: &Path) -> Result<String>;
+}

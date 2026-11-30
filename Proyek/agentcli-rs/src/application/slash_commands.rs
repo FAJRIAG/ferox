@@ -1,0 +1,279 @@
+//! Application Use Case — dispatcher slash command tunggal untuk REPL & TUI.
+
+use crate::application::agent_session::AgentSession;
+use crate::domain::conversation::session::{format_sessions, SessionSummary};
+use crate::domain::conversation::usage::format_token_count;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Repl,
+    Tui,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum SlashAction {
+    NotHandled,
+    Exit,
+    Model { arg: String },
+    ResumePrompt { sessions: Vec<SessionSummary>, output: String },
+    SandboxChanged { output: String },
+    Cleared { output: String },
+    HistoryReplaced { output: String, tone: Tone },
+    Message { output: String, tone: Tone },
+}
+
+pub fn format_help(surface: Surface) -> String {
+    let common = [
+        "/help             tampilkan bantuan ini",
+        "/model [f|id]     daftar/pilih/ganti model",
+        "/skills [nama]    daftar skill / tampilkan isi",
+        "/mcp [reload]     status server MCP & daftar tool eksternal",
+        "/sandbox [on|off] status/toggle sandbox run_bash",
+        "/sessions         daftar sesi tersimpan",
+        "/resume [no|id]   lanjutkan sesi sebelumnya",
+        "/checkpoints      daftar checkpoint file yang bisa di-undo",
+        "/undo [no]        kembalikan file & percakapan ke sebelum checkpoint",
+        "/stats (/cost)    statistik token & estimasi biaya sesi",
+        "/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan",
+        "/clear            reset riwayat percakapan (mulai sesi baru)",
+        "/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)",
+    ];
+    match surface {
+        Surface::Tui => {
+            let mut lines: Vec<String> = common.iter().map(|s| s.to_string()).collect();
+            lines.push("shift+tab         ganti mode auto/confirm".to_string());
+            lines.push("pgup / pgdn       scroll riwayat percakapan".to_string());
+            lines.push("esc               tutup notice / batal dialog".to_string());
+            lines.push("ctrl+c / ctrl+d   keluar kapan saja".to_string());
+            lines.join("\n")
+        }
+        Surface::Repl => {
+            let mut lines = vec!["perintah:".to_string()];
+            lines.extend(common.iter().map(|l| format!("  {l}")));
+            lines.push("tools: read_file, write_file, edit_file, list_dir, glob, grep, run_bash, skill, web_fetch, web_search".to_string());
+            lines.push("project context: AGENTS.md / CLAUDE.md / GEMINI.md di cwd dimuat otomatis".to_string());
+            lines.push("skills: skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/ (global)".to_string());
+            lines.join("\n")
+        }
+    }
+}
+
+pub async fn dispatch_slash_command(
+    session: &mut AgentSession,
+    raw_input: &str,
+    surface: Surface,
+) -> SlashAction {
+    let text = raw_input.trim();
+    if !text.starts_with('/') {
+        return SlashAction::NotHandled;
+    }
+
+    if matches!(text, "/exit" | "/quit" | "/q") {
+        return SlashAction::Exit;
+    }
+
+    if text == "/help" {
+        return SlashAction::Message {
+            output: format_help(surface),
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/model" || text.starts_with("/model ") {
+        let arg = text["/model".len()..].trim().to_string();
+        return SlashAction::Model { arg };
+    }
+
+    if text == "/skills" || text.starts_with("/skills ") {
+        let arg = text["/skills".len()..].trim();
+        let skills = session.ports.skills.discover(&session.cwd);
+        if arg.is_empty() {
+            if skills.is_empty() {
+                return SlashAction::Message {
+                    output: "belum ada skill — buat skills/<nama>/SKILL.md (proyek) atau ~/.config/agentcli/skills/<nama>/SKILL.md (global)".to_string(),
+                    tone: Tone::Info,
+                };
+            }
+            let list_text = skills
+                .iter()
+                .map(|s| format!("{} — {}\n  {}", s.name, s.description, s.source))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+                + "\n\nmuat isi penuh: /skills <nama>";
+            return SlashAction::Message {
+                output: list_text,
+                tone: Tone::Info,
+            };
+        }
+        if let Some(body) = session.ports.skills.load(&session.cwd, arg) {
+            return SlashAction::Message {
+                output: body.trim().to_string(),
+                tone: Tone::Info,
+            };
+        }
+        let avail = if skills.is_empty() {
+            "tidak ada".to_string()
+        } else {
+            skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        };
+        return SlashAction::Message {
+            output: format!("skill \"{arg}\" tidak ditemukan (tersedia: {avail})"),
+            tone: Tone::Error,
+        };
+    }
+
+    if text == "/mcp" || text.starts_with("/mcp ") {
+        let arg = text["/mcp".len()..].trim();
+        if let Some(mcp) = session.mcp.as_mut() {
+            if arg == "reload" {
+                mcp.reload().await;
+            }
+            let status = mcp.format_status();
+            let output = if arg == "reload" {
+                format!("MCP dimuat ulang\n{status}")
+            } else {
+                status
+            };
+            return SlashAction::Message {
+                output,
+                tone: if arg == "reload" { Tone::Success } else { Tone::Info },
+            };
+        }
+        return SlashAction::Message {
+            output: "MCP tidak aktif".to_string(),
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/sandbox" || text.starts_with("/sandbox ") {
+        let arg = text["/sandbox".len()..].trim().to_lowercase();
+        match arg.as_str() {
+            "" => {}
+            "on" | "1" | "true" => session.sandbox = true,
+            "off" | "0" | "false" => session.sandbox = false,
+            _ => {
+                return SlashAction::Message {
+                    output: format!("argumen tidak dikenal \"{arg}\" — gunakan: /sandbox on | /sandbox off"),
+                    tone: Tone::Warn,
+                };
+            }
+        }
+        return SlashAction::SandboxChanged {
+            output: session.ports.shell.format_sandbox_status(session.sandbox),
+        };
+    }
+
+    if text == "/sessions" {
+        return SlashAction::Message {
+            output: format_sessions(&session.list_sessions(20)),
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/resume" || text.starts_with("/resume ") {
+        let arg = text["/resume".len()..].trim();
+        if arg.is_empty() {
+            let sessions = session.list_sessions(20);
+            let body = format_sessions(&sessions);
+            let output = if sessions.is_empty() {
+                body
+            } else {
+                format!("{body}\n\nlanjutkan: /resume <nomor|id>")
+            };
+            return SlashAction::ResumePrompt { sessions, output };
+        }
+        let res = session.resume(arg);
+        if !res.ok {
+            return SlashAction::Message {
+                output: res.reason,
+                tone: Tone::Error,
+            };
+        }
+        return SlashAction::HistoryReplaced {
+            output: format!("sesi dimuat: {} ({} turn)", res.id, res.turns),
+            tone: Tone::Success,
+        };
+    }
+
+    if text == "/checkpoints" {
+        let output = session
+            .checkpoints
+            .as_deref()
+            .map(|c| c.format_list(&session.cwd))
+            .unwrap_or_else(|| "checkpoint tidak aktif".to_string());
+        return SlashAction::Message {
+            output,
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/undo" || text.starts_with("/undo ") {
+        let arg = text["/undo".len()..].trim();
+        let ref_opt = if arg.is_empty() { None } else { Some(arg) };
+        let res = session.undo(ref_opt);
+        if !res.ok {
+            return SlashAction::Message {
+                output: res.reason,
+                tone: Tone::Warn,
+            };
+        }
+        let output = session
+            .checkpoints
+            .as_deref()
+            .map(|c| c.format_undo_result(&res, &session.cwd))
+            .unwrap_or_else(|| "undo berhasil".to_string());
+        return SlashAction::HistoryReplaced {
+            output,
+            tone: Tone::Success,
+        };
+    }
+
+    if text == "/stats" || text == "/cost" {
+        let model = session.client.model();
+        return SlashAction::Message {
+            output: session.usage.format_summary(&session.messages, &model),
+            tone: Tone::Info,
+        };
+    }
+
+    if text == "/compact" || text.starts_with("/compact ") {
+        let instruction = text["/compact".len()..].trim();
+        return match session.compact(instruction).await {
+            Ok(res) if !res.compacted => SlashAction::Message {
+                output: res.reason,
+                tone: Tone::Info,
+            },
+            Ok(res) => SlashAction::HistoryReplaced {
+                output: format!(
+                    "konteks dipadatkan: {} → {} pesan (~{} → ~{} tok)",
+                    res.before_count,
+                    res.after_count,
+                    format_token_count(res.before_tokens),
+                    format_token_count(res.after_tokens),
+                ),
+                tone: Tone::Success,
+            },
+            Err(e) => SlashAction::Message {
+                output: format!("gagal memadatkan: {e}"),
+                tone: Tone::Error,
+            },
+        };
+    }
+
+    if text == "/clear" {
+        session.reset();
+        return SlashAction::Cleared {
+            output: "konteks di-reset".to_string(),
+        };
+    }
+
+    SlashAction::NotHandled
+}

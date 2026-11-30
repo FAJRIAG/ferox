@@ -1,0 +1,189 @@
+//! Application Aggregate Root — `AgentSession`.
+//!
+//! Menjaga seluruh invarian sesi aktif (identitas, riwayat pesan, usage, checkpoints, sandbox, MCP).
+
+use crate::application::build_system_prompt::build_system;
+use crate::application::compact_history::{compact_messages, CompactOutcome};
+use crate::application::tool_registry::builtin_tool_defs;
+use crate::domain::conversation::message::{count_user_turns, ChatMessage};
+use crate::domain::conversation::session::{create_session_id, SessionRecord, SessionSummary};
+use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
+use crate::domain::ports::{
+    CheckpointPort, FsToolsPort, LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort,
+    ShellRunnerPort, SkillRepoPort, UndoOutcome, WebClientPort,
+};
+use anyhow::Result;
+use chrono::Utc;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct SessionPorts {
+    pub sessions: Arc<dyn SessionRepoPort>,
+    pub skills: Arc<dyn SkillRepoPort>,
+    pub project_context: Arc<dyn ProjectContextPort>,
+    pub fs_tools: Arc<dyn FsToolsPort>,
+    pub shell: Arc<dyn ShellRunnerPort>,
+    pub web: Arc<dyn WebClientPort>,
+}
+
+pub struct ResumeResult {
+    pub ok: bool,
+    pub id: String,
+    pub turns: usize,
+    pub reason: String,
+}
+
+pub struct AgentSession {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub client: Arc<dyn LlmPort>,
+    pub ports: SessionPorts,
+    pub messages: Vec<ChatMessage>,
+    pub usage: UsageTracker,
+    pub checkpoints: Option<Box<dyn CheckpointPort>>,
+    pub mcp: Option<Box<dyn McpGatewayPort>>,
+    pub sandbox: bool,
+}
+
+impl AgentSession {
+    pub fn new(
+        client: Arc<dyn LlmPort>,
+        cwd: PathBuf,
+        sandbox: bool,
+        ports: SessionPorts,
+        checkpoints: Option<Box<dyn CheckpointPort>>,
+        mcp: Option<Box<dyn McpGatewayPort>>,
+    ) -> Self {
+        let id = create_session_id();
+        let system = build_system(&cwd, ports.project_context.as_ref(), ports.skills.as_ref());
+        let mut s = Self {
+            id,
+            cwd,
+            client,
+            ports,
+            messages: vec![ChatMessage::system(system)],
+            usage: UsageTracker::new(),
+            checkpoints,
+            mcp,
+            sandbox,
+        };
+        if let Some(cp) = s.checkpoints.as_mut() {
+            cp.reset(&s.id);
+        }
+        s
+    }
+
+    pub fn build_system_prompt(&self) -> String {
+        build_system(
+            &self.cwd,
+            self.ports.project_context.as_ref(),
+            self.ports.skills.as_ref(),
+        )
+    }
+
+    pub fn all_tools(&self) -> Vec<Value> {
+        let mut defs = builtin_tool_defs();
+        if let Some(mcp) = self.mcp.as_deref() {
+            defs.extend(mcp.tool_defs());
+        }
+        defs
+    }
+
+    pub fn record_usage(&mut self, u: UsageRecord) {
+        let model = self.client.model();
+        self.usage.record(u, &model);
+    }
+
+    pub fn save(&self, force: bool) {
+        if !force && !self.messages.iter().any(|m| m.role == "user") {
+            return;
+        }
+        let rec = SessionRecord {
+            id: self.id.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            model: self.client.model(),
+            updated_at: Utc::now().timestamp_millis(),
+            messages: self.messages.clone(),
+        };
+        let _ = self.ports.sessions.save(&rec);
+    }
+
+    pub fn list_sessions(&self, limit: usize) -> Vec<SessionSummary> {
+        self.ports.sessions.list(None, limit)
+    }
+
+    pub fn reset(&mut self) {
+        let sys = self.build_system_prompt();
+        self.messages = vec![ChatMessage::system(sys)];
+        self.id = create_session_id();
+        if let Some(cp) = self.checkpoints.as_mut() {
+            cp.reset(&self.id);
+        }
+        self.usage.reset();
+    }
+
+    pub fn resume(&mut self, reference: &str) -> ResumeResult {
+        let key = reference.trim();
+        let Some(loaded) = self.ports.sessions.load(key) else {
+            return ResumeResult {
+                ok: false,
+                id: String::new(),
+                turns: 0,
+                reason: format!("sesi \"{key}\" tidak ditemukan"),
+            };
+        };
+        let mut restored = loaded.messages;
+        if restored.first().map(|m| m.role.as_str()) != Some("system") {
+            restored.insert(0, ChatMessage::system(self.build_system_prompt()));
+        }
+        self.messages = restored;
+        self.id = loaded.id;
+        if let Some(cp) = self.checkpoints.as_mut() {
+            cp.reset(&self.id);
+        }
+        self.usage.reset();
+        ResumeResult {
+            ok: true,
+            id: self.id.clone(),
+            turns: count_user_turns(&self.messages),
+            reason: String::new(),
+        }
+    }
+
+    pub fn undo(&mut self, reference: Option<&str>) -> UndoOutcome {
+        let Some(cp) = self.checkpoints.as_mut() else {
+            return UndoOutcome {
+                ok: false,
+                reason: "checkpoint tidak aktif".to_string(),
+                undone_count: 0,
+                label: String::new(),
+                restored: vec![],
+                deleted: vec![],
+                skipped: vec![],
+            };
+        };
+        let res = cp.undo(reference, &mut self.messages);
+        if res.ok {
+            self.save(true);
+        }
+        res
+    }
+
+    pub async fn compact(&mut self, instruction: &str) -> Result<CompactOutcome> {
+        let res = compact_messages(self.client.as_ref(), &mut self.messages, instruction, 2).await?;
+        if let Some(u) = res.usage {
+            self.record_usage(u);
+        }
+        if res.compacted {
+            self.save(false);
+        }
+        Ok(res)
+    }
+
+    pub fn close(&mut self) {
+        if let Some(mcp) = self.mcp.as_mut() {
+            mcp.close_all();
+        }
+    }
+}

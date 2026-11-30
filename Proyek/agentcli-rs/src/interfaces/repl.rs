@@ -1,0 +1,351 @@
+//! Interface REPL — delivery adapter teks murni (`rustyline` untuk TTY + `BufRead` untuk pipe).
+//!
+//! Seluruh agent loop & slash command didelegasikan ke lapisan `application/`.
+
+use crate::application::run_turn::run_turn;
+use crate::application::slash_commands::{dispatch_slash_command, SlashAction, Surface, Tone};
+use crate::domain::ports::{LlmPort, TurnEvent};
+use crate::interfaces::cli::container::create_agent_session;
+use anyhow::Result;
+use rustyline::error::ReadlineError;
+use rustyline::DefaultEditor;
+use std::collections::HashSet;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const DIM: &str = "\x1b[2m";
+const CYAN: &str = "\x1b[36m";
+const YELLOW: &str = "\x1b[33m";
+const GREEN: &str = "\x1b[32m";
+const RED: &str = "\x1b[31m";
+const RESET: &str = "\x1b[0m";
+
+enum InputReader {
+    Tty(Box<DefaultEditor>),
+    Pipe(io::Lines<io::BufReader<io::Stdin>>),
+}
+
+impl InputReader {
+    fn new() -> Self {
+        if io::stdin().is_terminal() {
+            if let Ok(ed) = DefaultEditor::new() {
+                return Self::Tty(Box::new(ed));
+            }
+        }
+        Self::Pipe(io::BufReader::new(io::stdin()).lines())
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        match self {
+            Self::Tty(ed) => match ed.readline(prompt) {
+                Ok(line) => {
+                    if !line.trim().is_empty() {
+                        let _ = ed.add_history_entry(&line);
+                    }
+                    Some(line)
+                }
+                Err(ReadlineError::Interrupted | ReadlineError::Eof) => None,
+                Err(_) => None,
+            },
+            Self::Pipe(lines) => {
+                print!("{prompt}");
+                let _ = io::stdout().flush();
+                match lines.next() {
+                    Some(Ok(line)) => Some(line),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn color_tone(tone: Tone, text: &str) -> String {
+    match tone {
+        Tone::Success => format!("{GREEN}{text}{RESET}"),
+        Tone::Warn => format!("{YELLOW}{text}{RESET}"),
+        Tone::Error => format!("{RED}{text}{RESET}"),
+        Tone::Info => text.to_string(),
+    }
+}
+
+async fn handle_repl_model(
+    client: &dyn LlmPort,
+    reader: &Arc<Mutex<InputReader>>,
+    arg: &str,
+) {
+    let mut models = Vec::new();
+    let mut fetch_err = None;
+    match client
+        .fetch_models(if arg.is_empty() { None } else { Some(arg) })
+        .await
+    {
+        Ok(list) => models = list,
+        Err(e) => {
+            println!("{RED}{e}{RESET}");
+            println!("{DIM}ketik manual: /model <model-id>{RESET}");
+            fetch_err = Some(e);
+            if arg.is_empty() {
+                return;
+            }
+        }
+    }
+
+    if !arg.is_empty() && (models.iter().any(|m| m == arg) || models.is_empty()) {
+        client.set_model(arg.to_string());
+        println!("{GREEN}model diganti → {arg}{RESET}");
+        return;
+    }
+    if fetch_err.is_some() {
+        return;
+    }
+    if models.is_empty() {
+        println!("{YELLOW}tidak ada model yang cocok{RESET}");
+        return;
+    }
+
+    println!(
+        "{DIM}model tersedia (filter: \"{}\", {} ditampilkan):{RESET}",
+        if arg.is_empty() { "semua" } else { arg },
+        models.len()
+    );
+    for (i, m) in models.iter().enumerate() {
+        println!("  {CYAN}{:>2}{RESET}. {m}", i + 1);
+    }
+
+    let pick = reader
+        .lock()
+        .unwrap()
+        .ask(&format!("{YELLOW}pilih nomor (enter=batal, atau ketik model-id): {RESET}"))
+        .unwrap_or_default();
+    let trimmed = pick.trim();
+    if trimmed.is_empty() {
+        println!("{DIM}dibatalkan{RESET}");
+        return;
+    }
+    let chosen = match trimmed.parse::<usize>() {
+        Ok(n) if n.to_string() == trimmed && n >= 1 && n <= models.len() => models[n - 1].clone(),
+        _ => trimmed.to_string(),
+    };
+    client.set_model(chosen.clone());
+    println!("{GREEN}model diganti → {chosen}{RESET}");
+}
+
+pub async fn run_repl(
+    client: Arc<dyn LlmPort>,
+    cwd: PathBuf,
+    no_stream: bool,
+    resume: Option<&str>,
+    sandbox: bool,
+) -> Result<()> {
+    let reader = Arc::new(Mutex::new(InputReader::new()));
+    let mut session = create_agent_session(client.clone(), cwd.clone(), sandbox, true).await;
+
+    if let Some(ref_str) = resume {
+        let res = session.resume(ref_str);
+        if res.ok {
+            println!("{GREEN}sesi dimuat: {} ({} turn){RESET}", res.id, res.turns);
+        } else {
+            println!("{YELLOW}{} — mulai sesi baru{RESET}", res.reason);
+        }
+    }
+
+    println!(
+        "{DIM}agent {} @ {} — cwd {}{RESET}",
+        client.model(),
+        client.base_url(),
+        cwd.display()
+    );
+    if let Some(mcp) = session.mcp.as_deref() {
+        let count = mcp.tool_defs().len();
+        if count > 0 {
+            println!(
+                "{DIM}mcp: {} server aktif, {} tool{RESET}",
+                mcp.connected_count(),
+                count
+            );
+        }
+    }
+    println!("{DIM}type your request; /help commands, /clear reset, /quit quit{RESET}\n");
+
+    loop {
+        let input = {
+            let mut guard = reader.lock().unwrap();
+            guard.ask(&format!("{CYAN}you> {RESET}"))
+        };
+        let Some(line) = input else {
+            println!("{DIM}\nstdin ditutup{RESET}");
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        match dispatch_slash_command(&mut session, trimmed, Surface::Repl).await {
+            SlashAction::Exit => break,
+            SlashAction::Model { arg } => {
+                handle_repl_model(client.as_ref(), &reader, &arg).await;
+                continue;
+            }
+            SlashAction::ResumePrompt { sessions, output } => {
+                println!("{output}");
+                if sessions.is_empty() {
+                    continue;
+                }
+                let pick = reader
+                    .lock()
+                    .unwrap()
+                    .ask(&format!("{YELLOW}pilih nomor/id sesi (enter=batal): {RESET}"))
+                    .unwrap_or_default();
+                let ref_str = pick.trim();
+                if ref_str.is_empty() {
+                    println!("{DIM}dibatalkan{RESET}");
+                    continue;
+                }
+                let r = session.resume(ref_str);
+                if r.ok {
+                    println!("{GREEN}sesi dimuat: {} ({} turn){RESET}", r.id, r.turns);
+                } else {
+                    println!("{RED}{}{RESET}", r.reason);
+                }
+                continue;
+            }
+            SlashAction::SandboxChanged { output } => {
+                println!("{output}");
+                continue;
+            }
+            SlashAction::Cleared { output } => {
+                println!("{DIM}{output}{RESET}");
+                continue;
+            }
+            SlashAction::HistoryReplaced { output, tone }
+            | SlashAction::Message { output, tone } => {
+                println!("{}", color_tone(tone, &output));
+                continue;
+            }
+            SlashAction::NotHandled => {}
+        }
+
+        let reader_confirm = reader.clone();
+        let mut confirm = |q: String| {
+            let r = reader_confirm.clone();
+            Box::pin(async move {
+                let ans = r
+                    .lock()
+                    .unwrap()
+                    .ask(&format!("\n{YELLOW}? {q} (y/N) {RESET}"))
+                    .unwrap_or_default();
+                ans.trim().to_lowercase().starts_with('y')
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        };
+
+        let mut streamed = false;
+        let mut showed_thinking = false;
+        let mut announced_tools: HashSet<usize> = HashSet::new();
+        let mut tool_ended_nl = true;
+
+        let mut on_event = |ev: TurnEvent| match ev {
+            TurnEvent::RoundStart { round, max_rounds } => {
+                showed_thinking = false;
+                announced_tools.clear();
+                println!("{DIM}  … ronde {round}/{max_rounds}: menghubungi model…{RESET}");
+            }
+            TurnEvent::ReasoningDelta(chunk) => {
+                if !showed_thinking {
+                    print!("{DIM}  💭 ");
+                    showed_thinking = true;
+                }
+                print!("{DIM}{chunk}{RESET}");
+                let _ = io::stdout().flush();
+            }
+            TurnEvent::ToolCallDelta {
+                index,
+                name,
+                arg_bytes,
+            } => {
+                if arg_bytes > 0 && announced_tools.insert(index) {
+                    if showed_thinking {
+                        println!();
+                        showed_thinking = false;
+                    }
+                    println!("{DIM}  … menyiapkan tool: {name}{RESET}");
+                }
+            }
+            TurnEvent::ContentDelta(t) => {
+                if showed_thinking {
+                    println!();
+                    showed_thinking = false;
+                }
+                if !streamed {
+                    print!("{GREEN}agent> {RESET}");
+                    streamed = true;
+                }
+                print!("{t}");
+                let _ = io::stdout().flush();
+            }
+            TurnEvent::AssistantMessage { content, .. } => {
+                if showed_thinking {
+                    println!();
+                    showed_thinking = false;
+                }
+                if streamed {
+                    println!();
+                    streamed = false;
+                } else if let Some(text) = content.filter(|s| !s.is_empty()) {
+                    println!("{GREEN}agent> {RESET}{text}");
+                }
+            }
+            TurnEvent::ToolStart { name, summary, .. } => {
+                tool_ended_nl = true;
+                println!("{DIM}  ⚙ {name} {summary}{RESET}");
+            }
+            TurnEvent::ToolOutput { chunk, .. } => {
+                if !chunk.is_empty() {
+                    print!("{DIM}{chunk}{RESET}");
+                    let _ = io::stdout().flush();
+                    tool_ended_nl = chunk.ends_with('\n');
+                }
+            }
+            TurnEvent::ToolResult {
+                name,
+                result,
+                error,
+                duration_ms,
+                ..
+            } => {
+                if !tool_ended_nl {
+                    println!();
+                    tool_ended_nl = true;
+                }
+                let dur = if duration_ms < 1000 {
+                    format!("{duration_ms}ms")
+                } else {
+                    format!("{:.1}s", duration_ms as f64 / 1000.0)
+                };
+                if error {
+                    let msg = result.strip_prefix("ERROR:").unwrap_or(&result).trim();
+                    println!("{RED}  ✗ {name}: {msg} ({dur}){RESET}");
+                } else {
+                    println!("{DIM}  ✓ {name} selesai ({dur}){RESET}");
+                }
+            }
+            TurnEvent::MaxRounds(max) => {
+                println!("{RED}stopped after {max} tool rounds{RESET}");
+            }
+            TurnEvent::Usage(_) => {}
+        };
+
+        if let Err(err) =
+            run_turn(&mut session, trimmed, !no_stream, true, &mut confirm, &mut on_event).await
+        {
+            if showed_thinking || streamed {
+                println!();
+            }
+            println!("{RED}error: {err}{RESET}");
+        }
+    }
+
+    session.close();
+    Ok(())
+}

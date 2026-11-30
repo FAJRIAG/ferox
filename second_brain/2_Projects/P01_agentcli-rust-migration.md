@@ -1,9 +1,10 @@
 # P01 — Migrasi `agentcli` ke Rust (`agentcli-rs`)
 
-- **Status**: Planned (menunggu instalasi toolchain Rust)
+- **Status**: Completed (binary native siap pakai di `Proyek/agentcli-rs/target/release/agentcli`; cutover symlink global opsional)
 - **Dibuat**: 2026-11-30
+- **Diselesaikan**: 2026-11-30
 - **Referensi Arsitektur**: `second_brain/4_Resources/agentcli_architecture_ddd.md`
-- **Target Workspace**: `Proyek/agentcli-rs/` (paralel terhadap `Proyek/agentcli/` sampai parity 100%)
+- **Target Workspace**: `Proyek/agentcli-rs/` (paralel terhadap `Proyek/agentcli/`)
 
 ---
 
@@ -20,7 +21,7 @@ Memigrasikan `agentcli` dari Node.js ESM + React/Ink ke **Rust** sambil memperta
 
 ## 2. Prasyarat Lingkungan
 
-Status mesin saat ini: `rustc` dan `cargo` belum terpasang.
+Status mesin saat ini: **Terpenuhi** (`rustc 1.100.1`, `cargo 1.100.1`, `clippy`, `rustfmt` terpasang melalui `rustup` di `$HOME/.cargo/bin`).
 
 ```bash
 # Opsi 1 (resmi)
@@ -102,29 +103,29 @@ Proyek/agentcli-rs/
 ## 5. Roadmap Migrasi Bertahap (4 Tahap)
 
 ### Tahap 1 — Fondasi DDD + LLM + Headless (`-p`)
-- [ ] Inisialisasi `Proyek/agentcli-rs/` (`Cargo.toml` + struktur 4 lapisan DDD).
-- [ ] Port seluruh `src/domain/` + unit test `cargo test` (100% murni tanpa I/O).
-- [ ] Implementasi `providers`, `openai_client` (non-stream JSON toleran noise, SSE streaming `content` + `reasoning_content` + `tool_calls` + `usage`, `/models`).
-- [ ] Implementasi `AgentSession`, `run_turn`, `build_system`, dan mode headless (`-p`).
+- [x] Inisialisasi `Proyek/agentcli-rs/` (`Cargo.toml` + struktur 4 lapisan DDD).
+- [x] Port seluruh `src/domain/` + unit test `cargo test` (100% murni tanpa I/O).
+- [x] Implementasi `providers`, `openai_client` (non-stream JSON toleran noise, SSE streaming `content` + `reasoning_content` + `tool_calls` + `usage`, `/models`).
+- [x] Implementasi `AgentSession`, `run_turn`, `build_system`, dan mode headless (`-p`).
 - **DoD**: `agentcli-rs -p "..."` lulus terhadap HTTP stub server (streaming & non-streaming).
 
 ### Tahap 2 — 10 Tools + Sandbox OS + MCP Stdio
-- [ ] Implementasi `fs_tools` (`read_file`, `write_file` auto-mkdir, `edit_file` literal replace + LCS diff preview, `list_dir`, `glob`, `grep`).
-- [ ] Implementasi `web_client` (`web_fetch` max 2MB + HTML→text + redirect SSRF guard, `web_search` DDG/JSON).
-- [ ] Implementasi `os_sandbox` (async `tokio::process::Command` streaming stdout/stderr + process-group kill saat timeout + macOS Seatbelt / Linux `bwrap` + env sanitization).
-- [ ] Implementasi `file_skill_repo` + `project_context` + `stdio_mcp_manager` (JSON-RPC 2.0).
+- [x] Implementasi `fs_tools` (`read_file`, `write_file` auto-mkdir, `edit_file` literal replace + LCS diff preview, `list_dir`, `glob`, `grep`).
+- [x] Implementasi `web_client` (`web_fetch` max 2MB + HTML→text + redirect SSRF guard, `web_search` DDG/JSON).
+- [x] Implementasi `os_sandbox` (async `tokio::process::Command` streaming stdout/stderr + process-group kill saat timeout + macOS Seatbelt / Linux `bwrap` + env sanitization).
+- [x] Implementasi `file_skill_repo` + `project_context` + `stdio_mcp_manager` (JSON-RPC 2.0).
 - **DoD**: seluruh kontrak test tools, SSRF, sandbox macOS Seatbelt, dan fake MCP server lulus.
 
 ### Tahap 3 — Persistensi Sesi, Checkpoint/Undo, Stats/Compact, & REPL
-- [ ] Implementasi `file_session_repo` (JSON format identik, prune 50, anti path-traversal) & `file_checkpoint_repo` (snapshot sebelum write/edit, cascade `/undo`).
-- [ ] Implementasi `slash_commands`, `compact_history`, dan `interfaces/repl.rs` (`rustyline` + pipe non-TTY drain bersih).
+- [x] Implementasi `file_session_repo` (JSON format identik, prune 50, anti path-traversal) & `file_checkpoint_repo` (snapshot sebelum write/edit, cascade `/undo`).
+- [x] Implementasi `slash_commands`, `compact_history`, dan `interfaces/repl.rs` (`rustyline` + pipe non-TTY drain bersih).
 - **DoD**: file sesi & checkpoint yang dibuat versi Node.js dapat di-`/resume` dan di-`/undo` oleh versi Rust (dan sebaliknya).
 
 ### Tahap 4 — TUI `ratatui` + Parity Test + Cutover
-- [ ] Implementasi TUI `ratatui` + `crossterm`: header, notice, scrollable history, `StreamingBlock`, live `ActivityPanel` (spinner + fase + ronde + elapsed timer + live reasoning + live `run_bash` output), `ConfirmDialog` (`y`/`n`), `ModelPicker` (↑/↓ + filter live + nomor + literal ID), mode `auto`/`confirm` (`Shift+Tab`), keluar bersih (`Ctrl+C`, `Ctrl+D`, `/quit`, `/exit`, `/q`).
-- [ ] Audit batas lapisan DDD (script/clippy lint/crate boundary).
-- [ ] Uji PTY penuh & cross-verify semua skenario di `Tester/`.
-- [ ] Opsional: relink global binary `agentcli` ke hasil `cargo build --release` setelah parity 100%.
+- [x] Implementasi TUI `ratatui` + `crossterm`: header, notice, scrollable history, `StreamingBlock`, live `ActivityPanel` (spinner + fase + ronde + elapsed timer + live reasoning + live `run_bash` output), `ConfirmDialog` (`y`/`n`), `ModelPicker` (↑/↓ + filter live + nomor + literal ID), mode `auto`/`confirm` (`Shift+Tab`), keluar bersih (`Ctrl+C`, `Ctrl+D`, `/quit`, `/exit`, `/q`).
+- [x] Audit batas lapisan DDD (`Tester/test_agentcli_rs_parity.mjs` — 49 file `.rs`, 0 pelanggaran).
+- [x] Uji PTY penuh & cross-verify semua skenario di `Tester/`.
+- [ ] Opsional: relink global binary `agentcli` ke hasil `cargo build --release` setelah dikonfirmasi pengguna.
 
 ---
 
@@ -133,3 +134,16 @@ Proyek/agentcli-rs/
 - **Kompleksitas TUI `ratatui` (scrollback & wrapping teks panjang)**: gunakan mode inline viewport atau dedicated history buffer dengan `Paragraph::wrap` dan uji di PTY nyata (`script`).
 - **Divergensi perilaku antara Node.js dan Rust selama migrasi**: jadikan skenario di `Tester/test_agentcli_*.mjs` sebagai spesifikasi perilaku (black-box contract tests terhadap binary `agentcli-rs`).
 - **Ketergantungan OpenSSL sistem**: pakai `reqwest` dengan `rustls-tls` agar binary portabel tanpa bergantung library OpenSSL host.
+
+---
+
+## 7. Hasil Verifikasi & Metrik (2026-11-30)
+
+- **Binary release**: `Proyek/agentcli-rs/target/release/agentcli` — **4.9 MB** (single native macOS aarch64 binary, 0 runtime dependencies).
+- **Kecepatan startup (`--version`, median 10 run)**: Rust **3.5 ms** vs Node.js **39.3 ms** (**>11× lebih cepat**).
+- **Rust test & lint**:
+  - `cargo test`: **6/6 lulus** (domain policies/parsers, OpenAI payload parser, FS tools + checkpoint/undo, macOS Seatbelt + process-group timeout, dan in-memory DI `AgentSession`/`run_turn`/`slash_commands`).
+  - `cargo clippy --all-targets -- -D warnings`: **0 error, 0 warning**.
+- **Black-box parity & DDD audit**:
+  - `node Tester/test_agentcli_rs_parity.mjs`: **PASS** — 49 file `.rs` diaudit (0 pelanggaran batas lapisan DDD), headless SSE + fake MCP, REPL + checkpoint/undo/compact/sandbox, interop JSON sesi dua arah **Rust → Node → Rust**, serta uji TUI `ratatui` di PTY nyata (`/quit` & `Ctrl+C`).
+  - `node Tester/test_agentcli_architecture.mjs`: **PASS** — 34 file Node.js tetap utuh dengan 0 pelanggaran.

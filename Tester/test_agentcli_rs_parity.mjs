@@ -1,0 +1,228 @@
+/**
+ * Black-box Parity, Cross-Language Interop (Rust ↔ Node.js), & DDD Architecture Audit
+ * untuk `Proyek/agentcli-rs`.
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+
+const RS_SRC = path.resolve('Proyek/agentcli-rs/src');
+const RS_BIN = path.resolve('Proyek/agentcli-rs/target/release/agentcli');
+const NODE_BIN = path.resolve('Proyek/agentcli/bin/agentcli.js');
+
+// ── 1. Audit DDD Dependency Rule statis pada seluruh file `.rs` ──────────────
+function listRs(dir) {
+  const out = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...listRs(p));
+    else if (e.name.endsWith('.rs')) out.push(p);
+  }
+  return out;
+}
+
+const rsFiles = listRs(RS_SRC);
+const violations = [];
+for (const file of rsFiles) {
+  const rel = path.relative(RS_SRC, file);
+  const layer = rel.split(path.sep)[0];
+  const src = readFileSync(file, 'utf8');
+  const uses = [...src.matchAll(/^\s*use\s+([^;]+);/gm)].map((m) => m[1]);
+
+  for (const u of uses) {
+    if (layer === 'domain') {
+      if (/(tokio|reqwest|ratatui|crossterm|rustyline|std::fs|crate::application|crate::infrastructure|crate::interfaces)/.test(u)) {
+        violations.push(`${rel} (domain) tidak boleh use "${u}"`);
+      }
+    } else if (layer === 'application') {
+      if (/(tokio|reqwest|ratatui|crossterm|rustyline|std::fs|crate::infrastructure|crate::interfaces)/.test(u)) {
+        violations.push(`${rel} (application) tidak boleh use "${u}"`);
+      }
+    } else if (layer === 'infrastructure') {
+      if (/(ratatui|crossterm|rustyline|crate::application|crate::interfaces)/.test(u)) {
+        violations.push(`${rel} (infrastructure) tidak boleh use "${u}"`);
+      }
+    }
+  }
+}
+assert.deepEqual(violations, [], `Pelanggaran DDD Rust:\n${violations.join('\n')}`);
+
+// ── 2. CLI --help & --version keluar 0 tanpa API key ─────────────────────────
+const tmp = mkdtempSync(path.join(tmpdir(), 'agentcli-rs-e2e-'));
+const proj = path.join(tmp, 'proj');
+mkdirSync(path.join(proj, '.agentcli'), { recursive: true });
+
+function runChild(cmd, args, { cwd, env, input = null }) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, env, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    if (input !== null) child.stdin.end(input);
+  });
+}
+
+try {
+  const cleanEnv = { PATH: process.env.PATH, HOME: tmp };
+  const h = spawnSync(RS_BIN, ['--help'], { encoding: 'utf8', env: cleanEnv });
+  assert.equal(h.status, 0);
+  assert.match(h.stdout, /--sandbox/);
+  const v = spawnSync(RS_BIN, ['--version'], { encoding: 'utf8', env: cleanEnv });
+  assert.equal(v.status, 0);
+  assert.match(v.stdout, /agentcli 0\.1\.0/);
+
+  // ── 3. Fake MCP stdio server + stub OpenAI SSE server ──────────────────────
+  const fakeMcp = path.join(tmp, 'fake-mcp.mjs');
+  writeFileSync(fakeMcp, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.id == null) return;
+  let result;
+  if (req.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} } };
+  else if (req.method === 'tools/list') result = { tools: [{ name: 'add', description: 'Add', inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } }] };
+  else if (req.method === 'tools/call') result = { content: [{ type: 'text', text: String(Number(req.params.arguments.a) + Number(req.params.arguments.b)) }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\\n');
+});
+`);
+  writeFileSync(path.join(proj, '.agentcli', 'mcp.json'), JSON.stringify({
+    mcpServers: { calc: { command: 'node', args: [fakeMcp] } },
+  }));
+
+  let sawBodies = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'openai/gpt-4o' }, { id: 'openai/gpt-4o-mini' }] }));
+      return;
+    }
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      sawBodies.push(parsed);
+      const last = parsed.messages.at(-1);
+      const text = String(last?.content ?? '');
+
+      if (parsed.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (last.role === 'tool') {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: `hasil-mcp=${last.content}` } }] }) + '\n\n');
+        } else if (text.includes('hitung-mcp')) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'pakai calc' } }] }) + '\n\n');
+          res.write('data: ' + JSON.stringify({
+            choices: [{ delta: { tool_calls: [{ index: 0, id: 'mc1', function: { name: 'mcp__calc__add', arguments: '{"a":19,"b":23}' } }] } }],
+          }) + '\n\n');
+        } else if (text.includes('buat-file')) {
+          res.write('data: ' + JSON.stringify({
+            choices: [{ delta: { tool_calls: [{ index: 0, id: 'wf1', function: { name: 'write_file', arguments: '{"path":"note.txt","content":"halo-rust\\n"}' } }] } }],
+          }) + '\n\n');
+        } else {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: `echo(${parsed.messages.length}): ${text}` } }] }) + '\n\n');
+        }
+        res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      const content = text.includes('Summarize this earlier')
+        ? '- Ringkasan sesi Rust'
+        : `echo(${parsed.messages.length}): ${text}`;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content } }],
+        usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+      }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const env = { ...process.env, AGENTCLI_HOME: tmp, OPENAI_API_KEY: 'k' };
+  const baseArgs = ['--provider', 'openai', '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'openai/gpt-4o-mini'];
+
+  try {
+    // 4. E2E Headless dengan SSE reasoning + MCP tool call
+    const hl = await runChild(RS_BIN, [...baseArgs, '-p', 'hitung-mcp'], { cwd: proj, env });
+    assert.equal(hl.status, 0, hl.stderr);
+    assert.match(hl.stdout, /hasil-mcp=42/);
+    assert.match(hl.stderr, /mcp__calc__add/);
+
+    // 5. E2E REPL Rust: buat file → /checkpoints → /undo → chat multi-turn → /stats → /compact → /quit
+    const replRs = await runChild(RS_BIN, [...baseArgs, '--repl'], {
+      cwd: proj,
+      env,
+      input: 'buat-file\n/checkpoints\n/undo\nturn-alpha\nturn-beta\nturn-gamma\n/stats\n/compact\n/mcp\n/sandbox on\n/q\n',
+    });
+    assert.equal(replRs.status, 0, replRs.stderr);
+    assert.match(replRs.stdout, /note\.txt/);
+    assert.match(replRs.stdout, /undo berhasil/);
+    assert.match(replRs.stdout, /konteks dipadatkan:/);
+    assert.match(replRs.stdout, /mcp__calc__add/);
+    assert.match(replRs.stdout, /sandbox run_bash: AKTIF/);
+
+    // 6a. Cross-language interop (Rust → Node): sesi yang disimpan Rust dibaca & dilanjutkan oleh Node.js!
+    const replNode = await runChild('node', [NODE_BIN, ...baseArgs, '--no-stream', '--repl', '--resume'], {
+      cwd: proj,
+      env,
+      input: 'lanjut-di-node\n/exit\n',
+    });
+    assert.equal(replNode.status, 0, replNode.stderr);
+    assert.match(replNode.stdout, /sesi dimuat:/, 'Node.js harus bisa membaca sesi JSON buatan Rust');
+    assert.match(replNode.stdout, /echo\(\d+\): lanjut-di-node/);
+
+    // 6b. Cross-language interop (Node → Rust): sesi yang baru saja diperbarui Node.js dibaca kembali oleh Rust!
+    const replBackRs = await runChild(RS_BIN, [...baseArgs, '--repl', '--resume'], {
+      cwd: proj,
+      env,
+      input: 'kembali-ke-rust\n/stats\n/quit\n',
+    });
+    assert.equal(replBackRs.status, 0, replBackRs.stderr);
+    assert.match(replBackRs.stdout, /sesi dimuat:/, 'Rust harus bisa membaca sesi JSON buatan Node.js');
+    assert.match(replBackRs.stdout, /echo\(\d+\): kembali-ke-rust/);
+
+    const stripAnsi = (s) =>
+      s
+        .replace(/\x1b\[[0-9;]*[Hf]/g, ' ')
+        .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+
+    // 7a. Real PTY TUI smoke test (`script` 30x100) pada binary Rust: hello → /help → /quit exit 0
+    const ptyRun = await runChild(
+      'bash',
+      [
+        '-c',
+        `{ sleep 0.4; printf "halo-pty\\r"; sleep 0.6; printf "/help\\r"; sleep 0.4; printf "/quit\\r"; } | script -q /dev/null bash -c 'stty rows 30 cols 100 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+      ],
+      { cwd: proj, env },
+    );
+    assert.equal(ptyRun.status, 0, `PTY stderr: ${ptyRun.stderr}`);
+    const ptyPlain = stripAnsi(ptyRun.stdout);
+    assert.match(ptyPlain, /agentcli v\d+\.\d+\.\d+/, 'Header TUI ratatui harus me-render di PTY nyata');
+    assert.match(ptyPlain, /Menyiapkan konteks|Menulis jawaban/, 'Live ActivityPanel harus tampil di PTY');
+    assert.match(ptyPlain, /echo\(\d+\):\s+halo-pty/, 'Jawaban streaming di TUI ratatui harus tampil');
+    assert.match(ptyPlain, /\/checkpoints/, 'Output /help di TUI ratatui harus tampil');
+
+    // 7b. Real PTY TUI exit via Ctrl+C (0x03)
+    const ptyCtrlC = await runChild(
+      'bash',
+      [
+        '-c',
+        `{ sleep 0.3; printf "\\003"; } | script -q /dev/null bash -c 'stty rows 30 cols 100 2>/dev/null; exec "$@"' _ "${RS_BIN}" ${baseArgs.join(' ')}`,
+      ],
+      { cwd: proj, env },
+    );
+    assert.equal(ptyCtrlC.status, 0, `PTY Ctrl+C stderr: ${ptyCtrlC.stderr}`);
+
+    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node bidirectional interop + PTY TUI /quit & Ctrl+C verified)`);
+  } finally {
+    server.close();
+  }
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
