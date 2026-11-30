@@ -4,7 +4,7 @@ Standar AI yang mengikat **Cursor, Claude Code, Windsurf, dan Antigravity** pada
 
 Proyek: **`agentcli`** — universal agentic CLI (**Rust native binary**, single executable) yang mendukung provider apa pun yang kompatibel OpenAI (OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Ollama, ...).
 
-> Catatan: Implementasi Node.js lama di `Proyek/agentcli/` sudah **dihentikan (legacy/arsip)**; seluruh pengembangan aktif dan binary global (`/opt/homebrew/bin/agentcli` & `agentcli-tui`) berada di **`Proyek/agentcli-rs/`**.
+> Catatan: Implementasi Node.js lama sudah dihapus; seluruh pengembangan aktif dan binary global (`/opt/homebrew/bin/agentcli` & `agentcli-tui`) berada murni di **`Proyek/agentcli-rs/`**.
 
 ## Partisi Fisik 3-Tier (WAJIB)
 

@@ -11,7 +11,6 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const RS_SRC = path.resolve('Proyek/agentcli-rs/src');
 const RS_BIN = path.resolve('Proyek/agentcli-rs/target/release/agentcli');
-const NODE_BIN = path.resolve('Proyek/agentcli/bin/agentcli.js');
 
 // ── 1. Audit DDD Dependency Rule statis pada seluruh file `.rs` ──────────────
 function listRs(dir) {
@@ -195,25 +194,15 @@ rl.on('line', (line) => {
     assert.match(replRs.stdout, /sandbox run_bash: AKTIF/);
     assert.match(replRs.stdout, /Lanjutkan sesi\s*:\s*.*agentcli --repl --resume \S+/, 'Keluar REPL (/q) harus menampilkan perintah --resume sesi');
 
-    // 6a. Cross-language interop (Rust → Node): sesi yang disimpan Rust dibaca & dilanjutkan oleh Node.js!
-    const replNode = await runChild('node', [NODE_BIN, ...baseArgs, '--no-stream', '--repl', '--resume'], {
-      cwd: proj,
-      env,
-      input: 'lanjut-di-node\n/exit\n',
-    });
-    assert.equal(replNode.status, 0, replNode.stderr);
-    assert.match(replNode.stdout, /sesi dimuat:/, 'Node.js harus bisa membaca sesi JSON buatan Rust');
-    assert.match(replNode.stdout, /echo\(\d+\): lanjut-di-node/);
-
-    // 6b. Cross-language interop (Node → Rust) + verifikasi config.json persisten (`/sandbox on` tetap ingat!)
+    // 6. Session persistence (--resume) + verifikasi config.json persisten (`/sandbox on` tetap ingat!)
     const replBackRs = await runChild(RS_BIN, [...baseArgs, '--repl', '--resume'], {
       cwd: proj,
       env,
-      input: 'kembali-ke-rust\n/config\n/stats\n/quit\n',
+      input: 'lanjut-sesi-rust\n/config\n/stats\n/quit\n',
     });
     assert.equal(replBackRs.status, 0, replBackRs.stderr);
-    assert.match(replBackRs.stdout, /sesi dimuat:/, 'Rust harus bisa membaca sesi JSON buatan Node.js');
-    assert.match(replBackRs.stdout, /echo\(\d+\): kembali-ke-rust/);
+    assert.match(replBackRs.stdout, /sesi dimuat:/, 'Rust harus bisa memuat kembali sesi tersimpan');
+    assert.match(replBackRs.stdout, /echo\(\d+\): lanjut-sesi-rust/);
     assert.match(replBackRs.stdout, /sandbox\s*:\s*AKTIF/, 'Preferensi sandbox=true di config.json harus tetap diingat antar sesi');
 
     const stripAnsi = (s) =>

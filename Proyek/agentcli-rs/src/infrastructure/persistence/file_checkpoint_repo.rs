@@ -35,14 +35,24 @@ struct CheckpointEntry {
 
 pub struct FileCheckpointStore {
     session_id: String,
+    dir_override: Option<PathBuf>,
     items: Vec<CheckpointEntry>,
     draft: Option<CheckpointEntry>,
 }
 
 impl FileCheckpointStore {
     pub fn new(session_id: &str) -> Self {
+        Self::new_inner(session_id, None)
+    }
+
+    pub fn with_dir(session_id: &str, dir: PathBuf) -> Self {
+        Self::new_inner(session_id, Some(dir))
+    }
+
+    fn new_inner(session_id: &str, dir_override: Option<PathBuf>) -> Self {
         let mut s = Self {
             session_id: String::new(),
+            dir_override,
             items: Vec::new(),
             draft: None,
         };
@@ -50,8 +60,12 @@ impl FileCheckpointStore {
         s
     }
 
+    fn base_dir(&self) -> PathBuf {
+        self.dir_override.clone().unwrap_or_else(checkpoints_dir)
+    }
+
     fn file_path(&self) -> PathBuf {
-        checkpoints_dir().join(format!("{}.json", self.session_id))
+        self.base_dir().join(format!("{}.json", self.session_id))
     }
 
     fn load_disk(&self) -> Vec<CheckpointEntry> {
@@ -62,7 +76,7 @@ impl FileCheckpointStore {
     }
 
     fn save_disk(&self) {
-        let dir = checkpoints_dir();
+        let dir = self.base_dir();
         if fs::create_dir_all(&dir).is_ok() {
             if let Ok(json) = serde_json::to_string(&self.items) {
                 let _ = fs::write(self.file_path(), json);

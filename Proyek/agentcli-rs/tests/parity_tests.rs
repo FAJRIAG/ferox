@@ -204,8 +204,8 @@ async fn fs_tools_and_checkpoint_undo() {
         .unwrap();
     assert!(bad.contains("ERROR: old_string must be a non-empty string"));
 
-    // Checkpoint snapshot before edit
-    let mut cp = FileCheckpointStore::new(&create_session_id());
+    // Checkpoint snapshot before edit (terisolasi di direktori temp, tidak mengotori ~/.config/agentcli)
+    let mut cp = FileCheckpointStore::with_dir(&create_session_id(), tmp.join("checkpoints"));
     let mut convo = vec![ChatMessage::system("sys")];
     cp.begin_turn("edit demo", convo.len());
     convo.push(ChatMessage::user("edit"));
