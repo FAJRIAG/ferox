@@ -148,7 +148,7 @@ fn pick_model_interactive(
     let surface_sel = Color::Rgb(30, 50, 74);
 
     loop {
-        // Multi-word filter (mis. "deepseek free" cocok dengan "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free")
+        // Multi-word filter (mis. "deepseek free" cocok dengan "openrouter/deepseek/deepseek-chat-free")
         let terms: Vec<String> = filter
             .split_whitespace()
             .map(|t| t.to_lowercase())

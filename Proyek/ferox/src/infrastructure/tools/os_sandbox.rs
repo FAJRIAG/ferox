@@ -111,13 +111,37 @@ pub fn build_seatbelt_profile(cwd: &Path, tmp_dir: &Path) -> String {
     .join("\n")
 }
 
-fn kill_process_group(pid: u32, sig: i32) {
+fn kill_process_tree(pid: u32, force: bool) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as i32), sig);
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe {
+            libc::kill(-(pid as i32), sig);
+        }
     }
-    #[cfg(not(unix))]
-    let _ = (pid, sig);
+    #[cfg(windows)]
+    {
+        let _ = force;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (pid, force);
+}
+
+fn default_shell(command: &str) -> (&'static str, Vec<String>) {
+    #[cfg(windows)]
+    {
+        ("cmd", vec!["/C".to_string(), command.to_string()])
+    }
+    #[cfg(not(windows))]
+    {
+        ("/bin/sh", vec!["-c".to_string(), command.to_string()])
+    }
 }
 
 struct ProcessGroupGuard {
@@ -129,8 +153,15 @@ impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if !self.finished {
             if let Some(p) = self.pid {
-                kill_process_group(p, libc::SIGTERM);
-                kill_process_group(p, libc::SIGKILL);
+                #[cfg(unix)]
+                {
+                    kill_process_tree(p, false);
+                    kill_process_tree(p, true);
+                }
+                #[cfg(not(unix))]
+                {
+                    kill_process_tree(p, true);
+                }
             }
         }
     }
@@ -218,11 +249,14 @@ async fn run_spawned(
             _ = &mut deadline, if killed_reason.is_none() => {
                 killed_reason = Some(format!("timed out after {}s", timeout_ms / 1000));
                 if let Some(p) = pid {
-                    kill_process_group(p, libc::SIGTERM);
+                    kill_process_tree(p, false);
+                    #[cfg(unix)]
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        kill_process_group(p, libc::SIGKILL);
+                        kill_process_tree(p, true);
                     });
+                    #[cfg(not(unix))]
+                    let _ = child.start_kill();
                 } else {
                     let _ = child.start_kill();
                 }
@@ -234,7 +268,9 @@ async fn run_spawned(
                     if killed_reason.is_none() {
                         killed_reason = Some(format!("output exceeded {}KB", max_bytes / 1024));
                         if let Some(p) = pid {
-                            kill_process_group(p, libc::SIGTERM);
+                            kill_process_tree(p, false);
+                            #[cfg(not(unix))]
+                            let _ = child.start_kill();
                         } else {
                             let _ = child.start_kill();
                         }
@@ -295,8 +331,8 @@ impl ShellRunnerPort for OsShellRunner {
         max_bytes: usize,
         on_output: Option<OutputFn<'_>>,
     ) -> String {
-        let args = vec!["-c".to_string(), command.to_string()];
-        run_spawned("/bin/sh", &args, cwd, None, timeout_ms, max_bytes, on_output).await
+        let (shell_bin, args) = default_shell(command);
+        run_spawned(shell_bin, &args, cwd, None, timeout_ms, max_bytes, on_output).await
     }
 
     async fn exec_sandboxed(
@@ -359,9 +395,9 @@ impl ShellRunnerPort for OsShellRunner {
                 .await
             }
             SandboxBackend::PolicyOnly => {
-                let args = vec!["-c".to_string(), command.to_string()];
+                let (shell_bin, args) = default_shell(command);
                 run_spawned(
-                    "/bin/sh",
+                    shell_bin,
                     &args,
                     cwd,
                     Some(clean_env),

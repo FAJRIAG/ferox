@@ -17,7 +17,6 @@ clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
 ignore = "0.4"
-libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"
 regex = "1"
@@ -29,6 +28,9 @@ similar = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "signal"] }
 url = "2"
 walkdir = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 lto = true

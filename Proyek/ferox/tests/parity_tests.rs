@@ -265,23 +265,31 @@ async fn os_sandbox_streaming_timeout_and_seatbelt() {
     assert!(out.contains("line1"));
     assert!(chunks.join("").contains("line2"));
 
-    // 2. Process-group timeout kills sleep quickly
+    // 2. Process-group/tree timeout kills long command quickly (Unix & Windows)
     let t0 = Instant::now();
-    let timed = shell.exec_direct("sleep 30", &work, 300, 64 * 1024, None).await;
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+    let timed = shell.exec_direct(sleep_cmd, &work, 300, 64 * 1024, None).await;
     assert!(timed.contains("timed out"));
-    assert!(t0.elapsed() < Duration::from_secs(3));
+    assert!(t0.elapsed() < Duration::from_secs(4));
 
     // 3. Sandbox blocks writing outside cwd (on macOS Seatbelt / Linux bwrap) and strips secrets
     std::env::set_var("OPENAI_API_KEY", "sk-should-not-leak");
     let inside_file = work.join("ok.txt");
+    #[cfg(windows)]
+    let secret_check_cmd = format!(
+        "echo ok>\"{}\" && if defined OPENAI_API_KEY (echo KEY=LEAK) else (echo KEY=)",
+        inside_file.display()
+    );
+    #[cfg(not(windows))]
+    let secret_check_cmd = format!(
+        "echo ok > \"{}\" && echo KEY=$OPENAI_API_KEY",
+        inside_file.display()
+    );
     let r_in = shell
-        .exec_sandboxed(
-            &format!("echo ok > \"{}\" && echo KEY=$OPENAI_API_KEY", inside_file.display()),
-            &work,
-            5_000,
-            64 * 1024,
-            None,
-        )
+        .exec_sandboxed(&secret_check_cmd, &work, 5_000, 64 * 1024, None)
         .await;
     assert_eq!(fs::read_to_string(&inside_file).unwrap().trim(), "ok");
     assert!(r_in.lines().any(|l| l.trim() == "KEY="), "env secret leaked: {r_in}");

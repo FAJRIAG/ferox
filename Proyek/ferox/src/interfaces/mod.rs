@@ -9,10 +9,12 @@ use crate::application::agent_session::AgentSession;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// Salin teks ke clipboard OS (macOS `pbcopy`, Linux `wl-copy`/`xclip`/`xsel`).
+/// Salin teks ke clipboard OS (macOS `pbcopy`, Windows `clip`, Linux `wl-copy`/`xclip`/`xsel`).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[("clip", &[])]
     } else {
         &[
             ("wl-copy", &[]),
