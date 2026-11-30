@@ -129,6 +129,7 @@ fn collect_meta(session: &AgentSession) -> DashboardMeta {
         builtin_tools: BUILTIN_TOOL_COUNT,
         mcp_tools: total_tools.saturating_sub(BUILTIN_TOOL_COUNT),
         skill_count: skills.len(),
+        active_skill_count: session.active_skills.len(),
         saved_sessions: saved.len(),
         recent_session_preview: recent_preview,
         perm_rules_count: session.permissions.allow.len() + session.permissions.deny.len(),
@@ -537,15 +538,17 @@ pub async fn run_tui(
                                     }
                                     scroll_from_bottom = 0;
                                 }
-                                SlashAction::SkillsPrompt { skills, output } => {
-                                    session_slot = Some(session);
+                                SlashAction::SkillsPrompt { mut skills, output } => {
+                                    skills.sort_by_key(|sk| !session.is_skill_active(&sk.name));
                                     if skills.is_empty() {
                                         blocks.push(RenderBlock::Assistant { text: output });
                                     } else {
                                         let items = skills
                                             .into_iter()
                                             .map(|sk| {
-                                                let badge = if sk.source == "built-in" {
+                                                let badge = if session.is_skill_active(&sk.name) {
+                                                    "[★ AKTIF]".to_string()
+                                                } else if sk.source == "built-in" {
                                                     "[built-in]".to_string()
                                                 } else {
                                                     "[lokal]".to_string()
@@ -560,13 +563,14 @@ pub async fn run_tui(
                                             .collect();
                                         list_picker = Some(ListPickerState {
                                             kind: PickerKind::Skill,
-                                            title: "Daftar Skill (/skills)".to_string(),
+                                            title: "Skill — Enter untuk Aktifkan/Nonaktifkan atau Cari skills.sh".to_string(),
                                             allow_literal: false,
                                             items,
                                             filter: String::new(),
                                             index: 0,
                                         });
                                     }
+                                    session_slot = Some(session);
                                     scroll_from_bottom = 0;
                                 }
                                 SlashAction::SkillSearchPrompt {
@@ -815,7 +819,35 @@ pub async fn run_tui(
                                     });
                                 }
                                 PickerAction::Selected(chosen_id) => {
-                                    if picker.kind == PickerKind::SkillInstall {
+                                    if let Some(online_query) = chosen_id.strip_prefix("__skills_sh_find__:") {
+                                        if let Some(mut sess) = session_slot.take() {
+                                            let q = online_query.to_string();
+                                            let cmd = format!("/skills find {q}");
+                                            busy = true;
+                                            busy_started = Some(Instant::now());
+                                            activity = ActivityState {
+                                                phase: format!("Mencari \"{q}\" di skills.sh…"),
+                                                ..Default::default()
+                                            };
+                                            let tx = bg_tx.clone();
+                                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                                            active_cancel = Some(cancel_tx);
+                                            active_task = Some(tokio::spawn(async move {
+                                                let action = tokio::select! {
+                                                    biased;
+                                                    _ = cancel_rx => SlashAction::Message {
+                                                        output: "⏹ Pencarian skills.sh dibatalkan (Esc)".to_string(),
+                                                        tone: Tone::Warn,
+                                                    },
+                                                    act = dispatch_slash_command(&mut sess, &cmd, Surface::Tui) => act,
+                                                };
+                                                let _ = tx.send(BgMessage::SlashDone {
+                                                    session: sess,
+                                                    action,
+                                                });
+                                            }));
+                                        }
+                                    } else if picker.kind == PickerKind::SkillInstall {
                                         if let Some(mut sess) = session_slot.take() {
                                             let cmd = format!("/skills add {chosen_id}");
                                             busy = true;
@@ -1432,14 +1464,26 @@ fn apply_picker_selection(
         }
         PickerKind::Skill => {
             if let Some(sess) = session_opt {
-                if let Some(body) = sess.ports.skills.load(&sess.cwd, chosen_id) {
-                    blocks.push(RenderBlock::Assistant {
-                        text: format!("# Skill: {chosen_id}\n\n{}", body.trim()),
-                    });
-                } else {
-                    blocks.push(RenderBlock::Assistant {
-                        text: format!("skill \"{chosen_id}\" tidak ditemukan"),
-                    });
+                match sess.toggle_skill(chosen_id) {
+                    Some(true) => {
+                        *meta = collect_meta(sess);
+                        blocks.push(RenderBlock::Assistant {
+                            text: format!(
+                                "★ Skill **{chosen_id}** AKTIF untuk sesi ini!\nKetik instruksimu sekarang — agent otomatis menjalankan playbook `{chosen_id}`.\n*(Pilih ulang di `/skills` atau ketik `/skills off` untuk menonaktifkan · `/skills show {chosen_id}` untuk baca isinya)*"
+                            ),
+                        });
+                    }
+                    Some(false) => {
+                        *meta = collect_meta(sess);
+                        blocks.push(RenderBlock::Assistant {
+                            text: format!("○ Skill **{chosen_id}** dinonaktifkan dari sesi ini."),
+                        });
+                    }
+                    None => {
+                        blocks.push(RenderBlock::Assistant {
+                            text: format!("skill \"{chosen_id}\" tidak ditemukan"),
+                        });
+                    }
                 }
             }
         }

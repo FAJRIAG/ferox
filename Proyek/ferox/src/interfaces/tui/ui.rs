@@ -70,14 +70,14 @@ pub struct ListPickerState {
 }
 
 impl ListPickerState {
-    pub fn filtered(&self) -> Vec<&PickerItem> {
+    pub fn filtered(&self) -> Vec<PickerItem> {
         let terms: Vec<String> = self
             .filter
             .split_whitespace()
             .map(|t| t.to_lowercase())
             .collect();
-        if terms.is_empty() {
-            self.items.iter().collect()
+        let mut out: Vec<PickerItem> = if terms.is_empty() {
+            self.items.clone()
         } else {
             self.items
                 .iter()
@@ -90,8 +90,22 @@ impl ListPickerState {
                     );
                     terms.iter().all(|t| hay.contains(t))
                 })
+                .cloned()
                 .collect()
+        };
+
+        // Pada `/skills`, setiap ketikan pencarian juga menyediakan tombol langsung ke `skills.sh`
+        let trimmed = self.filter.trim();
+        if self.kind == PickerKind::Skill && !trimmed.is_empty() {
+            out.push(PickerItem {
+                id: format!("__skills_sh_find__:{trimmed}"),
+                primary: format!("Cari & install \"{trimmed}\" di skills.sh"),
+                secondary: "Tekan Enter untuk mencari online di skills.sh & langsung aktifkan"
+                    .to_string(),
+                badge: "[skills.sh]".to_string(),
+            });
         }
+        out
     }
 }
 
@@ -101,6 +115,7 @@ pub struct DashboardMeta {
     pub builtin_tools: usize,
     pub mcp_tools: usize,
     pub skill_count: usize,
+    pub active_skill_count: usize,
     pub saved_sessions: usize,
     pub recent_session_preview: Option<String>,
     pub perm_rules_count: usize,
@@ -302,6 +317,12 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             format!(" · {} skills", state.meta.skill_count),
             Style::default().fg(TEXT_MUTED),
         ));
+        if state.meta.active_skill_count > 0 {
+            right_spans.push(Span::styled(
+                format!(" ({}★)", state.meta.active_skill_count),
+                Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+            ));
+        }
     }
     let ctx_color = if state.meta.ctx_pct >= 80 {
         ACCENT_RED
@@ -1639,13 +1660,18 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
         .border_style(Style::default().fg(BORDER_MUTED))
         .padding(Padding::horizontal(1));
 
+    let placeholder = match picker.kind {
+        PickerKind::Skill => {
+            "ketik filter skill (atau ketik kata apa saja + Enter untuk cari di skills.sh)…"
+        }
+        PickerKind::SkillInstall => "ketik untuk menyaring hasil skills.sh, lalu Enter untuk install & aktifkan…",
+        PickerKind::Model => "ketik kata kunci (mis. deepseek free, claude, flash)…",
+        PickerKind::Resume | PickerKind::Undo => "ketik untuk menyaring daftar…",
+    };
     let search_line = if picker.filter.is_empty() {
         Line::from(vec![
             Span::styled("❯ ", Style::default().fg(border_col).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                "ketik kata kunci (mis. deepseek free, claude, flash)…",
-                Style::default().fg(TEXT_MUTED),
-            ),
+            Span::styled(placeholder, Style::default().fg(TEXT_MUTED)),
         ])
     } else {
         Line::from(vec![
@@ -1735,7 +1761,25 @@ fn render_list_picker_overlay(frame: &mut Frame<'_>, area: Rect, picker: &ListPi
                         .fg(if selected { TEXT_SOFT } else { TEXT_MUTED })
                         .bg(row_bg),
                 ),
-                Span::styled(badge_str, Style::default().fg(ACCENT_GREEN).bg(row_bg)),
+                Span::styled(
+                    badge_str,
+                    Style::default()
+                        .fg(if item.badge.contains("AKTIF") {
+                            ACCENT_GREEN
+                        } else if item.badge == "[skills.sh]" {
+                            ACCENT_CYAN
+                        } else if item.badge == "[lokal]" {
+                            ACCENT_AMBER
+                        } else {
+                            TEXT_MUTED
+                        })
+                        .bg(row_bg)
+                        .add_modifier(if item.badge.contains("AKTIF") || item.badge == "[skills.sh]" {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
                 Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
             ]));
         }

@@ -430,14 +430,17 @@ pub async fn dispatch_slash_command(
                     .await
                 {
                     Ok(out) => {
+                        for s in &out.installed {
+                            session.activate_skill(s);
+                        }
                         session.refresh_system_prompt();
                         let scope = if global { "global" } else { "proyek" };
                         SlashAction::Message {
                             output: format!(
-                                "✓ {} skill terpasang ({scope} → {}):\n  - {}",
+                                "✓ {} skill terpasang & langsung AKTIF ({scope} → {}):\n  - ★ {}\nKetik instruksimu sekarang — agent otomatis menjalankan skill ini.",
                                 out.installed.len(),
                                 out.target_dir,
-                                out.installed.join("\n  - ")
+                                out.installed.join("\n  - ★ ")
                             ),
                             tone: Tone::Success,
                         }
@@ -469,6 +472,7 @@ pub async fn dispatch_slash_command(
                     .remove(target, &session.cwd, global)
                 {
                     Ok(true) => {
+                        session.active_skills.retain(|s| s != target);
                         session.refresh_system_prompt();
                         SlashAction::Message {
                             output: format!("✓ skill \"{target}\" dihapus"),
@@ -487,6 +491,49 @@ pub async fn dispatch_slash_command(
                     },
                 };
             }
+
+            // Subcommand `off` / `clear` → nonaktifkan skill aktif di sesi berjalan
+            if matches!(sub, "off" | "clear") {
+                if parts.len() >= 2 {
+                    let target = parts[1];
+                    if session.toggle_skill(target) == Some(false) {
+                        return SlashAction::Message {
+                            output: format!("○ skill \"{target}\" dinonaktifkan dari sesi ini"),
+                            tone: Tone::Info,
+                        };
+                    }
+                    return SlashAction::Message {
+                        output: format!("skill \"{target}\" memang belum aktif"),
+                        tone: Tone::Warn,
+                    };
+                }
+                let cleared = session.clear_active_skills();
+                return SlashAction::Message {
+                    output: if cleared > 0 {
+                        format!("○ {cleared} skill aktif dinonaktifkan dari sesi ini")
+                    } else {
+                        "belum ada skill yang sedang diaktifkan".to_string()
+                    },
+                    tone: Tone::Info,
+                };
+            }
+
+            // Subcommand `show` / `view` → tampilkan isi lengkap SKILL.md
+            if matches!(sub, "show" | "view") {
+                let target = parts[1..].join(" ");
+                if target.is_empty() {
+                    return SlashAction::Message {
+                        output: "gunakan: /skills show <nama-skill>".to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+                if let Some(body) = session.ports.skills.load(&session.cwd, &target) {
+                    return SlashAction::Message {
+                        output: format!("# Skill: {target}\n\n{}", body.trim()),
+                        tone: Tone::Info,
+                    };
+                }
+            }
         }
 
         let skills = session.ports.skills.discover(&session.cwd);
@@ -499,10 +546,17 @@ pub async fn dispatch_slash_command(
             }
             let list_text = skills
                 .iter()
-                .map(|s| format!("{} — {}\n  {}", s.name, s.description, s.source))
+                .map(|s| {
+                    let active_mark = if session.is_skill_active(&s.name) {
+                        " [★ AKTIF]"
+                    } else {
+                        ""
+                    };
+                    format!("{}{active_mark} — {}\n  {}", s.name, s.description, s.source)
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n")
-                + "\n\nmuat isi penuh: /skills <nama> | cari baru: /skills find <kata> | install: /skills add <owner/repo>";
+                + "\n\naktifkan: /skills <nama> | baca isi: /skills show <nama> | nonaktifkan: /skills off | cari online: /skills find <kata>";
             if surface == Surface::Tui {
                 return SlashAction::SkillsPrompt {
                     skills,
@@ -514,19 +568,59 @@ pub async fn dispatch_slash_command(
                 tone: Tone::Info,
             };
         }
-        if let Some(body) = session.ports.skills.load(&session.cwd, arg) {
+
+        let target = arg.strip_prefix("use ").map(str::trim).unwrap_or(arg);
+        if session.activate_skill(target) {
             return SlashAction::Message {
-                output: body.trim().to_string(),
-                tone: Tone::Info,
+                output: format!(
+                    "★ Skill \"{target}\" AKTIF untuk sesi ini!\nKetik instruksimu sekarang — agent otomatis menjalankan playbook `{target}`.\n(Baca isi: `/skills show {target}` · Nonaktifkan: `/skills off {target}`)"
+                ),
+                tone: Tone::Success,
             };
         }
+
+        // Jika tidak ada secara lokal, langsung cari otomatis di skills.sh!
+        if let Ok(results) = session.ports.skill_registry.search(target, 25).await {
+            if !results.is_empty() {
+                let list = results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        format!(
+                            "{:>2}. {} ({} · {} installs)\n    /skills add {}",
+                            i + 1,
+                            r.name,
+                            r.source,
+                            format_token_count(r.installs),
+                            r.id
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let output = format!(
+                    "Skill \"{target}\" belum terpasang lokal — ditemukan di skills.sh:\n{list}"
+                );
+                if surface == Surface::Tui {
+                    return SlashAction::SkillSearchPrompt {
+                        query: target.to_string(),
+                        results,
+                        output,
+                    };
+                }
+                return SlashAction::Message {
+                    output,
+                    tone: Tone::Info,
+                };
+            }
+        }
+
         let avail = if skills.is_empty() {
             "tidak ada".to_string()
         } else {
             skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
         };
         return SlashAction::Message {
-            output: format!("skill \"{arg}\" tidak ditemukan (tersedia: {avail})\ncari di skills.sh: /skills find {arg}"),
+            output: format!("skill \"{target}\" tidak ditemukan lokal maupun di skills.sh (lokal: {avail})"),
             tone: Tone::Error,
         };
     }

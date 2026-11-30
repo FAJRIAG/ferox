@@ -2,7 +2,7 @@
 //!
 //! Menjaga seluruh invarian sesi aktif (identitas, riwayat pesan, usage, checkpoints, sandbox, MCP).
 
-use crate::application::build_system_prompt::build_system;
+use crate::application::build_system_prompt::{build_system, build_system_with_active};
 use crate::application::compact_history::{compact_messages, CompactOutcome};
 use crate::application::tool_registry::builtin_tool_defs;
 use crate::domain::conversation::message::{count_user_turns, ChatMessage};
@@ -51,6 +51,7 @@ pub struct AgentSession {
     pub sandbox: bool,
     pub permissions: PermissionRules,
     pub auto_compact_pct: u8,
+    pub active_skills: Vec<String>,
 }
 
 impl AgentSession {
@@ -79,6 +80,7 @@ impl AgentSession {
             sandbox,
             permissions,
             auto_compact_pct,
+            active_skills: Vec::new(),
         };
         if let Some(cp) = s.checkpoints.as_mut() {
             cp.reset(&s.id);
@@ -122,11 +124,50 @@ impl AgentSession {
     }
 
     pub fn build_system_prompt(&self) -> String {
-        build_system(
+        build_system_with_active(
             &self.cwd,
             self.ports.project_context.as_ref(),
             self.ports.skills.as_ref(),
+            &self.active_skills,
         )
+    }
+
+    pub fn is_skill_active(&self, name: &str) -> bool {
+        self.active_skills.iter().any(|s| s == name)
+    }
+
+    /// Aktifkan skill untuk sesi berjalan dan segarkan system prompt.
+    pub fn activate_skill(&mut self, name: &str) -> bool {
+        if self.ports.skills.load(&self.cwd, name).is_none() {
+            return false;
+        }
+        if !self.is_skill_active(name) {
+            self.active_skills.push(name.to_string());
+            self.refresh_system_prompt();
+        }
+        true
+    }
+
+    /// Toggle status aktif suatu skill: `Some(true)` = aktif, `Some(false)` = nonaktif, `None` = tidak ditemukan.
+    pub fn toggle_skill(&mut self, name: &str) -> Option<bool> {
+        if let Some(pos) = self.active_skills.iter().position(|s| s == name) {
+            self.active_skills.remove(pos);
+            self.refresh_system_prompt();
+            return Some(false);
+        }
+        self.ports.skills.load(&self.cwd, name)?;
+        self.active_skills.push(name.to_string());
+        self.refresh_system_prompt();
+        Some(true)
+    }
+
+    pub fn clear_active_skills(&mut self) -> usize {
+        let count = self.active_skills.len();
+        if count > 0 {
+            self.active_skills.clear();
+            self.refresh_system_prompt();
+        }
+        count
     }
 
     /// Segarkan pesan system pertama agar skill baru yang di-install langsung aktif di sesi berjalan.

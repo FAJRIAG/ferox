@@ -692,7 +692,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         false,
         SessionPorts {
             sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
-            skills: Arc::new(StubSkills),
+            skills: Arc::new(ferox::infrastructure::skills::file_skill_repo::FileSkillRepo),
             skill_registry: Arc::new(StubSkillRegistry),
             project_context: Arc::new(StubCtx),
             fs_tools: Arc::new(StubFs),
@@ -825,6 +825,54 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         SlashAction::Message { output, .. } => assert!(output.contains("Berhasil memperbarui ferox")),
         other => panic!("expected /update outcome, got {other:?}"),
     }
+
+    // 8. Aktivasi skill ke system prompt (`[★ AKTIF]`), `/skills off`, & fallback live search `skills.sh` di `/skills`
+    match dispatch_slash_command(&mut par_session, "/skills debugging", Surface::Tui).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("AKTIF")),
+        other => panic!("expected skill activation message, got {other:?}"),
+    }
+    assert!(par_session.is_skill_active("debugging"));
+    assert!(
+        par_session.messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("<skill name=\"debugging\">"),
+        "skill aktif harus langsung disuntikkan ke system prompt"
+    );
+    match dispatch_slash_command(&mut par_session, "/skills off", Surface::Tui).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("dinonaktifkan")),
+        other => panic!("expected skill deactivation message, got {other:?}"),
+    }
+    assert!(!par_session.is_skill_active("debugging"));
+    assert!(!par_session.messages[0]
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("<skill name=\"debugging\">"));
+
+    // Ketik nama skill yang belum ada lokal (`/skills soft`) → otomatis buka hasil pencarian skills.sh!
+    match dispatch_slash_command(&mut par_session, "/skills soft", Surface::Tui).await {
+        SlashAction::SkillSearchPrompt { query, results, .. } => {
+            assert_eq!(query, "soft");
+            assert_eq!(results[0].name, "soft-best-practices");
+        }
+        other => panic!("expected automatic SkillSearchPrompt fallback, got {other:?}"),
+    }
+
+    // Di modal `/skills`, ketikan `soft` tanpa hasil lokal selalu memunculkan opsi `__skills_sh_find__:soft`
+    use ferox::interfaces::tui::ui::{ListPickerState, PickerKind};
+    let skill_picker = ListPickerState {
+        kind: PickerKind::Skill,
+        title: "Skill".into(),
+        allow_literal: false,
+        items: vec![],
+        filter: "soft".into(),
+        index: 0,
+    };
+    let filtered_items = skill_picker.filtered();
+    assert_eq!(filtered_items.len(), 1);
+    assert_eq!(filtered_items[0].id, "__skills_sh_find__:soft");
 
     let _ = fs::remove_dir_all(&tmp);
 }

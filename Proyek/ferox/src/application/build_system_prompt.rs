@@ -32,6 +32,15 @@ pub fn build_system(
     project_context: &dyn ProjectContextPort,
     skills_repo: &dyn SkillRepoPort,
 ) -> String {
+    build_system_with_active(cwd, project_context, skills_repo, &[])
+}
+
+pub fn build_system_with_active(
+    cwd: &Path,
+    project_context: &dyn ProjectContextPort,
+    skills_repo: &dyn SkillRepoPort,
+    active_skills: &[String],
+) -> String {
     let mut prompt = BASE_SYSTEM.to_string();
     prompt.push_str(&workspace_rules(cwd));
 
@@ -48,6 +57,24 @@ pub fn build_system(
             "\n\nAvailable expert skills — when a user task matches one or more skills below, call the `skill` tool FIRST to load the full expert playbook before planning or editing:\n",
         );
         prompt.push_str(&catalog);
+    }
+
+    if !active_skills.is_empty() {
+        let mut loaded_blocks = Vec::new();
+        for name in active_skills {
+            if let Some(body) = skills_repo.load(cwd, name) {
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    loaded_blocks.push(format!("<skill name=\"{name}\">\n{trimmed}\n</skill>"));
+                }
+            }
+        }
+        if !loaded_blocks.is_empty() {
+            prompt.push_str(
+                "\n\nActive pinned skills — the user explicitly activated these skills for this session. Follow their playbooks strictly:\n\n",
+            );
+            prompt.push_str(&loaded_blocks.join("\n\n"));
+        }
     }
 
     prompt

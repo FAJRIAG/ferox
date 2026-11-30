@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::env;
 use std::time::Duration;
 
-const USER_AGENT: &str = "ferox/0.2.3";
+const USER_AGENT: &str = "ferox/0.2.4";
 const MAX_REDIRECTS: usize = 5;
 const MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
 

@@ -88,7 +88,7 @@ pub fn parse_skill_spec(raw: &str) -> Result<(String, Option<String>)> {
     let owner = validate_repo_segment(parts[0])?;
     let repo = validate_repo_segment(parts[1].trim_end_matches(".git"))?;
     let skill_filter = if parts.len() >= 3 {
-        Some(validate_skill_segment(parts[2])?)
+        Some(validate_skill_segment(parts.last().copied().unwrap_or(""))?)
     } else {
         None
     };
@@ -240,6 +240,7 @@ impl SkillRegistryPort for SkillsShRegistry {
         let clone_out = tokio::time::timeout(
             Duration::from_secs(45),
             Command::new("git")
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .args(["clone", "--depth", "1", "--quiet", &clone_url])
                 .arg(&tmp_dir)
                 .output(),
