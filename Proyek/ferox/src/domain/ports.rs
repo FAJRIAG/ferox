@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 /// Preferensi persisten pengguna (`~/.config/ferox/config.json`).
@@ -256,5 +256,9 @@ pub trait FsToolsPort: Send + Sync {
     /// Daftar file relatif workspace (mematuhi `.gitignore`) untuk autocomplete `@file`.
     fn list_workspace_files(&self, _cwd: &Path, _limit: usize) -> Vec<String> {
         Vec::new()
+    }
+    /// Validasi & normalisasi direktori target untuk `/cd <path>`.
+    fn resolve_dir(&self, cwd: &Path, raw: &str) -> Result<PathBuf> {
+        Ok(cwd.join(raw))
     }
 }

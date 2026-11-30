@@ -150,6 +150,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: false,
     },
     SlashCommandSpec {
+        name: "/cd",
+        args: "[path]",
+        description: "Lihat / pindah direktori workspace aktif",
+        category: "Umum",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/config",
         args: "",
         description: "Tampilkan preferensi & aturan izin tersimpan",
@@ -222,6 +229,7 @@ pub fn format_help(surface: Surface) -> String {
         "/compact [fokus]  padatkan riwayat percakapan lama menjadi ringkasan",
         "/diff [staged]    lihat git status & diff perubahan workspace",
         "/copy             salin jawaban asisten terakhir ke clipboard",
+        "/cd [path]        lihat atau pindah direktori workspace aktif",
         "/config           tampilkan preferensi & aturan izin tersimpan",
         "/clear            reset riwayat percakapan (mulai sesi baru)",
         "/reset            reset total semua config, sesi, checkpoint & riwayat",
@@ -268,6 +276,33 @@ pub async fn dispatch_slash_command(
         return SlashAction::Message {
             output: format_help(surface),
             tone: Tone::Info,
+        };
+    }
+
+    if text == "/cd" || text.starts_with("/cd ") {
+        let arg = text["/cd".len()..].trim();
+        if arg.is_empty() {
+            return SlashAction::Message {
+                output: format!("workspace aktif: {}", session.cwd.display()),
+                tone: Tone::Info,
+            };
+        }
+        return match session.ports.fs_tools.resolve_dir(&session.cwd, arg) {
+            Ok(dir) => {
+                session.change_dir(dir.clone());
+                let skill_cnt = session.ports.skills.discover(&session.cwd).len();
+                SlashAction::Message {
+                    output: format!(
+                        "workspace pindah ke: {}\nsystem prompt, AGENTS.md & {skill_cnt} skills dimuat ulang.",
+                        dir.display()
+                    ),
+                    tone: Tone::Success,
+                }
+            }
+            Err(e) => SlashAction::Message {
+                output: format!("gagal pindah direktori: {e}"),
+                tone: Tone::Error,
+            },
         };
     }
 

@@ -314,6 +314,27 @@ async fn os_sandbox_streaming_timeout_and_seatbelt() {
         assert!(!escape_file.exists(), "sandbox {backend:?} harus memblokir tulis di luar cwd");
     }
 
+    // 4. Direktori kerja yang sudah terhapus → pesan jelas, command TIDAK dijalankan (bukan `os error 2`)
+    let gone = std::env::temp_dir().join(format!("ferox-gone-{}", create_session_id()));
+    let msg = shell
+        .exec_direct("echo should-not-run", &gone, 5_000, 64 * 1024, None)
+        .await;
+    assert!(msg.contains("no longer exists"), "pesan cwd hilang tidak jelas: {msg}");
+    assert!(!msg.contains("should-not-run"));
+    let msg_sb = shell
+        .exec_sandboxed("echo should-not-run", &gone, 5_000, 64 * 1024, None)
+        .await;
+    assert!(msg_sb.contains("no longer exists"), "sandbox: {msg_sb}");
+
+    // 5. System prompt memuat path workspace & aturan membuat proyek DI DALAM workspace + /cd pindah workspace
+    let rules = ferox::application::build_system_prompt::workspace_rules(&work);
+    assert!(rules.contains(&work.display().to_string()));
+    assert!(rules.contains("INSIDE the working directory"));
+    assert!(rules.contains("does NOT persist"));
+    let resolved_sub = StdFsTools.resolve_dir(&work, ".").unwrap();
+    assert!(resolved_sub.is_dir());
+    assert!(StdFsTools.resolve_dir(&work, "tidak-ada-folder-xyz").is_err());
+
     let _ = fs::remove_dir_all(&work);
     let _ = fs::remove_dir_all(&outside);
 }

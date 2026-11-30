@@ -17,7 +17,23 @@ const MAX_RESULTS: usize = 200;
 
 pub struct StdFsTools;
 
+fn expand_tilde(raw: &str) -> Option<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        if raw == "~" {
+            return Some(PathBuf::from(home));
+        }
+        return Some(PathBuf::from(home).join(&raw[2..]));
+    }
+    None
+}
+
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    if let Some(expanded) = expand_tilde(raw) {
+        return expanded;
+    }
     let p = Path::new(raw);
     if p.is_absolute() {
         p.to_path_buf()
@@ -406,5 +422,21 @@ impl FsToolsPort for StdFsTools {
         let mut files = walk_files(cwd, limit);
         files.sort();
         files
+    }
+
+    fn resolve_dir(&self, cwd: &Path, raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            resolve_path(cwd, trimmed)
+        };
+        if !candidate.exists() {
+            anyhow::bail!("direktori tidak ditemukan: {}", candidate.display());
+        }
+        if !candidate.is_dir() {
+            anyhow::bail!("bukan direktori: {}", candidate.display());
+        }
+        Ok(fs::canonicalize(&candidate).unwrap_or(candidate))
     }
 }

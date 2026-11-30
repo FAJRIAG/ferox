@@ -167,6 +167,18 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+/// Pesan jelas bila direktori kerja sesi sudah dihapus/dipindah (spawn akan gagal ENOENT).
+pub fn missing_cwd_error(cwd: &Path) -> Option<String> {
+    if cwd.is_dir() {
+        return None;
+    }
+    Some(format!(
+        "ERROR: working directory {} no longer exists (deleted or moved). No command was run. \
+Tell the user to run `/cd <existing-folder>`, recreate the folder, or restart ferox from an existing folder.",
+        cwd.display()
+    ))
+}
+
 async fn run_spawned(
     bin: &str,
     args: &[String],
@@ -211,7 +223,12 @@ async fn run_spawned(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return format!("ERROR: {e}"),
+        Err(e) => {
+            if let Some(msg) = missing_cwd_error(cwd) {
+                return msg;
+            }
+            return format!("ERROR: failed to start `{bin}` in {}: {e}", cwd.display());
+        }
     };
     let pid = child.id();
     let mut pg_guard = ProcessGroupGuard {
@@ -343,6 +360,9 @@ impl ShellRunnerPort for OsShellRunner {
         max_bytes: usize,
         on_output: Option<OutputFn<'_>>,
     ) -> String {
+        if let Some(msg) = missing_cwd_error(cwd) {
+            return msg;
+        }
         let (shell_bin, args) = default_shell(command);
         run_spawned(shell_bin, &args, cwd, None, timeout_ms, max_bytes, on_output).await
     }
@@ -357,6 +377,9 @@ impl ShellRunnerPort for OsShellRunner {
     ) -> String {
         if let Some(blocked) = check_sandbox_policy(command) {
             return blocked.to_string();
+        }
+        if let Some(msg) = missing_cwd_error(cwd) {
+            return msg;
         }
         let backend = detect_sandbox_backend();
         let tmp_dir = sandbox_tmp_dir();

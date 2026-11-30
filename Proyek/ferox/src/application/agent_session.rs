@@ -140,6 +140,13 @@ impl AgentSession {
         self.messages.insert(0, ChatMessage::system(sys));
     }
 
+    /// Pindah direktori kerja sesi (`/cd <path>`), muat ulang izin & system prompt.
+    pub fn change_dir(&mut self, new_cwd: PathBuf) {
+        self.cwd = new_cwd;
+        self.permissions = self.ports.config.load_permissions(&self.cwd);
+        self.refresh_system_prompt();
+    }
+
     pub fn all_tools(&self) -> Vec<Value> {
         let mut defs = builtin_tool_defs();
         if let Some(mcp) = self.mcp.as_deref() {
@@ -196,6 +203,7 @@ impl AgentSession {
             restored.insert(0, ChatMessage::system(self.build_system_prompt()));
         }
         self.messages = restored;
+        self.refresh_system_prompt();
         self.id = loaded.id;
         if let Some(cp) = self.checkpoints.as_mut() {
             cp.reset(&self.id);

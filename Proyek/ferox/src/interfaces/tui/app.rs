@@ -138,7 +138,7 @@ fn collect_meta(session: &AgentSession) -> DashboardMeta {
 
 pub async fn run_tui(
     client: Arc<dyn LlmPort>,
-    cwd: PathBuf,
+    mut cwd: PathBuf,
     initial_prompt: Option<String>,
     stream: bool,
     resume: Option<&str>,
@@ -185,7 +185,7 @@ pub async fn run_tui(
     terminal.clear()?;
 
     let host = provider_host(client.base_url());
-    let cwd_str = cwd.to_string_lossy().into_owned();
+    let mut cwd_str = cwd.to_string_lossy().into_owned();
     let version = env!("CARGO_PKG_VERSION");
 
     let mut session_slot: Option<Box<AgentSession>> = Some(Box::new(session));
@@ -422,6 +422,15 @@ pub async fn run_tui(
                             busy_started = None;
                             activity = ActivityState::default();
                             current_sandbox = session.sandbox;
+                            let next_cwd = session.cwd.to_string_lossy().into_owned();
+                            if next_cwd != cwd_str {
+                                cwd_str = next_cwd;
+                                cwd = session.cwd.clone();
+                                workspace_files = session
+                                    .ports
+                                    .fs_tools
+                                    .list_workspace_files(&cwd, MAX_AT_FILES);
+                            }
                             footer_usage = session.usage.format_footer(&session.messages);
                             meta = collect_meta(&session);
                             exit_summary = build_exit_summary(&session);

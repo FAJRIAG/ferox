@@ -222,6 +222,7 @@ ferox --reset
 | **Konteks** | `/stats` atau `/cost` | Tampilkan rincian token input/output, tekanan context window, dan estimasi biaya sesi |
 | **Konteks** | `/compact [fokus]` | Padatkan riwayat percakapan lama menjadi ringkasan padat (opsional: arahkan fokus ringkasan) |
 | **Git** | `/diff [staged]` | Tampilkan `git status` dan diff perubahan workspace (`staged` untuk perubahan yang sudah di-stage) |
+| **Umum** | `/cd [path]` | Lihat direktori workspace aktif atau pindah ke folder proyek lain tanpa restart |
 | **Umum** | `/copy` | Salin jawaban asisten terakhir langsung ke clipboard OS |
 | **Umum** | `/config` | Tampilkan konfigurasi aktif, lokasi file, preferensi, dan aturan izin (`allow`/`deny`) |
 | **Umum** | `/clear` | Mulai sesi percakapan baru & muat ulang system prompt (membaca ulang `AGENTS.md` & skill terbaru) |

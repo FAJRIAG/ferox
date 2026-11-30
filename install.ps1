@@ -1,4 +1,4 @@
-﻿# Ferox (Fe2O3) - Universal 1-line installer for Windows (PowerShell)
+# Ferox (Fe2O3) - Universal 1-line installer for Windows (PowerShell)
 # Usage:
 #   irm https://raw.githubusercontent.com/FAJRIAG/ferox/master/install.ps1 | iex
 # Optional env overrides:
