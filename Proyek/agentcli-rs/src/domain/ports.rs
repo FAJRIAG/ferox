@@ -20,6 +20,10 @@ pub struct UserPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
@@ -27,6 +31,21 @@ pub struct UserPreferences {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_pct: Option<u8>,
+}
+
+impl UserPreferences {
+    /// True bila pengguna sudah pernah menyelesaikan setup provider/endpoint.
+    pub fn is_configured(&self) -> bool {
+        self.provider
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || self
+                .base_url
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
 }
 
 /// Ringkasan satu checkpoint untuk picker interaktif `/undo`.
@@ -137,6 +156,9 @@ pub trait ConfigStorePort: Send + Sync {
     fn load_permissions(&self, cwd: &Path) -> PermissionRules;
     fn load_history(&self) -> Vec<String>;
     fn append_history(&self, entry: &str);
+    fn reset_all(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait SkillRepoPort: Send + Sync {

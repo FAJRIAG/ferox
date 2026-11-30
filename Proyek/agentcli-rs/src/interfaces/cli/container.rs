@@ -34,27 +34,53 @@ pub fn load_user_preferences() -> UserPreferences {
     FileConfigStore.load_preferences()
 }
 
-pub fn create_llm_client(args: &CliArgs, prefs: &UserPreferences) -> Result<Arc<dyn LlmPort>> {
-    let provider_name = args
-        .provider
-        .as_deref()
-        .or(prefs.provider.as_deref())
-        .unwrap_or("fajriag");
+pub fn save_user_preferences(prefs: &UserPreferences) {
+    FileConfigStore.save_preferences(prefs);
+}
 
-    // Pakai saved model hanya bila provider tidak diubah lewat flag eksplisit yang berbeda
-    let saved_model = if args.model.is_some() {
-        None
-    } else if args.provider.is_none() || prefs.provider.as_deref() == Some(provider_name) {
-        prefs.model.as_deref()
+pub fn reset_all_config() -> Result<()> {
+    FileConfigStore.reset_all()
+}
+
+pub fn create_llm_client(args: &CliArgs, prefs: &UserPreferences) -> Result<Arc<dyn LlmPort>> {
+    let provider_name = if let Some(ref p) = args.provider {
+        p.as_str()
+    } else if args.base_url.is_some() {
+        "custom"
+    } else if let Some(ref p) = prefs.provider {
+        p.as_str()
+    } else if prefs.base_url.is_some() {
+        "custom"
     } else {
+        return Err(anyhow::anyhow!(
+            "Belum ada provider terkonfigurasi. Jalankan `agentcli --setup` atau gunakan `--provider` / `--base-url`."
+        ));
+    };
+
+    let same_provider = args.provider.is_none() || prefs.provider.as_deref() == Some(provider_name);
+
+    // Pakai saved model / base_url / api_key hanya bila provider tidak diubah lewat flag eksplisit yang berbeda
+    let saved_model = if args.model.is_some() || !same_provider {
         None
+    } else {
+        prefs.model.as_deref()
+    };
+    let saved_base_url = if args.base_url.is_some() || !same_provider {
+        None
+    } else {
+        prefs.base_url.as_deref()
+    };
+    let saved_api_key = if args.api_key.is_some() || !same_provider {
+        None
+    } else {
+        prefs.api_key.as_deref()
     };
 
     let cfg = resolve_provider(
         provider_name,
         args.model.as_deref().or(saved_model),
-        args.api_key.as_deref(),
-        args.base_url.as_deref(),
+        args.api_key.as_deref().or(saved_api_key),
+        args.base_url.as_deref().or(saved_base_url),
     )?;
     Ok(Arc::new(OpenAiClient::new(
         cfg.base_url,

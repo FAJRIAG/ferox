@@ -37,12 +37,6 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         default_model: "openai/gpt-4o-mini",
     },
     ProviderPreset {
-        name: "fajriag",
-        base_url: "https://router.fajriag.ai.id/v1",
-        env_key: Some("OPENAI_API_KEY"),
-        default_model: "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free",
-    },
-    ProviderPreset {
         name: "groq",
         base_url: "https://api.groq.com/openai/v1",
         env_key: Some("GROQ_API_KEY"),
@@ -90,12 +84,35 @@ pub fn resolve_provider(
     api_key_override: Option<&str>,
     base_url_override: Option<&str>,
 ) -> Result<ResolvedProvider> {
+    if name == "custom" {
+        let base_url = base_url_override
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Provider \"custom\" membutuhkan --base-url atau konfigurasi baseUrl"))?
+            .to_string();
+        let api_key = api_key_override
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| env::var("OPENAI_API_KEY").ok().filter(|v| !v.is_empty()));
+        let model = model_override
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gpt-4o-mini")
+            .to_string();
+        return Ok(ResolvedProvider {
+            name: "custom".to_string(),
+            base_url,
+            api_key,
+            model,
+        });
+    }
+
     let preset = PROVIDERS
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| {
             anyhow!(
-                "Unknown provider \"{name}\". Known: {}",
+                "Unknown provider \"{name}\". Known: {}, custom",
                 known_provider_names()
             )
         })?;

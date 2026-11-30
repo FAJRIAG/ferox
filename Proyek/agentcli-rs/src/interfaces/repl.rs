@@ -169,6 +169,7 @@ pub async fn run_repl(
     }
     println!("{DIM}type your request; /help commands, /clear reset, /quit quit{RESET}\n");
 
+    let mut did_reset = false;
     loop {
         let input = {
             let mut guard = reader.lock().unwrap();
@@ -200,6 +201,10 @@ pub async fn run_repl(
                     Err(err) => println!("{RED}gagal menyalin: {err}{RESET}"),
                 }
                 continue;
+            }
+            SlashAction::ResetAll => {
+                did_reset = true;
+                break;
             }
             SlashAction::UndoPrompt { output, .. } | SlashAction::SkillsPrompt { output, .. } => {
                 println!("{output}");
@@ -366,6 +371,12 @@ pub async fn run_repl(
         }
     }
 
+    if did_reset {
+        session.close();
+        println!("\n{GREEN}✓ Reset total selesai{RESET} — konfigurasi, sesi, checkpoint, dan riwayat dihapus.");
+        println!("Jalankan {CYAN}agentcli{RESET} untuk memulai ulang dari Setup Awal.");
+        return Ok(());
+    }
     let turns = session.messages.iter().filter(|m| m.role == "user").count();
     if turns > 0 {
         session.save(true);

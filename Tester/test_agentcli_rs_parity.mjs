@@ -66,13 +66,20 @@ function runChild(cmd, args, { cwd, env, input = null }) {
 }
 
 try {
-  const cleanEnv = { PATH: process.env.PATH, HOME: tmp };
+  const cleanEnv = { PATH: process.env.PATH, HOME: tmp, AGENTCLI_HOME: path.join(tmp, 'empty-home') };
   const h = spawnSync(RS_BIN, ['--help'], { encoding: 'utf8', env: cleanEnv });
   assert.equal(h.status, 0);
   assert.match(h.stdout, /--sandbox/);
+  assert.match(h.stdout, /--setup/);
+  assert.match(h.stdout, /--reset/);
   const v = spawnSync(RS_BIN, ['--version'], { encoding: 'utf8', env: cleanEnv });
   assert.equal(v.status, 0);
   assert.match(v.stdout, /agentcli \d+\.\d+\.\d+/);
+
+  // Pastikan tidak ada provider pribadi yang di-hardcode saat belum di-setup
+  const noCfg = spawnSync(RS_BIN, ['-p', 'halo'], { encoding: 'utf8', env: cleanEnv });
+  assert.notEqual(noCfg.status, 0, 'Harus menolak jalan tanpa config/provider (zero hardcode)');
+  assert.match(noCfg.stderr, /--setup/);
 
   // ── 3. Fake MCP stdio server + stub OpenAI SSE server ──────────────────────
   const fakeMcp = path.join(tmp, 'fake-mcp.mjs');
@@ -276,7 +283,32 @@ rl.on('line', (line) => {
     assert.match(ptyMaturePlain, /@README_TEST\.md/, 'Tab pada popup @file harus menyisipkan path file ke prompt');
     assert.match(ptyMaturePlain, /Lanjutkan\s+Sesi/, 'Perintah /resume di TUI harus membuka picker sesi interaktif');
 
-    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, Rust↔Node interop + 429 retry + config persist + PTY /, @file, paste, pickers, Esc verified)`);
+    // 8. Uji Setup Wizard (`--setup` dengan custom URL + live /models) → auto-load tanpa flag → `--reset` hapus total
+    const setupHome = path.join(tmp, 'setup-home');
+    const setupEnv = { PATH: process.env.PATH, HOME: setupHome, AGENTCLI_HOME: setupHome };
+    const setupRes = await runChild(RS_BIN, ['--setup', '-p', 'halo-dari-setup'], {
+      cwd: proj,
+      env: setupEnv,
+      input: `custom\nhttp://127.0.0.1:${port}/v1\nsk-test-secret\n1\n`,
+    });
+    assert.equal(setupRes.status, 0, `setup stderr: ${setupRes.stderr}`);
+    assert.match(setupRes.stdout, /Setup selesai/);
+    assert.match(setupRes.stdout, /echo\(\d+\): halo-dari-setup/);
+
+    // Jalankan ulang tanpa flag --provider/--base-url/--model: harus membaca config.json hasil setup
+    const afterSetup = await runChild(RS_BIN, ['-p', 'pakai-config-saved'], { cwd: proj, env: setupEnv });
+    assert.equal(afterSetup.status, 0, afterSetup.stderr);
+    assert.match(afterSetup.stdout, /echo\(\d+\): pakai-config-saved/);
+
+    // Reset total via `--reset`: config.json harus terhapus dan tidak lagi bisa jalan tanpa setup
+    const resetRes = await runChild(RS_BIN, ['--reset'], { cwd: proj, env: setupEnv });
+    assert.equal(resetRes.status, 0, resetRes.stderr);
+    assert.match(resetRes.stdout, /Reset total selesai/);
+    const afterReset = await runChild(RS_BIN, ['-p', 'harus-gagal'], { cwd: proj, env: setupEnv });
+    assert.notEqual(afterReset.status, 0);
+    assert.match(afterReset.stderr, /--setup/);
+
+    console.log(`PASS test_agentcli_rs_parity (${rsFiles.length} .rs files audited, 0 DDD violations, zero hardcode + setup/reset + 429 retry + config persist + PTY /, @file, paste, pickers, Esc verified)`);
   } finally {
     server.close();
   }

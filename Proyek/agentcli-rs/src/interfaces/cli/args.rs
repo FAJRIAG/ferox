@@ -10,7 +10,7 @@ use std::env;
     about = "Universal agentic CLI (Rust) — any OpenAI-compatible provider"
 )]
 pub struct CliArgs {
-    /// Provider preset (openai, anthropic, gemini, openrouter, fajriag, groq, deepseek, ollama, lmstudio)
+    /// Provider preset (openai, anthropic, gemini, openrouter, groq, deepseek, ollama, lmstudio, custom)
     #[arg(long, env = "AGENT_PROVIDER")]
     pub provider: Option<String>,
 
@@ -49,6 +49,14 @@ pub struct CliArgs {
     /// Enable OS-level sandbox for run_bash
     #[arg(long = "sandbox")]
     pub sandbox: bool,
+
+    /// Run interactive setup wizard (provider, base URL, API key, model)
+    #[arg(long = "setup")]
+    pub setup: bool,
+
+    /// Reset all saved config, sessions, checkpoints, and prompt history, then run setup
+    #[arg(long = "reset")]
+    pub reset: bool,
 }
 
 impl CliArgs {

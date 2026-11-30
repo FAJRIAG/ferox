@@ -211,6 +211,7 @@ pub async fn run_tui(
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     let mut should_quit = false;
+    let mut did_reset = false;
 
     while !should_quit {
         let elapsed_ms = busy_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
@@ -549,6 +550,11 @@ pub async fn run_tui(
                                     };
                                     blocks.push(RenderBlock::Assistant { text: msg });
                                     scroll_from_bottom = 0;
+                                }
+                                SlashAction::ResetAll => {
+                                    session_slot = Some(session);
+                                    did_reset = true;
+                                    should_quit = true;
                                 }
                                 SlashAction::SandboxChanged { output } => {
                                     session_slot = Some(session);
@@ -1141,16 +1147,23 @@ pub async fn run_tui(
         handle.abort();
     }
     if let Some(mut sess) = session_slot.take() {
-        let turns = sess.messages.iter().filter(|m| m.role == "user").count();
-        if turns > 0 {
-            sess.save(true);
+        if !did_reset {
+            let turns = sess.messages.iter().filter(|m| m.role == "user").count();
+            if turns > 0 {
+                sess.save(true);
+            }
+            exit_summary = build_exit_summary(&sess);
         }
-        exit_summary = build_exit_summary(&sess);
         sess.close();
     }
     drop(terminal);
     drop(guard);
-    print_exit_session_summary(&exit_summary, false);
+    if did_reset {
+        println!("\n\x1b[32m✓ Reset total selesai\x1b[0m — konfigurasi, sesi, checkpoint, dan riwayat dihapus.");
+        println!("Jalankan \x1b[1;36magentcli\x1b[0m untuk memulai ulang dari Setup Awal.");
+    } else {
+        print_exit_session_summary(&exit_summary, false);
+    }
     Ok(())
 }
 

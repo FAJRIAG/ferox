@@ -4,7 +4,10 @@
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{ConfigStorePort, UserPreferences};
 use crate::infrastructure::config::paths::config_dir;
+use anyhow::Result;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const MAX_HISTORY_ENTRIES: usize = 200;
@@ -47,8 +50,12 @@ impl ConfigStorePort for FileConfigStore {
     fn save_preferences(&self, prefs: &UserPreferences) {
         let dir = config_dir();
         if fs::create_dir_all(&dir).is_ok() {
+            let path = Self::prefs_path();
             if let Ok(json) = serde_json::to_string_pretty(prefs) {
-                let _ = fs::write(Self::prefs_path(), json);
+                if fs::write(&path, json).is_ok() {
+                    #[cfg(unix)]
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
             }
         }
     }
@@ -102,6 +109,14 @@ impl ConfigStorePort for FileConfigStore {
                 .join("\n");
             let _ = fs::write(Self::history_path(), format!("{body}\n"));
         }
+    }
+
+    fn reset_all(&self) -> Result<()> {
+        let dir = config_dir();
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
     }
 }
 

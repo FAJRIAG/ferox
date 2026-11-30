@@ -29,6 +29,7 @@ pub enum SlashAction {
     UndoPrompt { checkpoints: Vec<CheckpointSummary>, output: String },
     SkillsPrompt { skills: Vec<SkillInfo>, output: String },
     Copy { text: String },
+    ResetAll,
     SandboxChanged { output: String },
     Cleared { output: String },
     HistoryReplaced { output: String, tone: Tone },
@@ -158,6 +159,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: false,
     },
     SlashCommandSpec {
+        name: "/reset",
+        args: "",
+        description: "Reset total config, sesi, checkpoint & riwayat",
+        category: "Umum",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
         name: "/quit",
         args: "",
         description: "Keluar dari agentcli (/exit, /q)",
@@ -211,6 +219,7 @@ pub fn format_help(surface: Surface) -> String {
         "/copy             salin jawaban asisten terakhir ke clipboard",
         "/config           tampilkan preferensi & aturan izin tersimpan",
         "/clear            reset riwayat percakapan (mulai sesi baru)",
+        "/reset            reset total semua config, sesi, checkpoint & riwayat",
         "/quit (/exit, /q) keluar (atau Ctrl+C / Ctrl+D)",
     ];
     match surface {
@@ -516,6 +525,16 @@ pub async fn dispatch_slash_command(
         session.reset();
         return SlashAction::Cleared {
             output: "konteks di-reset".to_string(),
+        };
+    }
+
+    if text == "/reset" {
+        return match session.ports.config.reset_all() {
+            Ok(()) => SlashAction::ResetAll,
+            Err(e) => SlashAction::Message {
+                output: format!("gagal mereset: {e}"),
+                tone: Tone::Error,
+            },
         };
     }
 

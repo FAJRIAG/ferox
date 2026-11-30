@@ -2,7 +2,7 @@
 
 use crate::domain::ports::SkillRepoPort;
 use crate::domain::skill::{parse_frontmatter, SkillInfo};
-use crate::infrastructure::config::paths::{bundled_skills_dir, config_dir};
+use crate::infrastructure::config::paths::config_dir;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,14 +11,11 @@ pub struct FileSkillRepo;
 
 impl SkillRepoPort for FileSkillRepo {
     fn discover(&self, cwd: &Path) -> Vec<SkillInfo> {
-        let mut roots: Vec<PathBuf> = vec![
+        let roots: Vec<PathBuf> = vec![
             cwd.join("skills"),
             cwd.join(".agentcli").join("skills"),
             config_dir().join("skills"),
         ];
-        if let Some(bundled) = bundled_skills_dir() {
-            roots.push(bundled);
-        }
 
         let mut seen = HashSet::new();
         let mut skills = Vec::new();
