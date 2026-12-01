@@ -34,6 +34,7 @@ pub enum SlashAction {
         output: String,
     },
     SubagentsPrompt,
+    SubagentsStop,
     Copy { text: String },
     ToggleMouseCapture,
     ResetAll,
@@ -76,8 +77,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/subagents",
-        args: "",
-        description: "Pantau log live semua subagent aktif/selesai (Ctrl+O)",
+        args: "[stop]",
+        description: "Pantau log subagent (Ctrl+O) atau `/subagents stop` hentikan",
         category: "Tools",
         takes_arg: false,
     },
@@ -234,7 +235,8 @@ pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
 }
 
 pub fn is_known_slash_command(cmd_token: &str) -> bool {
-    matches!(cmd_token, "/exit" | "/q") || SLASH_COMMANDS.iter().any(|s| s.name == cmd_token)
+    matches!(cmd_token, "/exit" | "/q" | "/subagent")
+        || SLASH_COMMANDS.iter().any(|s| s.name == cmd_token)
 }
 
 pub fn format_help(surface: Surface) -> String {
@@ -242,7 +244,7 @@ pub fn format_help(surface: Surface) -> String {
         "/help             tampilkan bantuan ini",
         "/model [f|id]     daftar/pilih/ganti model",
         "/skills [find|add|rm] daftar skill / cari & install dari skills.sh",
-        "/subagents        pantau log live semua subagent aktif/selesai (Ctrl+O)",
+        "/subagents [stop] pantau log live subagent (`Ctrl+O`) atau hentikan background",
         "/mcp [reload]     status server MCP & daftar tool eksternal",
         "/sandbox [on|off] status/toggle sandbox run_bash",
         "/sessions         daftar sesi tersimpan",
@@ -308,12 +310,26 @@ pub async fn dispatch_slash_command(
         };
     }
 
-    if text == "/subagents" {
-        return match surface {
-            Surface::Tui => SlashAction::SubagentsPrompt,
-            Surface::Repl => SlashAction::Message {
-                output: "Gunakan Ctrl+O atau `/subagents` di mode TUI interaktif untuk membuka panel monitor log subagent.".to_string(),
-                tone: Tone::Info,
+    let mut ws = text.split_whitespace();
+    if let Some("/subagents" | "/subagent") = ws.next() {
+        return match (ws.next(), ws.next()) {
+            (None, _) => match surface {
+                Surface::Tui => SlashAction::SubagentsPrompt,
+                Surface::Repl => SlashAction::Message {
+                    output: "Gunakan Ctrl+O atau `/subagents` di mode TUI interaktif untuk membuka panel monitor log subagent.".to_string(),
+                    tone: Tone::Info,
+                },
+            },
+            (Some("stop"), None) => match surface {
+                Surface::Tui => SlashAction::SubagentsStop,
+                Surface::Repl => SlashAction::Message {
+                    output: "Di REPL subagent berjalan sinkron; tekan Ctrl+C atau Esc di TUI untuk menghentikan.".to_string(),
+                    tone: Tone::Info,
+                },
+            },
+            _ => SlashAction::Message {
+                output: "gunakan: `/subagents` atau `/subagents stop`".to_string(),
+                tone: Tone::Warn,
             },
         };
     }
@@ -374,6 +390,12 @@ pub async fn dispatch_slash_command(
                     output: format!("gagal memeriksa update: {e}"),
                     tone: Tone::Error,
                 },
+            };
+        }
+        if !arg.is_empty() {
+            return SlashAction::Message {
+                output: "gunakan: `/update` atau `/update check`".to_string(),
+                tone: Tone::Warn,
             };
         }
         return match session.ports.updater.self_update().await {
@@ -452,13 +474,26 @@ pub async fn dispatch_slash_command(
 
             // Subcommand `add` / `install` → install skill langsung dari skills.sh / GitHub
             if matches!(sub, "add" | "install") {
-                let global = parts[1..].iter().any(|p| matches!(*p, "-g" | "--global"));
-                let spec = parts[1..]
-                    .iter()
-                    .find(|p| !p.starts_with('-'))
-                    .copied()
-                    .unwrap_or("");
-                if spec.is_empty() {
+                let mut global = false;
+                let mut unknown_flag: Option<&str> = None;
+                let mut positional: Vec<&str> = Vec::new();
+                for p in &parts[1..] {
+                    if matches!(*p, "-g" | "--global") {
+                        global = true;
+                    } else if p.starts_with('-') {
+                        unknown_flag = Some(*p);
+                    } else {
+                        positional.push(*p);
+                    }
+                }
+                if let Some(bad) = unknown_flag {
+                    return SlashAction::Message {
+                        output: format!("opsi tidak dikenal `{bad}` — gunakan: /skills add <owner/repo[/skill]> [-g]"),
+                        tone: Tone::Warn,
+                    };
+                }
+                let spec = positional.first().copied().unwrap_or("");
+                if spec.is_empty() || positional.len() > 1 {
                     return SlashAction::Message {
                         output: "gunakan: /skills add <owner/repo[/skill]> [-g]  (contoh: /skills add vercel-labs/agent-skills)".to_string(),
                         tone: Tone::Warn,
@@ -495,13 +530,26 @@ pub async fn dispatch_slash_command(
 
             // Subcommand `remove` / `rm` / `uninstall`
             if matches!(sub, "remove" | "rm" | "uninstall") {
-                let global = parts[1..].iter().any(|p| matches!(*p, "-g" | "--global"));
-                let target = parts[1..]
-                    .iter()
-                    .find(|p| !p.starts_with('-'))
-                    .copied()
-                    .unwrap_or("");
-                if target.is_empty() {
+                let mut global = false;
+                let mut unknown_flag: Option<&str> = None;
+                let mut positional: Vec<&str> = Vec::new();
+                for p in &parts[1..] {
+                    if matches!(*p, "-g" | "--global") {
+                        global = true;
+                    } else if p.starts_with('-') {
+                        unknown_flag = Some(*p);
+                    } else {
+                        positional.push(*p);
+                    }
+                }
+                if let Some(bad) = unknown_flag {
+                    return SlashAction::Message {
+                        output: format!("opsi tidak dikenal `{bad}` — gunakan: /skills remove <nama-skill> [-g]"),
+                        tone: Tone::Warn,
+                    };
+                }
+                let target = positional.first().copied().unwrap_or("");
+                if target.is_empty() || positional.len() > 1 {
                     return SlashAction::Message {
                         output: "gunakan: /skills remove <nama-skill> [-g]".to_string(),
                         tone: Tone::Warn,
@@ -537,7 +585,7 @@ pub async fn dispatch_slash_command(
             if matches!(sub, "off" | "clear") {
                 if parts.len() >= 2 {
                     let target = parts[1];
-                    if session.toggle_skill(target) == Some(false) {
+                    if session.deactivate_skill(target) {
                         return SlashAction::Message {
                             output: format!("○ skill \"{target}\" dinonaktifkan dari sesi ini"),
                             tone: Tone::Info,
@@ -572,6 +620,20 @@ pub async fn dispatch_slash_command(
                     return SlashAction::Message {
                         output: format!("# Skill: {target}\n\n{}", body.trim()),
                         tone: Tone::Info,
+                    };
+                }
+                return SlashAction::Message {
+                    output: format!("skill \"{target}\" tidak ditemukan secara lokal (lihat `/skills` atau cari via `/skills find {target}`)."),
+                    tone: Tone::Warn,
+                };
+            }
+
+            if sub == "use" {
+                let target = parts[1..].join(" ");
+                if target.is_empty() {
+                    return SlashAction::Message {
+                        output: "gunakan: /skills use <nama-skill> (atau `/skills <nama-skill>`)".to_string(),
+                        tone: Tone::Warn,
                     };
                 }
             }
@@ -794,10 +856,15 @@ pub async fn dispatch_slash_command(
 
     if text == "/diff" || text.starts_with("/diff ") {
         let arg = text["/diff".len()..].trim();
-        let cmd = if arg == "staged" || arg == "--staged" || arg == "--cached" {
+        let cmd = if arg.is_empty() {
+            "git status -sb && echo '---' && git diff --stat && git diff"
+        } else if matches!(arg, "staged" | "--staged" | "--cached") {
             "git status -sb && echo '---' && git diff --staged --stat && git diff --staged"
         } else {
-            "git status -sb && echo '---' && git diff --stat && git diff"
+            return SlashAction::Message {
+                output: "gunakan: `/diff` atau `/diff staged`".to_string(),
+                tone: Tone::Warn,
+            };
         };
         let out = session
             .ports

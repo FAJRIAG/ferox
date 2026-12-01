@@ -20,12 +20,13 @@ use crate::application::slash_commands::{
 use crate::application::subagent::{run_readonly_subagent, run_worker_subagent};
 use crate::application::tool_registry::{builtin_tool_defs, ToolAdapters};
 use crate::domain::conversation::message::{
-    is_tool_error_output, messages_to_blocks, rollback_failed_turn, ChatMessage, RenderBlock,
+    is_tool_error_output, messages_to_blocks, rollback_turn_to, ChatMessage, RenderBlock,
 };
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
-    BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort, TurnEvent,
+    BackgroundSubagentInfo, BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort,
+    TurnEvent,
 };
 use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
@@ -52,10 +53,11 @@ use futures_util::{FutureExt, StreamExt};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::json;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
@@ -112,30 +114,149 @@ enum BgMessage {
     UpdateChecked(Option<String>),
     BackgroundSubagentDone {
         id: usize,
+        epoch: u64,
         role: String,
         task: String,
         result: String,
         usage: UsageRecord,
+        cancelled: bool,
     },
+}
+
+struct RunningBgEntry {
+    info: BackgroundSubagentInfo,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 struct TuiBgSubagentSpawner {
     tx: mpsc::UnboundedSender<BgMessage>,
     client: Arc<dyn LlmPort>,
     ports: SessionPorts,
-    permissions: PermissionRules,
+    permissions: Arc<Mutex<PermissionRules>>,
     next_id: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+    running: Arc<Mutex<HashMap<usize, RunningBgEntry>>>,
+}
+
+impl TuiBgSubagentSpawner {
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn update_permissions(&self, perms: PermissionRules) {
+        if let Ok(mut guard) = self.permissions.lock() {
+            *guard = perms;
+        }
+    }
+
+    fn mark_stopped_in_ui(subagents: &mut [SubagentStatus], ids: &[usize], label: &str) {
+        for id in ids {
+            if let Some(slot) = subagents.iter_mut().find(|s| s.id == *id) {
+                if !slot.done {
+                    slot.done = true;
+                    slot.error = true;
+                    slot.status = label.to_string();
+                    slot.logs.push(format!("⏹ {label}"));
+                }
+            }
+        }
+    }
 }
 
 impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
+    fn list_running(&self) -> Vec<BackgroundSubagentInfo> {
+        let Ok(map) = self.running.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<BackgroundSubagentInfo> =
+            map.values().map(|e| e.info.clone()).collect();
+        items.sort_by_key(|i| i.id);
+        items
+    }
+
+    fn stop(&self, target_id: Option<usize>) -> Result<Vec<usize>, String> {
+        let mut drained: Vec<RunningBgEntry> = Vec::new();
+        {
+            let mut map = self
+                .running
+                .lock()
+                .map_err(|_| "lock background subagent gagal".to_string())?;
+            if let Some(raw_id) = target_id {
+                let resolved = if map.contains_key(&raw_id) {
+                    Some(raw_id)
+                } else if raw_id < 100 && map.contains_key(&(100 + raw_id)) {
+                    Some(100 + raw_id)
+                } else {
+                    None
+                };
+                if let Some(key) = resolved {
+                    if let Some(entry) = map.remove(&key) {
+                        drained.push(entry);
+                    }
+                }
+            } else {
+                let keys: Vec<usize> = map.keys().copied().collect();
+                for k in keys {
+                    if let Some(entry) = map.remove(&k) {
+                        drained.push(entry);
+                    }
+                }
+            }
+        }
+        drained.sort_by_key(|e| e.info.id);
+        let mut ids = Vec::with_capacity(drained.len());
+        for mut entry in drained {
+            ids.push(entry.info.id);
+            if let Some(cancel) = entry.cancel.take() {
+                let _ = cancel.send(());
+            }
+            let _ = self.tx.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
+                id: entry.info.id,
+                role: entry.info.role,
+                task: entry.info.task,
+                round: 0,
+                status: "dihentikan".to_string(),
+                detail: Some("⏹ dihentikan atas permintaan".to_string()),
+                done: true,
+                error: true,
+            }));
+        }
+        Ok(ids)
+    }
+
     fn spawn(&self, req: BackgroundSubagentRequest) -> Result<usize, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let my_epoch = self.current_epoch();
         let tx = self.tx.clone();
         let client = Arc::clone(&self.client);
         let ports = self.ports.clone();
-        let permissions = self.permissions.clone();
+        let permissions = self
+            .permissions
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
         let role = req.role.clone();
         let task_short: String = req.task.chars().take(44).collect();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut map) = self.running.lock() {
+            map.insert(
+                id,
+                RunningBgEntry {
+                    info: BackgroundSubagentInfo {
+                        id,
+                        role: role.clone(),
+                        task: task_short.clone(),
+                    },
+                    cancel: Some(cancel_tx),
+                },
+            );
+        }
+        let running_done = Arc::clone(&self.running);
+        let epoch_ref = Arc::clone(&self.epoch);
         let _ = tx.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
             id,
             role: role.clone(),
@@ -163,9 +284,13 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                 mcp: None,
             };
             let tx_prog = tx.clone();
+            let epoch_cb = Arc::clone(&epoch_ref);
             let role_cb = role.clone();
             let task_cb = task_short.clone();
             let sub_cb = |s_round: usize, status: &str, detail: Option<&str>, done: bool, error: bool| {
+                if epoch_cb.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
                 let _ = tx_prog.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
                     id,
                     role: role_cb.clone(),
@@ -177,60 +302,81 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                     error,
                 }));
             };
-            let (res, usage) = if matches!(role.as_str(), "explorer" | "reviewer") {
-                run_readonly_subagent(
-                    &args,
-                    &req.cwd,
-                    client.as_ref(),
-                    ports.project_context.as_ref(),
-                    &adapters,
-                    Some(&sub_cb),
-                )
-                .await
-            } else {
-                let tx_confirm = tx.clone();
-                let mut confirm = |q: String| {
-                    let txc = tx_confirm.clone();
-                    Box::pin(async move {
-                        let (rtx, rrx) = oneshot::channel();
-                        if txc
-                            .send(BgMessage::ConfirmRequest {
-                                question: q,
-                                reply: rtx,
-                            })
-                            .is_err()
-                        {
-                            return false;
-                        }
-                        rrx.await.unwrap_or(false)
-                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
-                };
-                run_worker_subagent(
-                    &args,
-                    &req.cwd,
-                    req.sandbox,
-                    &permissions,
-                    client.as_ref(),
-                    ports.project_context.as_ref(),
-                    &adapters,
-                    &mut confirm,
-                    None,
-                    None,
-                    Some(&sub_cb),
-                )
-                .await
+            let role_run = role.clone();
+            let run_fut = async {
+                if matches!(role_run.as_str(), "explorer" | "reviewer") {
+                    run_readonly_subagent(
+                        &args,
+                        &req.cwd,
+                        client.as_ref(),
+                        ports.project_context.as_ref(),
+                        &adapters,
+                        Some(&sub_cb),
+                    )
+                    .await
+                } else {
+                    let tx_confirm = tx.clone();
+                    let mut confirm = |q: String| {
+                        let txc = tx_confirm.clone();
+                        Box::pin(async move {
+                            let (rtx, rrx) = oneshot::channel();
+                            if txc
+                                .send(BgMessage::ConfirmRequest {
+                                    question: q,
+                                    reply: rtx,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            rrx.await.unwrap_or(false)
+                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                    };
+                    run_worker_subagent(
+                        &args,
+                        &req.cwd,
+                        req.sandbox,
+                        &permissions,
+                        client.as_ref(),
+                        ports.project_context.as_ref(),
+                        &adapters,
+                        &mut confirm,
+                        None,
+                        None,
+                        Some(&sub_cb),
+                    )
+                    .await
+                }
             };
-            let result = match res {
-                Ok(s) => s,
-                Err(e) => format!("ERROR: {e}"),
+            let (result, usage, cancelled) = tokio::select! {
+                biased;
+                _ = cancel_rx => (
+                    "ERROR: Subagent background dihentikan oleh pengguna.".to_string(),
+                    UsageRecord::default(),
+                    true,
+                ),
+                (res, usage) = run_fut => {
+                    let s = match res {
+                        Ok(s) => s,
+                        Err(e) => format!("ERROR: {e}"),
+                    };
+                    (s, usage, false)
+                }
             };
-            let _ = tx.send(BgMessage::BackgroundSubagentDone {
-                id,
-                role,
-                task: task_short,
-                result,
-                usage,
-            });
+            if let Ok(mut map) = running_done.lock() {
+                map.remove(&id);
+            }
+            if epoch_ref.load(Ordering::Acquire) == my_epoch {
+                let _ = tx.send(BgMessage::BackgroundSubagentDone {
+                    id,
+                    epoch: my_epoch,
+                    role,
+                    task: task_short,
+                    result,
+                    usage,
+                    cancelled,
+                });
+            }
         });
         Ok(id)
     }
@@ -289,13 +435,16 @@ pub async fn run_tui(
     }
 
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgMessage>();
-    let bg_spawner: Arc<dyn BackgroundSubagentSpawner> = Arc::new(TuiBgSubagentSpawner {
+    let bg_spawner_impl = Arc::new(TuiBgSubagentSpawner {
         tx: bg_tx.clone(),
         client: Arc::clone(&client),
         ports: session.ports.clone(),
-        permissions: session.permissions.clone(),
+        permissions: Arc::new(Mutex::new(session.permissions.clone())),
         next_id: Arc::new(AtomicUsize::new(101)),
+        epoch: Arc::new(AtomicU64::new(1)),
+        running: Arc::new(Mutex::new(HashMap::new())),
     });
+    let bg_spawner: Arc<dyn BackgroundSubagentSpawner> = bg_spawner_impl.clone();
     session.bg_subagent_spawner = Some(Arc::clone(&bg_spawner));
     let active_steer = Arc::clone(&session.steer_queue);
     let mut blocks: Vec<RenderBlock> = Vec::new();
@@ -365,6 +514,7 @@ pub async fn run_tui(
     let mut spinner_tick: usize = 0;
     let mut activity = ActivityState::default();
     let mut pending_confirm: Option<(String, oneshot::Sender<bool>)> = None;
+    let mut confirm_queue: VecDeque<(String, oneshot::Sender<bool>)> = VecDeque::new();
     let mut list_picker: Option<ListPickerState> = None;
     let mut slash_index: usize = 0;
     let mut slash_dismissed = false;
@@ -381,6 +531,7 @@ pub async fn run_tui(
     let mut queued_prompts: Vec<String> = Vec::new();
     let mut pending_bg_notices: Vec<(String, UsageRecord)> = Vec::new();
     let mut subagent_monitor: Option<SubagentMonitorState> = None;
+    let mut active_turn_block_base: Option<usize> = None;
     let mut dirty = true;
 
     let mut events = EventStream::new();
@@ -471,7 +622,7 @@ pub async fn run_tui(
 
         tokio::select! {
             _ = ticker.tick() => {
-                if busy || activity.subagents.iter().any(|s| !s.done) {
+                if busy || activity.subagents.iter().any(|s| s.id >= 100 && !s.done) {
                     spinner_tick = spinner_tick.wrapping_add(1);
                     dirty = true;
                 }
@@ -496,6 +647,13 @@ pub async fn run_tui(
                                 activity.tool_output.clear();
                                 activity.live_text.clear();
                                 activity.subagents.retain(|s| s.id >= 100 || !s.done);
+                                if let Some(ref mut mon) = subagent_monitor {
+                                    if activity.subagents.is_empty() {
+                                        mon.selected_idx = 0;
+                                    } else {
+                                        mon.selected_idx = mon.selected_idx.min(activity.subagents.len() - 1);
+                                    }
+                                }
                             }
                             TurnEvent::Status(status_msg) => {
                                 activity.phase = status_msg;
@@ -627,17 +785,24 @@ pub async fn run_tui(
                                     duration_ms: None,
                                 });
                                 let _ = reply.send(true);
-                            } else {
+                            } else if pending_confirm.is_none() {
                                 pending_confirm = Some((question, reply));
+                            } else {
+                                confirm_queue.push_back((question, reply));
                             }
                         }
                         BgMessage::BackgroundSubagentDone {
                             id,
+                            epoch,
                             role,
                             task,
                             result,
                             usage,
+                            cancelled,
                         } => {
+                            if epoch != bg_spawner_impl.current_epoch() {
+                                continue;
+                            }
                             let is_err = is_tool_error_output(&result);
                             let tag = if id >= 100 {
                                 format!("BG#{}", id - 100)
@@ -646,8 +811,10 @@ pub async fn run_tui(
                             };
                             if let Some(slot) = activity.subagents.iter_mut().find(|s| s.id == id) {
                                 slot.done = true;
-                                slot.error = is_err;
-                                slot.status = if is_err {
+                                slot.error = is_err || cancelled;
+                                slot.status = if cancelled {
+                                    "dihentikan".to_string()
+                                } else if is_err {
                                     "selesai dengan error".to_string()
                                 } else {
                                     "selesai".to_string()
@@ -657,7 +824,7 @@ pub async fn run_tui(
                                 name: format!("subagent {tag} ({role})"),
                                 summary: task,
                                 result: result.clone(),
-                                error: is_err,
+                                error: is_err || cancelled,
                                 duration_ms: None,
                             });
                             let notice = format!("[Hasil background subagent {tag} [{role}]]:\n{result}");
@@ -671,10 +838,12 @@ pub async fn run_tui(
                             } else {
                                 pending_bg_notices.push((notice, usage));
                             }
-                            status_toast = Some((
-                                format!("✓ Subagent {tag} [{role}] selesai"),
-                                Instant::now(),
-                            ));
+                            let toast_msg = if cancelled {
+                                format!("⏹ Subagent {tag} [{role}] dihentikan")
+                            } else {
+                                format!("✓ Subagent {tag} [{role}] selesai")
+                            };
+                            status_toast = Some((toast_msg, Instant::now()));
                             scroll_from_bottom = 0;
                         }
                         BgMessage::TurnDone {
@@ -687,6 +856,22 @@ pub async fn run_tui(
                             busy = false;
                             busy_started = None;
                             let partial_text = std::mem::take(&mut activity.live_text);
+                            // Pastikan tidak ada subagent foreground (< 100) tertinggal status aktif
+                            // setelah giliran induk selesai atau dibatalkan lewat Esc.
+                            for s in &mut activity.subagents {
+                                if s.id < 100 && !s.done {
+                                    s.done = true;
+                                    s.error = cancelled || error.is_some();
+                                    s.status = if cancelled {
+                                        "dihentikan (Esc)".to_string()
+                                    } else if error.is_some() {
+                                        "gagal / terhenti".to_string()
+                                    } else {
+                                        "selesai".to_string()
+                                    };
+                                    s.logs.push(format!("⏹ {}", s.status));
+                                }
+                            }
                             let kept_subs = std::mem::take(&mut activity.subagents);
                             activity = ActivityState {
                                 subagents: kept_subs,
@@ -707,6 +892,10 @@ pub async fn run_tui(
                                 .fs_tools
                                 .list_workspace_files(&cwd, MAX_AT_FILES);
                             if cancelled {
+                                let base_b = active_turn_block_base.take().unwrap_or(blocks.len());
+                                if base_b <= blocks.len() {
+                                    blocks.truncate(base_b);
+                                }
                                 if let Ok(mut q) = session.steer_queue.lock() {
                                     q.clear();
                                 }
@@ -722,6 +911,7 @@ pub async fn run_tui(
                                     });
                                 }
                             } else {
+                                active_turn_block_base = None;
                                 if let Some(err) = error {
                                     blocks.push(RenderBlock::Assistant {
                                         text: format!("error: {err}"),
@@ -734,7 +924,7 @@ pub async fn run_tui(
                                             q.remove(pos);
                                         }
                                     }
-                                    launch_agent_turn(
+                                    dispatch_queued_or_launch(
                                         session,
                                         next_prompt,
                                         stream,
@@ -745,6 +935,7 @@ pub async fn run_tui(
                                         &mut activity,
                                         &mut active_cancel,
                                         &mut active_task,
+                                        &mut active_turn_block_base,
                                     );
                                 } else {
                                     session_slot = Some(session);
@@ -763,6 +954,7 @@ pub async fn run_tui(
                                 ..Default::default()
                             };
                             current_sandbox = session.sandbox;
+                            bg_spawner_impl.update_permissions(session.permissions.clone());
                             let next_cwd = session.cwd.to_string_lossy().into_owned();
                             if next_cwd != cwd_str {
                                 cwd_str = next_cwd;
@@ -972,7 +1164,36 @@ pub async fn run_tui(
                                         scroll_from_bottom: 0,
                                     });
                                 }
+                                SlashAction::SubagentsStop => {
+                                    session_slot = Some(session);
+                                    if let Ok(stopped) = bg_spawner_impl.stop(None) {
+                                        if stopped.is_empty() {
+                                            blocks.push(RenderBlock::Assistant {
+                                                text: "Tidak ada background subagent aktif yang berjalan.".to_string(),
+                                            });
+                                        } else {
+                                            TuiBgSubagentSpawner::mark_stopped_in_ui(
+                                                &mut activity.subagents,
+                                                &stopped,
+                                                "dihentikan (/subagents stop)",
+                                            );
+                                            status_toast = Some((
+                                                format!("⏹ {} background subagent dihentikan", stopped.len()),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                    scroll_from_bottom = 0;
+                                }
                                 SlashAction::ResetAll => {
+                                    bg_spawner_impl.bump_epoch();
+                                    let _ = bg_spawner_impl.stop(None);
+                                    queued_prompts.clear();
+                                    if let Ok(mut q) = session.steer_queue.lock() {
+                                        q.clear();
+                                    }
+                                    pending_bg_notices.clear();
+                                    activity.subagents.clear();
                                     session_slot = Some(session);
                                     did_reset = true;
                                     should_quit = true;
@@ -982,12 +1203,23 @@ pub async fn run_tui(
                                     blocks.push(RenderBlock::Assistant { text: output });
                                 }
                                 SlashAction::Cleared { .. } => {
+                                    bg_spawner_impl.bump_epoch();
+                                    let _ = bg_spawner_impl.stop(None);
+                                    pending_bg_notices.clear();
+                                    queued_prompts.clear();
+                                    if let Ok(mut q) = session.steer_queue.lock() {
+                                        q.clear();
+                                    }
                                     blocks.clear();
-                                    activity.subagents.retain(|s| s.id >= 100 && !s.done);
+                                    activity.subagents.clear();
                                     scroll_from_bottom = 0;
                                     session_slot = Some(session);
                                 }
                                 SlashAction::HistoryReplaced { output, .. } => {
+                                    workspace_files = session
+                                        .ports
+                                        .fs_tools
+                                        .list_workspace_files(&cwd, MAX_AT_FILES);
                                     blocks = messages_to_blocks(&session.messages);
                                     blocks.push(RenderBlock::Assistant { text: output });
                                     scroll_from_bottom = 0;
@@ -1003,6 +1235,35 @@ pub async fn run_tui(
                                 }
                                 SlashAction::NotHandled => {
                                     session_slot = Some(session);
+                                }
+                            }
+                            if !busy
+                                && list_picker.is_none()
+                                && pending_confirm.is_none()
+                                && !queued_prompts.is_empty()
+                                && !should_quit
+                                && !did_reset
+                            {
+                                if let Some(sess) = session_slot.take() {
+                                    let next_prompt = queued_prompts.remove(0);
+                                    if let Ok(mut q) = sess.steer_queue.lock() {
+                                        if let Some(pos) = q.iter().position(|x| x == &next_prompt) {
+                                            q.remove(pos);
+                                        }
+                                    }
+                                    dispatch_queued_or_launch(
+                                        sess,
+                                        next_prompt,
+                                        stream,
+                                        &bg_tx,
+                                        &mut blocks,
+                                        &mut busy,
+                                        &mut busy_started,
+                                        &mut activity,
+                                        &mut active_cancel,
+                                        &mut active_task,
+                                        &mut active_turn_block_base,
+                                    );
                                 }
                             }
                         }
@@ -1023,6 +1284,29 @@ pub async fn run_tui(
                                 text: "⏹ Memuat daftar model dibatalkan (Esc)".to_string(),
                             });
                             scroll_from_bottom = 0;
+                            if !queued_prompts.is_empty() && !should_quit && !did_reset {
+                                if let Some(sess) = session_slot.take() {
+                                    let next_prompt = queued_prompts.remove(0);
+                                    if let Ok(mut q) = sess.steer_queue.lock() {
+                                        if let Some(pos) = q.iter().position(|x| x == &next_prompt) {
+                                            q.remove(pos);
+                                        }
+                                    }
+                                    dispatch_queued_or_launch(
+                                        sess,
+                                        next_prompt,
+                                        stream,
+                                        &bg_tx,
+                                        &mut blocks,
+                                        &mut busy,
+                                        &mut busy_started,
+                                        &mut activity,
+                                        &mut active_cancel,
+                                        &mut active_task,
+                                        &mut active_turn_block_base,
+                                    );
+                                }
+                            }
                         }
                         BgMessage::ModelsFetched { arg, result } => {
                             active_task = None;
@@ -1037,7 +1321,7 @@ pub async fn run_tui(
                             let active_model = client.model();
                             match result {
                                 Ok(models) => {
-                                    if !arg.is_empty() && (models.iter().any(|m| m == &arg) || models.is_empty()) {
+                                    if !arg.is_empty() && models.iter().any(|m| m == &arg) {
                                         client.set_model(arg.clone());
                                         if let Some(sess) = session_slot.as_deref() {
                                             sess.persist_model(&arg);
@@ -1078,23 +1362,41 @@ pub async fn run_tui(
                                     }
                                 }
                                 Err(err) => {
-                                    if !arg.is_empty() {
-                                        client.set_model(arg.clone());
-                                        if let Some(sess) = session_slot.as_deref() {
-                                            sess.persist_model(&arg);
-                                            meta = collect_meta(sess);
+                                    blocks.push(RenderBlock::Assistant {
+                                        text: format!(
+                                            "{err}\nmodel aktif: {}\nketik manual: /model <model-id>",
+                                            client.model()
+                                        ),
+                                    });
+                                }
+                            }
+                            if !busy
+                                && list_picker.is_none()
+                                && pending_confirm.is_none()
+                                && !queued_prompts.is_empty()
+                                && !should_quit
+                                && !did_reset
+                            {
+                                if let Some(sess) = session_slot.take() {
+                                    let next_prompt = queued_prompts.remove(0);
+                                    if let Ok(mut q) = sess.steer_queue.lock() {
+                                        if let Some(pos) = q.iter().position(|x| x == &next_prompt) {
+                                            q.remove(pos);
                                         }
-                                        blocks.push(RenderBlock::Assistant {
-                                            text: format!("model diganti → {arg} (tersimpan)"),
-                                        });
-                                    } else {
-                                        blocks.push(RenderBlock::Assistant {
-                                            text: format!(
-                                                "{err}\nmodel aktif: {}\nketik manual: /model <model-id>",
-                                                client.model()
-                                            ),
-                                        });
                                     }
+                                    dispatch_queued_or_launch(
+                                        sess,
+                                        next_prompt,
+                                        stream,
+                                        &bg_tx,
+                                        &mut blocks,
+                                        &mut busy,
+                                        &mut busy_started,
+                                        &mut activity,
+                                        &mut active_cancel,
+                                        &mut active_task,
+                                        &mut active_turn_block_base,
+                                    );
                                 }
                             }
                         }
@@ -1123,9 +1425,13 @@ pub async fn run_tui(
                         Event::Paste(raw) => {
                             selection = None;
                             if let Some(picker) = list_picker.as_mut() {
-                                picker.filter.push_str(raw.trim());
+                                let clean: String = raw
+                                    .chars()
+                                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                                    .collect();
+                                picker.filter.push_str(clean.trim());
                                 picker.index = 0;
-                            } else if pending_confirm.is_none() {
+                            } else if pending_confirm.is_none() && subagent_monitor.is_none() {
                                 let normalized = normalize_pasted_text(&raw);
                                 insert_str_at(&mut input, &mut cursor, &normalized);
                                 history_pos = None;
@@ -1139,8 +1445,10 @@ pub async fn run_tui(
                             MouseEventKind::ScrollUp => {
                                 if let Some(picker) = list_picker.as_mut() {
                                     picker.index = picker.index.saturating_sub(1);
+                                } else if let Some(ref mut mon) = subagent_monitor {
+                                    mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_add(3);
                                 } else {
-                                    scroll_from_bottom = scroll_from_bottom.saturating_add(3);
+                                    clamp_scroll_up(&mut scroll_from_bottom, 3, rendered_vp);
                                 }
                             }
                             MouseEventKind::ScrollDown => {
@@ -1149,12 +1457,16 @@ pub async fn run_tui(
                                     if len > 0 {
                                         picker.index = (picker.index + 1).min(len - 1);
                                     }
+                                } else if let Some(ref mut mon) = subagent_monitor {
+                                    mon.scroll_from_bottom = mon.scroll_from_bottom.saturating_sub(3);
                                 } else {
                                     scroll_from_bottom = scroll_from_bottom.saturating_sub(3);
                                 }
                             }
                             MouseEventKind::Down(MouseButton::Left)
-                                if list_picker.is_none() && pending_confirm.is_none() =>
+                                if list_picker.is_none()
+                                    && pending_confirm.is_none()
+                                    && subagent_monitor.is_none() =>
                             {
                                 if let Some(vp) = rendered_vp {
                                     let rows = &history_cache.rows;
@@ -1190,11 +1502,13 @@ pub async fn run_tui(
                                     }
                                 }
                             }
-                            MouseEventKind::Drag(MouseButton::Left) if drag_selecting => {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if drag_selecting && subagent_monitor.is_none() =>
+                            {
                                 if let Some(vp) = rendered_vp {
                                     let rows = &history_cache.rows;
                                     if me.row <= vp.rect.y {
-                                        scroll_from_bottom = scroll_from_bottom.saturating_add(1);
+                                        clamp_scroll_up(&mut scroll_from_bottom, 1, rendered_vp);
                                     } else if me.row + 1 >= vp.rect.y + vp.rect.height {
                                         scroll_from_bottom = scroll_from_bottom.saturating_sub(1);
                                     }
@@ -1242,7 +1556,7 @@ pub async fn run_tui(
                             {
                                 if subagent_monitor.is_some() {
                                     subagent_monitor = None;
-                                } else {
+                                } else if pending_confirm.is_none() && list_picker.is_none() {
                                     let sel = activity.subagents.len().saturating_sub(1);
                                     subagent_monitor = Some(SubagentMonitorState {
                                         selected_idx: sel,
@@ -1292,9 +1606,15 @@ pub async fn run_tui(
                                     Ok(raw) if !raw.is_empty() => {
                                         selection = None;
                                         if let Some(picker) = list_picker.as_mut() {
-                                            picker.filter.push_str(raw.trim());
+                                            let clean: String = raw
+                                                .chars()
+                                                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                                                .collect();
+                                            picker.filter.push_str(clean.trim());
                                             picker.index = 0;
-                                        } else if pending_confirm.is_none() {
+                                        } else if pending_confirm.is_none()
+                                            && subagent_monitor.is_none()
+                                        {
                                             let normalized = normalize_pasted_text(&raw);
                                             let nchars = normalized.chars().count();
                                             insert_str_at(&mut input, &mut cursor, &normalized);
@@ -1324,11 +1644,13 @@ pub async fn run_tui(
                                     if let Some((_, tx)) = pending_confirm.take() {
                                         let _ = tx.send(true);
                                     }
+                                    pending_confirm = confirm_queue.pop_front();
                                 }
                                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                                     if let Some((_, tx)) = pending_confirm.take() {
                                         let _ = tx.send(false);
                                     }
+                                    pending_confirm = confirm_queue.pop_front();
                                 }
                                 _ => {}
                             }
@@ -1378,6 +1700,30 @@ pub async fn run_tui(
                                         mon.scroll_from_bottom = 0;
                                         subagent_monitor = Some(mon);
                                     }
+                                    KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                                        if let Some(sub) = activity.subagents.get(mon.selected_idx) {
+                                            if !sub.done && sub.id >= 100 {
+                                                let sub_id = sub.id;
+                                                if let Ok(stopped) = bg_spawner_impl.stop(Some(sub_id)) {
+                                                    TuiBgSubagentSpawner::mark_stopped_in_ui(
+                                                        &mut activity.subagents,
+                                                        &stopped,
+                                                        "dihentikan (Ctrl+O)",
+                                                    );
+                                                    status_toast = Some((
+                                                        format!("⏹ BG#{} dihentikan", sub_id - 100),
+                                                        Instant::now(),
+                                                    ));
+                                                }
+                                            } else if !sub.done && busy {
+                                                status_toast = Some((
+                                                    "Subagent utama berjalan — tekan Esc di luar modal untuk hentikan".to_string(),
+                                                    Instant::now(),
+                                                ));
+                                            }
+                                        }
+                                        subagent_monitor = Some(mon);
+                                    }
                                     _ => {
                                         subagent_monitor = Some(mon);
                                     }
@@ -1403,8 +1749,10 @@ pub async fn run_tui(
                                             let cmd = format!("/skills find {q}");
                                             busy = true;
                                             busy_started = Some(Instant::now());
+                                            let kept_subs = std::mem::take(&mut activity.subagents);
                                             activity = ActivityState {
                                                 phase: format!("Mencari \"{q}\" di skills.sh…"),
+                                                subagents: kept_subs,
                                                 ..Default::default()
                                             };
                                             let tx = bg_tx.clone();
@@ -1430,8 +1778,10 @@ pub async fn run_tui(
                                             let cmd = format!("/skills add {chosen_id}");
                                             busy = true;
                                             busy_started = Some(Instant::now());
+                                            let kept_subs = std::mem::take(&mut activity.subagents);
                                             activity = ActivityState {
                                                 phase: format!("Menginstall skill {chosen_id} dari skills.sh…"),
+                                                subagents: kept_subs,
                                                 ..Default::default()
                                             };
                                             let tx = bg_tx.clone();
@@ -1453,7 +1803,8 @@ pub async fn run_tui(
                                             }));
                                         }
                                     } else {
-                                        apply_picker_selection(
+                                        let prev_cwd_str = cwd_str.clone();
+                                        let history_changed = apply_picker_selection(
                                             picker.kind,
                                             &chosen_id,
                                             client.as_ref(),
@@ -1463,6 +1814,38 @@ pub async fn run_tui(
                                             &mut exit_summary,
                                             &mut footer_usage,
                                         );
+                                        if history_changed {
+                                            if picker.kind == PickerKind::Resume {
+                                                if let Some(sess) = session_slot.as_deref() {
+                                                    let next_cwd = sess.cwd.to_string_lossy().into_owned();
+                                                    if next_cwd != prev_cwd_str {
+                                                        cwd_str = next_cwd;
+                                                        cwd = sess.cwd.clone();
+                                                        workspace_files = sess
+                                                            .ports
+                                                            .fs_tools
+                                                            .list_workspace_files(&cwd, MAX_AT_FILES);
+                                                    }
+                                                    current_sandbox = sess.sandbox;
+                                                    bg_spawner_impl.bump_epoch();
+                                                    let _ = bg_spawner_impl.stop(None);
+                                                    bg_spawner_impl.update_permissions(sess.permissions.clone());
+                                                    activity.subagents.clear();
+                                                    pending_bg_notices.clear();
+                                                    queued_prompts.clear();
+                                                    if let Ok(mut q) = sess.steer_queue.lock() {
+                                                        q.clear();
+                                                    }
+                                                }
+                                            } else if picker.kind == PickerKind::Undo {
+                                                if let Some(sess) = session_slot.as_deref() {
+                                                    workspace_files = sess
+                                                        .ports
+                                                        .fs_tools
+                                                        .list_workspace_files(&cwd, MAX_AT_FILES);
+                                                }
+                                            }
+                                        }
                                     }
                                     scroll_from_bottom = 0;
                                 }
@@ -1584,6 +1967,20 @@ pub async fn run_tui(
                                             let _ = cancel_tx.send(());
                                             activity.phase = "Menghentikan proses…".to_string();
                                         }
+                                    } else if activity.subagents.iter().any(|s| s.id >= 100 && !s.done) {
+                                        if let Ok(stopped) = bg_spawner_impl.stop(None) {
+                                            if !stopped.is_empty() {
+                                                TuiBgSubagentSpawner::mark_stopped_in_ui(
+                                                    &mut activity.subagents,
+                                                    &stopped,
+                                                    "dihentikan (Esc)",
+                                                );
+                                                status_toast = Some((
+                                                    format!("⏹ {} background subagent dihentikan", stopped.len()),
+                                                    Instant::now(),
+                                                ));
+                                            }
+                                        }
                                     } else {
                                         slash_dismissed = true;
                                         at_dismissed = true;
@@ -1602,7 +1999,7 @@ pub async fn run_tui(
                                     }
                                 }
                             KeyCode::PageUp => {
-                                scroll_from_bottom = scroll_from_bottom.saturating_add(6);
+                                clamp_scroll_up(&mut scroll_from_bottom, 6, rendered_vp);
                             }
                             KeyCode::PageDown => {
                                 scroll_from_bottom = scroll_from_bottom.saturating_sub(6);
@@ -1730,7 +2127,7 @@ pub async fn run_tui(
                                     should_quit = true;
                                     continue;
                                 }
-                                if text == "/subagents" {
+                                if matches!(text.as_str(), "/subagents" | "/subagent") {
                                     input.clear();
                                     cursor = 0;
                                     slash_dismissed = false;
@@ -1739,6 +2136,30 @@ pub async fn run_tui(
                                         selected_idx: sel,
                                         scroll_from_bottom: 0,
                                     });
+                                    continue;
+                                }
+                                if matches!(text.as_str(), "/subagents stop" | "/subagent stop") {
+                                    input.clear();
+                                    cursor = 0;
+                                    slash_dismissed = false;
+                                    if let Ok(stopped) = bg_spawner_impl.stop(None) {
+                                        if stopped.is_empty() {
+                                            status_toast = Some((
+                                                "Tidak ada background subagent aktif".to_string(),
+                                                Instant::now(),
+                                            ));
+                                        } else {
+                                            TuiBgSubagentSpawner::mark_stopped_in_ui(
+                                                &mut activity.subagents,
+                                                &stopped,
+                                                "dihentikan (/subagents stop)",
+                                            );
+                                            status_toast = Some((
+                                                format!("⏹ {} background subagent dihentikan", stopped.len()),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
                                     continue;
                                 }
                                 if busy {
@@ -1762,6 +2183,10 @@ pub async fn run_tui(
 
                                     if text == "/mouse" {
                                         toggle_mouse_capture(&mut mouse_capture);
+                                        if !mouse_capture {
+                                            selection = None;
+                                            drag_selecting = false;
+                                        }
                                         status_toast = Some((
                                             if mouse_capture {
                                                 "Mouse TUI aktif".to_string()
@@ -1773,14 +2198,24 @@ pub async fn run_tui(
                                         continue;
                                     }
 
+                                    let is_slash = text.starts_with('/')
+                                        && !text.contains('\n')
+                                        && is_known_slash_command(
+                                            text.split_whitespace().next().unwrap_or(""),
+                                        );
                                     queued_prompts.push(text.clone());
-                                    if let Ok(mut q) = active_steer.lock() {
-                                        q.push_back(text);
+                                    if !is_slash {
+                                        if let Ok(mut q) = active_steer.lock() {
+                                            q.push_back(text.clone());
+                                        }
                                     }
-                                    status_toast = Some((
-                                        format!("✓ Prompt masuk antrean (#{})", queued_prompts.len()),
-                                        Instant::now(),
-                                    ));
+                                    let toast = if is_slash {
+                                        let cmd = text.split_whitespace().next().unwrap_or(&text);
+                                        format!("✓ Perintah {cmd} masuk antrean (#{})", queued_prompts.len())
+                                    } else {
+                                        format!("✓ Prompt masuk antrean (#{})", queued_prompts.len())
+                                    };
+                                    status_toast = Some((toast, Instant::now()));
                                     continue;
                                 }
                                 // Simpan ke prompt history (kecuali /quit)
@@ -1847,6 +2282,7 @@ pub async fn run_tui(
                                     &mut activity,
                                     &mut active_cancel,
                                     &mut active_task,
+                                    &mut active_turn_block_base,
                                 );
                             }
                             KeyCode::Char(ch)
@@ -1890,8 +2326,40 @@ pub async fn run_tui(
         }
     }
 
+    let _ = bg_spawner_impl.stop(None);
+    if let Some((_, tx)) = pending_confirm.take() {
+        let _ = tx.send(false);
+    }
+    while let Some((_, tx)) = confirm_queue.pop_front() {
+        let _ = tx.send(false);
+    }
+    if let Some(cancel_tx) = active_cancel.take() {
+        let _ = cancel_tx.send(());
+    }
     if let Some(handle) = active_task.take() {
-        handle.abort();
+        let wait_until = tokio::time::Instant::now() + Duration::from_millis(1200);
+        while session_slot.is_none() && tokio::time::Instant::now() < wait_until {
+            tokio::select! {
+                maybe_msg = bg_rx.recv() => match maybe_msg {
+                    Some(BgMessage::TurnDone { session, .. })
+                    | Some(BgMessage::SlashDone { session, .. }) => {
+                        session_slot = Some(session);
+                        break;
+                    }
+                    Some(BgMessage::ConfirmRequest { reply, .. }) => {
+                        let _ = reply.send(false);
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(wait_until) => break,
+            }
+        }
+        if session_slot.is_none() {
+            handle.abort();
+        } else {
+            let _ = handle.await;
+        }
     }
     if let Some(mut sess) = session_slot.take() {
         if !did_reset {
@@ -2008,7 +2476,8 @@ fn handle_list_picker_key(key: KeyEvent, picker: &mut ListPickerState) -> Picker
         }
         KeyCode::Char(ch)
             if !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && !ch.is_control() =>
         {
             picker.filter.push(ch);
             picker.index = 0;
@@ -2028,7 +2497,7 @@ fn apply_picker_selection(
     meta: &mut DashboardMeta,
     exit_summary: &mut crate::interfaces::ExitSessionSummary,
     footer_usage: &mut String,
-) {
+) -> bool {
     match kind {
         PickerKind::Model => {
             client.set_model(chosen_id.to_string());
@@ -2039,6 +2508,7 @@ fn apply_picker_selection(
             blocks.push(RenderBlock::Assistant {
                 text: format!("model diganti → {chosen_id} (tersimpan)"),
             });
+            false
         }
         PickerKind::Resume => {
             if let Some(sess) = session_opt {
@@ -2051,10 +2521,11 @@ fn apply_picker_selection(
                     *meta = collect_meta(sess);
                     *exit_summary = build_exit_summary(sess);
                     *footer_usage = sess.usage.format_footer(&sess.messages);
-                } else {
-                    blocks.push(RenderBlock::Assistant { text: res.reason });
+                    return true;
                 }
+                blocks.push(RenderBlock::Assistant { text: res.reason });
             }
+            false
         }
         PickerKind::Undo => {
             if let Some(sess) = session_opt {
@@ -2070,10 +2541,11 @@ fn apply_picker_selection(
                     *meta = collect_meta(sess);
                     *exit_summary = build_exit_summary(sess);
                     *footer_usage = sess.usage.format_footer(&sess.messages);
-                } else {
-                    blocks.push(RenderBlock::Assistant { text: res.reason });
+                    return true;
                 }
+                blocks.push(RenderBlock::Assistant { text: res.reason });
             }
+            false
         }
         PickerKind::Skill => {
             if let Some(sess) = session_opt {
@@ -2099,8 +2571,9 @@ fn apply_picker_selection(
                     }
                 }
             }
+            false
         }
-        PickerKind::SkillInstall => {}
+        PickerKind::SkillInstall => false,
     }
 }
 
@@ -2383,6 +2856,77 @@ fn has_following_key_input(batch: &[Event], idx: usize) -> bool {
     })
 }
 
+fn clamp_scroll_up(scroll_from_bottom: &mut u16, delta: u16, vp: Option<ChatViewport>) {
+    let max_sc = vp
+        .map(|v| {
+            v.total_rows
+                .saturating_sub(v.rect.height as usize)
+                .min(u16::MAX as usize) as u16
+        })
+        .unwrap_or(u16::MAX);
+    *scroll_from_bottom = scroll_from_bottom.saturating_add(delta).min(max_sc);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_queued_or_launch(
+    mut sess: Box<AgentSession>,
+    text: String,
+    stream: bool,
+    bg_tx: &mpsc::UnboundedSender<BgMessage>,
+    blocks: &mut Vec<RenderBlock>,
+    busy: &mut bool,
+    busy_started: &mut Option<Instant>,
+    activity: &mut ActivityState,
+    active_cancel: &mut Option<oneshot::Sender<()>>,
+    active_task: &mut Option<tokio::task::JoinHandle<()>>,
+    active_turn_block_base: &mut Option<usize>,
+) {
+    if text.starts_with('/') && !text.contains('\n') {
+        let cmd_token = text.split_whitespace().next().unwrap_or("");
+        if is_known_slash_command(cmd_token) {
+            *busy = true;
+            *busy_started = Some(Instant::now());
+            let kept_subs = std::mem::take(&mut activity.subagents);
+            *activity = ActivityState {
+                phase: format!("Menjalankan {cmd_token}…"),
+                subagents: kept_subs,
+                ..Default::default()
+            };
+            let tx = bg_tx.clone();
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            *active_cancel = Some(cancel_tx);
+            *active_task = Some(tokio::spawn(async move {
+                let action = tokio::select! {
+                    biased;
+                    _ = cancel_rx => SlashAction::Message {
+                        output: "⏹ Perintah dibatalkan (Esc)".to_string(),
+                        tone: Tone::Warn,
+                    },
+                    act = dispatch_slash_command(&mut sess, &text, Surface::Tui) => act,
+                };
+                let _ = tx.send(BgMessage::SlashDone {
+                    session: sess,
+                    action,
+                });
+            }));
+            return;
+        }
+    }
+    launch_agent_turn(
+        sess,
+        text,
+        stream,
+        bg_tx,
+        blocks,
+        busy,
+        busy_started,
+        activity,
+        active_cancel,
+        active_task,
+        active_turn_block_base,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_agent_turn(
     mut sess: Box<AgentSession>,
@@ -2395,7 +2939,10 @@ fn launch_agent_turn(
     activity: &mut ActivityState,
     active_cancel: &mut Option<oneshot::Sender<()>>,
     active_task: &mut Option<tokio::task::JoinHandle<()>>,
+    active_turn_block_base: &mut Option<usize>,
 ) {
+    *active_turn_block_base = Some(blocks.len());
+    let base_msg_len = sess.messages.len();
     blocks.push(RenderBlock::User { text: text.clone() });
     *busy = true;
     *busy_started = Some(Instant::now());
@@ -2434,7 +2981,10 @@ fn launch_agent_turn(
         let (error, cancelled) = tokio::select! {
             biased;
             _ = cancel_rx => {
-                rollback_failed_turn(&mut sess.messages);
+                rollback_turn_to(&mut sess.messages, base_msg_len);
+                if let Some(cp) = sess.checkpoints.as_mut() {
+                    cp.commit_turn();
+                }
                 (None, true)
             }
             res = run_turn(&mut sess, &text, stream, true, &mut confirm, &mut on_ev) => {

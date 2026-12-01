@@ -187,7 +187,7 @@ impl GithubUpdater {
 
     fn extract_archive(archive_path: &Path, ext: &str, out_dir: &Path) -> Result<()> {
         if ext == "tar.gz" {
-            let status = Command::new("tar")
+            let out = Command::new("tar")
                 .arg("-xzf")
                 .arg(archive_path)
                 .arg("-C")
@@ -195,10 +195,15 @@ impl GithubUpdater {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .status()
+                .output()
                 .context("gagal menjalankan `tar` untuk mengekstrak arsip update")?;
-            if !status.success() {
-                bail!("`tar` gagal mengekstrak arsip update (exit {:?})", status.code());
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                bail!(
+                    "`tar` gagal mengekstrak arsip update (exit {:?}): {}",
+                    out.status.code(),
+                    err.trim()
+                );
             }
             return Ok(());
         }
@@ -331,11 +336,17 @@ impl UpdaterPort for GithubUpdater {
             .await
             .context("gagal membaca byte arsip update")?;
 
-        // Verifikasi SHA-256 wajib jika SHA256SUMS.txt tersedia
-        if let Ok(sums_resp) = self.download_http.get(&sums_url).send().await {
-            if sums_resp.status().is_success() {
-                if let Ok(sums_text) = sums_resp.text().await {
-                    if let Some(expected) = extract_expected_sha256(&sums_text, &archive_name) {
+        // Verifikasi SHA-256 wajib (kecuali FEROX_ALLOW_UNVERIFIED_UPDATE=1 diset eksplisit)
+        let allow_unverified = env::var("FEROX_ALLOW_UNVERIFIED_UPDATE").ok().as_deref() == Some("1");
+        let sums_res = self.download_http.get(&sums_url).send().await;
+        match sums_res {
+            Ok(sums_resp) if sums_resp.status().is_success() => {
+                let sums_text = sums_resp
+                    .text()
+                    .await
+                    .context("gagal membaca SHA256SUMS.txt")?;
+                match extract_expected_sha256(&sums_text, &archive_name) {
+                    Some(expected) => {
                         let actual = sha256_hex(&archive_bytes);
                         if actual != expected {
                             bail!(
@@ -343,16 +354,35 @@ impl UpdaterPort for GithubUpdater {
                             );
                         }
                     }
+                    None if !allow_unverified => {
+                        bail!("entri SHA-256 untuk {archive_name} tidak ditemukan di SHA256SUMS.txt");
+                    }
+                    None => {}
                 }
             }
+            Ok(resp) if !allow_unverified => {
+                bail!(
+                    "gagal mengunduh SHA256SUMS.txt (HTTP {}) untuk verifikasi integritas",
+                    resp.status()
+                );
+            }
+            Err(e) if !allow_unverified => {
+                return Err(e).context("gagal mengunduh SHA256SUMS.txt untuk verifikasi integritas");
+            }
+            _ => {}
         }
 
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
         let tmp_dir = env::temp_dir().join(format!(
-            "ferox-self-update-{}-{}",
+            "ferox-self-update-{}-{}-{}",
             std::process::id(),
-            Self::now_secs()
+            Self::now_secs(),
+            nanos
         ));
-        fs::create_dir_all(&tmp_dir)?;
+        fs::create_dir(&tmp_dir).context("gagal membuat direktori sementara update yang aman")?;
         let archive_path = tmp_dir.join(&archive_name);
 
         let result = (|| -> Result<()> {

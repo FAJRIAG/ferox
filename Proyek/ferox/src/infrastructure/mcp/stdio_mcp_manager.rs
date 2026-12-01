@@ -1,5 +1,6 @@
 //! Infrastructure MCP Gateway — klien stdio JSON-RPC 2.0 zero-dependency.
 
+use crate::domain::policy::security::sanitized_env;
 use crate::domain::ports::McpGatewayPort;
 use crate::infrastructure::config::paths::config_dir;
 use anyhow::{anyhow, Result};
@@ -86,8 +87,12 @@ pub fn load_mcp_config(cwd: &Path) -> BTreeMap<String, McpServerConfig> {
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .map(|rel| {
-                    let base = file.parent().unwrap_or(cwd);
-                    base.join(rel)
+                    let p = Path::new(rel);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cwd.join(rel)
+                    }
                 })
                 .unwrap_or_else(|| cwd.to_path_buf());
 
@@ -118,18 +123,33 @@ pub struct McpServerClient {
 impl McpServerClient {
     pub async fn connect(name: String, cfg: &McpServerConfig) -> Result<Arc<Self>> {
         let mut cmd = Command::new(&cfg.command);
+        let safe_env = sanitized_env(std::env::vars());
         cmd.args(&cfg.args)
             .current_dir(&cfg.cwd)
+            .env_clear()
+            .envs(safe_env)
             .envs(&cfg.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("spawn failed for \"{name}\": {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing stdout"))?;
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut sink = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut sink).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -137,8 +157,15 @@ impl McpServerClient {
         let server_name = name.clone();
 
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&raw);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -146,6 +173,13 @@ impl McpServerClient {
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                // Abaikan server-to-client request (`"method"` ada tanpa `result`/`error`) agar tidak membajak ID client
+                if msg.get("method").is_some()
+                    && msg.get("result").is_none()
+                    && msg.get("error").is_none()
+                {
+                    continue;
+                }
                 let Some(id) = msg.get("id").and_then(|v| v.as_u64()) else {
                     continue;
                 };
@@ -179,7 +213,7 @@ impl McpServerClient {
             tools: Vec::new(),
         };
 
-        client
+        if let Err(e) = client
             .request(
                 "initialize",
                 json!({
@@ -188,10 +222,20 @@ impl McpServerClient {
                     "clientInfo": { "name": "ferox", "version": env!("CARGO_PKG_VERSION") }
                 }),
             )
-            .await?;
+            .await
+        {
+            client.close();
+            return Err(e);
+        }
         client.notify("notifications/initialized", json!({})).await;
 
-        let res = client.request("tools/list", json!({})).await?;
+        let res = match client.request("tools/list", json!({})).await {
+            Ok(r) => r,
+            Err(e) => {
+                client.close();
+                return Err(e);
+            }
+        };
         client.tools = res
             .get("tools")
             .and_then(|v| v.as_array())
@@ -210,17 +254,30 @@ impl McpServerClient {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
 
-        {
+        let write_res = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut guard = self.stdin.lock().await;
             let Some(stdin) = guard.as_mut() else {
-                self.pending.lock().await.remove(&id);
                 return Err(anyhow!("MCP server \"{}\" is closed", self.name));
             };
-            if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-                self.pending.lock().await.remove(&id);
-                return Err(anyhow!("MCP write error: {e}"));
-            }
+            stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| anyhow!("MCP write error: {e}"))?;
             let _ = stdin.flush().await;
+            Ok(())
+        })
+        .await;
+
+        match write_res {
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(anyhow!("MCP {} stdin timeout on {method}", self.name));
+            }
+            Ok(Err(e)) => {
+                self.pending.lock().await.remove(&id);
+                return Err(e);
+            }
+            Ok(Ok(())) => {}
         }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {

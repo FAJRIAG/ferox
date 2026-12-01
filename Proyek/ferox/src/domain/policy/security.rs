@@ -24,24 +24,103 @@ pub enum PermissionDecision {
     Deny(String),
 }
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn collapse_inline_ws(s: &str) -> String {
+    s.lines()
+        .map(|l| {
+            l.split([' ', '\t'])
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn split_shell_segments(command: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single {
+            cur.push(c);
+            if let Some(n) = chars.next() {
+                cur.push(n);
+            }
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(c);
+            continue;
+        }
+        if !in_single && !in_double {
+            if c == ';' || c == '\n' {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    segs.push(t.to_string());
+                }
+                cur.clear();
+                continue;
+            }
+            if c == '|' {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                let t = cur.trim();
+                if !t.is_empty() {
+                    segs.push(t.to_string());
+                }
+                cur.clear();
+                continue;
+            }
+            if c == '&' && chars.peek() == Some(&'&') {
+                chars.next();
+                let t = cur.trim();
+                if !t.is_empty() {
+                    segs.push(t.to_string());
+                }
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push(c);
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        segs.push(t.to_string());
+    }
+    segs
+}
+
 pub fn matches_command_pattern(command: &str, pattern: &str) -> bool {
-    let cmd = command.trim();
-    let pat = pattern.trim();
+    let cmd = collapse_inline_ws(command.trim());
+    let pat = collapse_inline_ws(pattern.trim());
     if cmd.is_empty() || pat.is_empty() {
         return false;
     }
-    if pat == "*" {
+    if pat == "*" || pat == "**" {
         return true;
     }
     if let Some(prefix) = pat.strip_suffix('*') {
-        let p = prefix.trim_end();
-        if p.is_empty() {
-            return true;
+        if !prefix.contains('*') {
+            let p = prefix.trim_end();
+            if p.is_empty() {
+                return true;
+            }
+            return cmd == p || cmd.starts_with(prefix);
         }
-        return cmd == p || cmd.starts_with(prefix);
     }
     if pat.contains('*') {
-        let mut regex_str = String::from("^");
+        let mut regex_str = String::from("(?s)^");
         for ch in pat.chars() {
             if ch == '*' {
                 regex_str.push_str(".*");
@@ -50,22 +129,33 @@ pub fn matches_command_pattern(command: &str, pattern: &str) -> bool {
             }
         }
         regex_str.push('$');
-        return Regex::new(&regex_str).map(|r| r.is_match(cmd)).unwrap_or(false);
+        return Regex::new(&regex_str).map(|r| r.is_match(&cmd)).unwrap_or(false);
     }
-    cmd == pat || cmd.starts_with(&format!("{pat} "))
+    cmd == pat
+        || cmd
+            .strip_prefix(&pat)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Evaluasi kebijakan izin perintah bash (`deny` selalu menang atas `allow`).
 pub fn evaluate_bash_permission(command: &str, rules: &PermissionRules) -> PermissionDecision {
+    let segments = split_shell_segments(command);
     for pat in &rules.deny {
-        if matches_command_pattern(command, pat) {
+        if matches_command_pattern(command, pat)
+            || segments.iter().any(|s| matches_command_pattern(s, pat))
+        {
             return PermissionDecision::Deny(format!(
                 "BLOCKED by permission rule (deny: \"{pat}\")"
             ));
         }
     }
-    for pat in &rules.allow {
-        if matches_command_pattern(command, pat) {
+    let matches_allow = |c: &str| rules.allow.iter().any(|pat| matches_command_pattern(c, pat));
+    if matches_allow(command) {
+        let multi_risky = segments.len() > 1
+            && segments
+                .iter()
+                .any(|seg| is_risky_command(seg) && !matches_allow(seg));
+        if !multi_risky {
             return PermissionDecision::Allow;
         }
     }
@@ -100,7 +190,7 @@ fn sandbox_deny_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(^|[;&|\s])sudo\b|(~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+)/\.(ssh|aws|gnupg|netrc)\b|/etc/(shadow|sudoers)\b|\bid_(rsa|ed25519)\b",
+            r#"(^|[;&|\s(`\x27"\\])(?:/[^\s;&|]*\/)?sudo\b|(~|\$\{?HOME\}?|/(?:Users|home)/[^\s;]+)/(?:[^\s;]*/)?\.(ssh|aws|gnupg|netrc)\b|/etc/(?:\./)*?(shadow|sudoers)\b|\bid_(rsa|ed25519)\b"#,
         )
         .unwrap()
     })
@@ -134,54 +224,106 @@ where
     clean
 }
 
+fn parse_numeric_octet_or_hex(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if !part.chars().all(|c| ('0'..='7').contains(&c)) {
+            return None;
+        }
+        return u32::from_str_radix(part, 8).ok();
+    }
+    if !part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+pub fn is_private_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    let s = ip.segments();
+    if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        if is_private_ipv4(v4) {
+            return true;
+        }
+    }
+    // NAT64 64:ff9b::/96 -> embedded IPv4
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        let embedded = u32::from(s[6]) << 16 | u32::from(s[7]);
+        return is_private_ipv4(Ipv4Addr::from(embedded));
+    }
+    false
+}
+
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => is_private_ipv6(v6),
+    }
+}
+
 /// Cek apakah hostname mengarah ke loopback, jaringan privat RFC1918, atau link-local.
 pub fn is_private_host(hostname: &str) -> bool {
-    let h = hostname.trim().to_lowercase();
-    let h = h.trim_start_matches('[').trim_end_matches(']');
+    let h = hostname.trim().to_ascii_lowercase();
+    let h = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
     if h.is_empty() {
         return true;
     }
     if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h == "0.0.0.0" {
         return true;
     }
-    if h.contains(':')
-        && (h == "::1"
-            || h == "::"
-            || h.starts_with("fe80:")
-            || h.starts_with("fc")
-            || h.starts_with("fd")
-            || h.starts_with("::ffff:"))
-    {
-        return true;
-    }
-    if h.chars().all(|c| c.is_ascii_digit())
-        || (h.starts_with("0x") && h[2..].chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return true;
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_private_ip(ip);
     }
     let parts: Vec<&str> = h.split('.').collect();
-    if parts.len() == 4 {
-        if let (Ok(a), Ok(b), Ok(_), Ok(_)) = (
-            parts[0].parse::<u8>(),
-            parts[1].parse::<u8>(),
-            parts[2].parse::<u8>(),
-            parts[3].parse::<u8>(),
-        ) {
-            if a == 0 || a == 10 || a == 127 {
-                return true;
-            }
-            if a == 169 && b == 254 {
-                return true;
-            }
-            if a == 192 && b == 168 {
-                return true;
-            }
-            if a == 172 && (16..=31).contains(&b) {
-                return true;
-            }
-            if a == 100 && (64..=127).contains(&b) {
-                return true;
-            }
+    if (1..=4).contains(&parts.len()) {
+        if let Some(nums) = parts
+            .iter()
+            .map(|p| parse_numeric_octet_or_hex(p))
+            .collect::<Option<Vec<u32>>>()
+        {
+            let v4 = match nums.as_slice() {
+                [val] => Some(Ipv4Addr::from(*val)),
+                [a, rest] if *a <= 255 && *rest <= 0x00ff_ffff => {
+                    Some(Ipv4Addr::from((a << 24) | rest))
+                }
+                [a, b, rest] if *a <= 255 && *b <= 255 && *rest <= 0xffff => {
+                    Some(Ipv4Addr::from((a << 24) | (b << 16) | rest))
+                }
+                [a, b, c, d] if *a <= 255 && *b <= 255 && *c <= 255 && *d <= 255 => {
+                    Some(Ipv4Addr::new(*a as u8, *b as u8, *c as u8, *d as u8))
+                }
+                _ => None,
+            };
+            return v4.map(is_private_ipv4).unwrap_or(true);
         }
     }
     false

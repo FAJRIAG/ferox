@@ -53,23 +53,27 @@ pub fn html_to_text(html: &str) -> (String, String) {
     static NL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
     static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
-    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+    let comment_re = COMMENT_RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let mut s = comment_re.replace_all(html, " ").into_owned();
+
+    // Rust `regex` tidak mendukung backreference `\1`, jadi hapus tiap tag blok non-konten eksplisit.
+    let strip_non_head = STRIP_BLOCK_RE.get_or_init(|| {
+        Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<noscript\b[^>]*>.*?</noscript\s*>|<svg\b[^>]*>.*?</svg\s*>").unwrap()
+    });
+    s = strip_non_head.replace_all(&s, "\n").into_owned();
+
+    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>").unwrap());
     let title = title_re
-        .captures(html)
+        .captures(&s)
         .map(|c| {
             let collapsed = c[1].split_whitespace().collect::<Vec<_>>().join(" ");
             decode_html_entities(&collapsed)
         })
         .unwrap_or_default();
 
-    let comment_re = COMMENT_RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-    let mut s = comment_re.replace_all(html, " ").into_owned();
-
-    // Rust `regex` tidak mendukung backreference `\1`, jadi hapus tiap tag blok non-konten eksplisit.
-    let strip_re = STRIP_BLOCK_RE.get_or_init(|| {
-        Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<noscript\b[^>]*>.*?</noscript>|<svg\b[^>]*>.*?</svg>|<head\b[^>]*>.*?</head>").unwrap()
-    });
-    s = strip_re.replace_all(&s, "\n").into_owned();
+    static HEAD_RE: OnceLock<Regex> = OnceLock::new();
+    let head_re = HEAD_RE.get_or_init(|| Regex::new(r"(?is)<head\b[^>]*>.*?</head\s*>").unwrap());
+    s = head_re.replace_all(&s, "\n").into_owned();
 
     let br_re = BR_RE.get_or_init(|| Regex::new(r"(?i)<(br|hr)\s*/?>").unwrap());
     s = br_re.replace_all(&s, "\n").into_owned();
@@ -97,22 +101,46 @@ pub fn html_to_text(html: &str) -> (String, String) {
 }
 
 pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<SearchResultItem> {
-    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static A_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
+    static HREF_RE: OnceLock<Regex> = OnceLock::new();
     static SNIP_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
 
-    let link_re = LINK_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap()
-    });
+    let a_tag_re = A_TAG_RE.get_or_init(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap());
+    let class_re = CLASS_RE
+        .get_or_init(|| Regex::new(r#"(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    let href_re = HREF_RE
+        .get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
     let snip_re = SNIP_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<(?:a|div)\b[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>"#).unwrap()
+        Regex::new(r#"(?is)<(?:a|div)\b[^>]*class\s*=\s*(?:"[^"]*result__snippet[^"]*"|'[^']*result__snippet[^']*')[^>]*>(.*?)</(?:a|div)>"#).unwrap()
     });
     let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
 
     let mut links: Vec<(String, String, usize)> = Vec::new();
-    for cap in link_re.captures_iter(html) {
+    for cap in a_tag_re.captures_iter(html) {
         let m = cap.get(0).unwrap();
-        let mut href = decode_html_entities(&cap[1]);
+        let attrs = &cap[1];
+        let Some(cls_cap) = class_re.captures(attrs) else {
+            continue;
+        };
+        let cls = cls_cap
+            .get(1)
+            .or_else(|| cls_cap.get(2))
+            .map(|c| c.as_str())
+            .unwrap_or("");
+        if !cls.split_whitespace().any(|tok| tok == "result__a") {
+            continue;
+        }
+        let Some(href_cap) = href_re.captures(attrs) else {
+            continue;
+        };
+        let raw_href = href_cap
+            .get(1)
+            .or_else(|| href_cap.get(2))
+            .map(|c| c.as_str())
+            .unwrap_or("");
+        let mut href = decode_html_entities(raw_href);
         if let Ok(base) = Url::parse("https://html.duckduckgo.com") {
             if let Ok(parsed) = base.join(&href) {
                 if let Some((_, uddg)) = parsed.query_pairs().find(|(k, _)| k == "uddg") {

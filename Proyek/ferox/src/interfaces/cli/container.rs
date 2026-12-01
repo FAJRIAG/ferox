@@ -67,7 +67,11 @@ pub fn create_llm_client(args: &CliArgs, prefs: &UserPreferences) -> Result<Arc<
         ));
     };
 
-    let same_provider = args.provider.is_none() || prefs.provider.as_deref() == Some(provider_name);
+    let same_provider = match (args.provider.as_deref(), args.base_url.as_deref()) {
+        (Some(p), _) => prefs.provider.as_deref() == Some(p),
+        (None, Some(_)) => false,
+        (None, None) => true,
+    };
 
     // Pakai saved model / base_url / api_key hanya bila provider tidak diubah lewat flag eksplisit yang berbeda
     let saved_model = if args.model.is_some() || !same_provider {

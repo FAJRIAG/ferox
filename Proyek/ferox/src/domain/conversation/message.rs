@@ -93,12 +93,20 @@ pub enum RenderBlock {
 /// Jaga validitas protokol OpenAI pasca error di tengah giliran:
 /// buang seluruh ekor turn yang menggantung (user + assistant tool_calls parsial + tool).
 pub fn rollback_failed_turn(messages: &mut Vec<ChatMessage>) {
-    while messages.len() > 1 && messages.last().map(|m| m.role.as_str()) != Some("user") {
+    let min_keep = usize::from(messages.first().is_some_and(|m| m.role == "system"));
+    while messages.len() > min_keep && messages.last().map(|m| m.role.as_str()) != Some("user") {
         messages.pop();
     }
-    if messages.len() > 1 && messages.last().map(|m| m.role.as_str()) == Some("user") {
+    if messages.len() > min_keep && messages.last().map(|m| m.role.as_str()) == Some("user") {
         messages.pop();
     }
+}
+
+/// Kembalikan riwayat pesan ke panjang tepat sebelum turn gagal/dibatalkan dimulai
+/// (membuang seluruh steered messages maupun partial tool calls dalam turn itu).
+pub fn rollback_turn_to(messages: &mut Vec<ChatMessage>, base_len: usize) {
+    let target = base_len.min(messages.len());
+    messages.truncate(target);
 }
 
 /// Parse string JSON arguments dari tool call secara defensif.
@@ -109,13 +117,20 @@ pub fn parse_tool_arguments(raw: &str) -> Value {
     }
 }
 
-/// Deteksi seragam apakah output tool menandakan kegagalan (`ERROR:` atau `exit <kode != 0>` dari `run_bash`).
+/// Deteksi seragam apakah output tool menandakan kegagalan (`ERROR:`, `BLOCKED`, `unknown tool:`, atau `exit != 0`).
 pub fn is_tool_error_output(text: &str) -> bool {
     let t = text.trim_start();
-    if t.starts_with("ERROR:") {
+    if t.starts_with("ERROR:")
+        || t.starts_with("BLOCKED ")
+        || t.starts_with("SANDBOX BLOCKED:")
+        || t.starts_with("unknown tool:")
+    {
         return true;
     }
     if let Some(rest) = t.strip_prefix("exit ") {
+        if rest.starts_with('?') {
+            return true;
+        }
         let code = rest
             .split(|c: char| !c.is_ascii_digit())
             .next()

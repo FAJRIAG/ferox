@@ -34,8 +34,13 @@ impl ProjectContextPort for FileProjectContext {
         }
         let combined = parts.join("\n\n");
         if combined.len() > MAX_CONTEXT_BYTES {
-            let clipped: String = combined.chars().take(MAX_CONTEXT_BYTES).collect();
-            format!("{clipped}\n[... truncated]")
+            let cut = combined
+                .char_indices()
+                .map(|(i, c)| i + c.len_utf8())
+                .take_while(|&end| end <= MAX_CONTEXT_BYTES)
+                .last()
+                .unwrap_or(0);
+            format!("{}\n[... truncated]", &combined[..cut])
         } else {
             combined
         }

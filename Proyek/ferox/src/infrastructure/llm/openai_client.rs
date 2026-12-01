@@ -266,7 +266,9 @@ impl LlmPort for OpenAiClient {
         };
 
         if !stream {
-            let text = res.text().await?;
+            let text = tokio::time::timeout(Duration::from_secs(180), res.text())
+                .await
+                .map_err(|_| anyhow!("LLM API response timeout (>180s)"))??;
             let (msg, reasoning, raw_usage) = Self::parse_chat_payload(&text)?;
             if let Some(r) = reasoning {
                 if let Some(cb) = on_event.as_mut() {
@@ -280,21 +282,16 @@ impl LlmPort for OpenAiClient {
         // Jalur streaming SSE
         let mut byte_stream = res.bytes_stream();
         let mut raw_buf: Vec<u8> = Vec::new();
+        let mut pending_sse_json = String::new();
+        let mut plain_body_sample = String::new();
+        let mut saw_sse_data = false;
         let mut content_parts = String::new();
         let mut tcalls: Vec<Option<ToolCall>> = Vec::new();
         let mut stream_usage: Option<UsageRecord> = None;
 
-        let mut process_line = |raw_line: &str, cb: &mut Option<EventCallback<'_>>| -> Result<()> {
-            let line = raw_line.trim();
-            let Some(rest) = line.strip_prefix("data:") else {
-                return Ok(());
-            };
-            let payload = rest.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                return Ok(());
-            }
+        let mut process_json = |payload: &str, cb: &mut Option<EventCallback<'_>>| -> Result<bool> {
             let Ok(evt) = serde_json::from_str::<Value>(payload) else {
-                return Ok(());
+                return Ok(false);
             };
             if let Some(err) = evt.get("error") {
                 let detail = err
@@ -312,7 +309,7 @@ impl LlmPort for OpenAiClient {
                 .and_then(|c| c.get(0))
                 .and_then(|c| c.get("delta"))
             else {
-                return Ok(());
+                return Ok(true);
             };
             if let Some(r) = delta
                 .get("reasoning_content")
@@ -332,11 +329,27 @@ impl LlmPort for OpenAiClient {
             }
             if let Some(arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for d in arr {
-                    let idx = d
-                        .get("index")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize)
-                        .unwrap_or(tcalls.len());
+                    let raw_id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_name = d
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let idx = match d.get("index").and_then(|v| v.as_u64()) {
+                        Some(n) => {
+                            if n > 128 {
+                                continue;
+                            }
+                            n as usize
+                        }
+                        None => {
+                            if !tcalls.is_empty() && raw_id.is_empty() && raw_name.is_empty() {
+                                tcalls.len() - 1
+                            } else {
+                                tcalls.len()
+                            }
+                        }
+                    };
                     if idx >= tcalls.len() {
                         tcalls.resize(idx + 1, None);
                     }
@@ -348,12 +361,12 @@ impl LlmPort for OpenAiClient {
                             arguments: String::new(),
                         },
                     });
-                    if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
-                        tc.id = id.to_string();
+                    if !raw_id.is_empty() {
+                        tc.id = raw_id.to_string();
                     }
                     if let Some(func) = d.get("function") {
-                        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                            tc.function.name.push_str(name);
+                        if !raw_name.is_empty() {
+                            tc.function.name.push_str(raw_name);
                         }
                         if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
                             tc.function.arguments.push_str(args);
@@ -370,12 +383,56 @@ impl LlmPort for OpenAiClient {
                     }
                 }
             }
+            Ok(true)
+        };
+
+        let mut process_line = |raw_line: &str, cb: &mut Option<EventCallback<'_>>| -> Result<()> {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                if !pending_sse_json.is_empty() {
+                    let buffered = std::mem::take(&mut pending_sse_json);
+                    let _ = process_json(&buffered, cb)?;
+                }
+                return Ok(());
+            }
+            let Some(rest) = line.strip_prefix("data:") else {
+                if !saw_sse_data && plain_body_sample.len() < 32 * 1024 {
+                    plain_body_sample.push_str(line);
+                }
+                return Ok(());
+            };
+            saw_sse_data = true;
+            let payload = rest.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                pending_sse_json.clear();
+                return Ok(());
+            }
+            if pending_sse_json.is_empty() {
+                if !process_json(payload, cb)? {
+                    pending_sse_json.push_str(payload);
+                }
+            } else {
+                pending_sse_json.push('\n');
+                pending_sse_json.push_str(payload);
+                if pending_sse_json.len() > 4 * 1024 * 1024
+                    || process_json(&pending_sse_json, cb)?
+                {
+                    pending_sse_json.clear();
+                }
+            }
             Ok(())
         };
 
-        while let Some(chunk) = byte_stream.next().await {
+        loop {
+            let chunk_opt = tokio::time::timeout(Duration::from_secs(90), byte_stream.next())
+                .await
+                .map_err(|_| anyhow!("LLM API stream idle timeout (>90s tanpa data)"))?;
+            let Some(chunk) = chunk_opt else { break; };
             let bytes = chunk?;
             raw_buf.extend_from_slice(&bytes);
+            if raw_buf.len() > 8 * 1024 * 1024 {
+                return Err(anyhow!("LLM API stream buffer melebihi 8MB"));
+            }
             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
@@ -385,6 +442,25 @@ impl LlmPort for OpenAiClient {
         if !raw_buf.is_empty() {
             let tail = String::from_utf8_lossy(&raw_buf);
             process_line(&tail, &mut on_event)?;
+        }
+        if !pending_sse_json.is_empty() {
+            let buffered = std::mem::take(&mut pending_sse_json);
+            let _ = process_json(&buffered, &mut on_event)?;
+        }
+        if !saw_sse_data && !plain_body_sample.trim().is_empty() {
+            if let Ok((msg, reasoning, raw_usage)) = Self::parse_chat_payload(&plain_body_sample) {
+                if let Some(r) = reasoning {
+                    if let Some(f) = on_event.as_mut() {
+                        f(TurnEvent::ReasoningDelta(r));
+                    }
+                }
+                let usage = finalize_usage(raw_usage, messages, &msg);
+                return Ok((msg, usage));
+            } else if let Err(e) = Self::parse_chat_payload(&plain_body_sample) {
+                if content_parts.is_empty() && tcalls.is_empty() {
+                    return Err(e);
+                }
+            }
         }
 
         let compact_calls: Vec<ToolCall> = tcalls

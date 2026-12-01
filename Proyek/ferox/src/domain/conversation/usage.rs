@@ -29,8 +29,6 @@ const MODEL_WINDOWS: &[(&str, u64)] = &[
     ("gpt-4.1", 1_000_000),
     ("claude-", 200_000),
     ("gpt-4o", 128_000),
-    ("o3", 200_000),
-    ("o4", 200_000),
     ("deepseek", 128_000),
     ("llama-3.3", 128_000),
     ("qwen", 128_000),
@@ -38,12 +36,36 @@ const MODEL_WINDOWS: &[(&str, u64)] = &[
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 
+fn matches_word_prefix(lower: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(token) {
+        let abs = start + pos;
+        let left_ok = abs == 0
+            || matches!(lower.as_bytes()[abs - 1], b'/' | b'-' | b'_' | b':');
+        let right = abs + token.len();
+        let right_ok = right == lower.len()
+            || matches!(lower.as_bytes()[right], b'-' | b'_' | b':' | b'.');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + token.len();
+    }
+    false
+}
+
 pub fn estimate_context_window(model: &str) -> u64 {
     let lower = model.to_lowercase();
     for (pat, win) in MODEL_WINDOWS {
         if lower.contains(pat) {
             return *win;
         }
+    }
+    if matches_word_prefix(&lower, "o3")
+        || matches_word_prefix(&lower, "o4")
+        || matches_word_prefix(&lower, "o4-mini")
+        || matches_word_prefix(&lower, "o3-mini")
+    {
+        return 200_000;
     }
     DEFAULT_CONTEXT_WINDOW
 }
@@ -127,6 +149,7 @@ pub struct UsageTracker {
     pub total_tokens: u64,
     pub cost_usd: f64,
     pub has_cost: bool,
+    pub has_unpriced: bool,
     pub has_estimated: bool,
 }
 
@@ -155,13 +178,17 @@ impl UsageTracker {
         if let Some(cost) = estimate_cost(model, usage.prompt_tokens, usage.completion_tokens) {
             self.cost_usd += cost;
             self.has_cost = true;
+        } else {
+            self.has_unpriced = true;
         }
     }
 
     pub fn format_summary(&self, messages: &[ChatMessage], model: &str) -> String {
         let (ctx_tokens, ctx_win, ctx_pct) = context_pressure(messages, model);
         let est_mark = if self.has_estimated { " (estimasi)" } else { "" };
-        let cost_str = if self.has_cost {
+        let cost_str = if self.has_cost && self.has_unpriced {
+            format!("{} (+ model kustom)", format_usd(self.cost_usd))
+        } else if self.has_cost {
             format_usd(self.cost_usd)
         } else if self.requests == 0 {
             "$0.00".to_string()

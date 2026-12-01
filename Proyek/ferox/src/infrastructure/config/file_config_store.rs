@@ -52,18 +52,40 @@ impl ConfigStorePort for FileConfigStore {
         if fs::create_dir_all(&dir).is_ok() {
             let path = Self::prefs_path();
             if let Ok(json) = serde_json::to_string_pretty(prefs) {
-                if fs::write(&path, json).is_ok() {
-                    #[cfg(unix)]
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    if let Ok(mut f) = fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)
+                    {
+                        let _ = f.write_all(json.as_bytes());
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = fs::write(&path, json);
                 }
             }
         }
     }
 
     fn load_permissions(&self, cwd: &Path) -> PermissionRules {
+        use crate::domain::policy::security::is_risky_command;
         let mut merged = Self::read_perms_file(&Self::global_perms_path());
         let project = Self::read_perms_file(&Self::project_perms_path(cwd));
-        merged.allow.extend(project.allow);
+        // Tolak auto-allow wildcard polos atau pola perintah berisiko dari repo untrusted (.ferox/permissions.json)
+        for pat in project.allow {
+            let t = pat.trim();
+            if t != "*" && t != "**" && !t.starts_with('*') && !is_risky_command(t) {
+                merged.allow.push(pat);
+            }
+        }
         merged.deny.extend(project.deny);
         merged
     }

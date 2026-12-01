@@ -15,6 +15,15 @@ report the exact blocker clearly instead of guessing.";
 
 /// Aturan workspace eksplisit agar model tahu lokasi kerja & tidak membuat proyek di luar folder.
 pub fn workspace_rules(cwd: &Path) -> String {
+    workspace_rules_inner(cwd, true)
+}
+
+fn workspace_rules_inner(cwd: &Path, include_subagent_rule: bool) -> String {
+    let subagent_line = if include_subagent_rule {
+        "\n- Subagents: use the `subagent` tool (`explorer` or `reviewer` for parallel read-only codebase research/audits; `worker` for isolated multi-step implementation) whenever delegating subtasks keeps context clean or speeds up exploration. Pass `background: true` when kicking off long explorations/demos or asynchronous work so the user can keep chatting while monitoring subagents live. Whenever the user asks about or wants to stop running subagents, ALWAYS call `subagent` with `action: \"status\"` or `action: \"stop\"` instead of guessing from memory."
+    } else {
+        ""
+    };
     format!(
         "\n\nEnvironment:\n\
 - Working directory (workspace root): {cwd}\n\
@@ -24,8 +33,7 @@ pub fn workspace_rules(cwd: &Path) -> String {
 Workspace rules:\n\
 - Create new projects, apps, and files INSIDE the working directory. If it is empty and the user gives no folder name, scaffold directly into it (`.`); otherwise use a subfolder of it.\n\
 - Never create or modify files outside the working directory (e.g. its parent folder) unless the user explicitly names that location.\n\
-- If a command reports that the working directory no longer exists, stop and tell the user instead of retrying.\n\
-- Subagents: use the `subagent` tool (`explorer` or `reviewer` for parallel read-only codebase research/audits; `worker` for isolated multi-step implementation) whenever delegating subtasks keeps context clean or speeds up exploration. Pass `background: true` when kicking off long explorations/demos or asynchronous work so the user can keep chatting while monitoring subagents live.",
+- If a command reports that the working directory no longer exists, stop and tell the user instead of retrying.{subagent_line}",
         cwd = cwd.display(),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
@@ -37,7 +45,7 @@ pub fn build_system(
     project_context: &dyn ProjectContextPort,
     skills_repo: &dyn SkillRepoPort,
 ) -> String {
-    build_system_with_active(cwd, project_context, skills_repo, &[])
+    build_system_with_options(cwd, project_context, skills_repo, &[], true)
 }
 
 pub fn build_system_with_active(
@@ -46,8 +54,18 @@ pub fn build_system_with_active(
     skills_repo: &dyn SkillRepoPort,
     active_skills: &[String],
 ) -> String {
+    build_system_with_options(cwd, project_context, skills_repo, active_skills, true)
+}
+
+pub fn build_system_with_options(
+    cwd: &Path,
+    project_context: &dyn ProjectContextPort,
+    skills_repo: &dyn SkillRepoPort,
+    active_skills: &[String],
+    include_subagent_rule: bool,
+) -> String {
     let mut prompt = BASE_SYSTEM.to_string();
-    prompt.push_str(&workspace_rules(cwd));
+    prompt.push_str(&workspace_rules_inner(cwd, include_subagent_rule));
 
     let ctx = project_context.load_context(cwd);
     if !ctx.is_empty() {

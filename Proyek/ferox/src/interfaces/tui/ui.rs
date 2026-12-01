@@ -230,6 +230,14 @@ pub struct HistoryCache {
     pub rows: Vec<HistoryRow>,
 }
 
+fn hash_edge_bytes(mut h: u64, s: &str) -> u64 {
+    let b = s.as_bytes();
+    for byte in b.iter().take(16).chain(b.iter().rev().take(16)) {
+        h = h.wrapping_mul(1_099_511_628_211) ^ u64::from(*byte);
+    }
+    h
+}
+
 fn compute_history_sig(state: &UiSnapshot<'_>) -> u64 {
     let mut h: u64 = (state.blocks.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= u64::from(state.busy);
@@ -241,9 +249,11 @@ fn compute_history_sig(state: &UiSnapshot<'_>) -> u64 {
         match b {
             RenderBlock::User { text } => {
                 h = h.wrapping_mul(1_099_511_628_211) ^ (text.len() as u64).wrapping_add(1);
+                h = hash_edge_bytes(h, text);
             }
             RenderBlock::Assistant { text } => {
                 h = h.wrapping_mul(1_099_511_628_211) ^ (text.len() as u64).wrapping_add(2);
+                h = hash_edge_bytes(h, text);
             }
             RenderBlock::Tool {
                 name,
@@ -255,6 +265,7 @@ fn compute_history_sig(state: &UiSnapshot<'_>) -> u64 {
                 h = h.wrapping_mul(1_099_511_628_211)
                     ^ ((name.len() + summary.len() + result.len()) as u64)
                     ^ u64::from(*error);
+                h = hash_edge_bytes(h, result);
             }
         }
     }
@@ -269,7 +280,7 @@ fn input_text_width(area_width: u16) -> usize {
 }
 
 fn has_active_subagents(state: &UiSnapshot<'_>) -> bool {
-    state.activity.subagents.iter().any(|s| !s.done)
+    state.activity.subagents.iter().any(|s| s.id >= 100 && !s.done)
 }
 
 fn format_subagent_tag(id: usize) -> String {
@@ -1549,7 +1560,12 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
             state.activity.phase.clone()
         }
     } else {
-        let active_bg = state.activity.subagents.iter().filter(|s| !s.done).count();
+        let active_bg = state
+            .activity
+            .subagents
+            .iter()
+            .filter(|s| s.id >= 100 && !s.done)
+            .count();
         format!("Subagent aktif ({active_bg} background)")
     };
     let round_str = if state.busy && state.activity.round > 0 {
@@ -1578,7 +1594,9 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &UiSnapshot<'_>) {
         Span::styled(format!("{round_str}{time_str} "), Style::default().fg(TEXT_MUTED)),
     ]);
 
-    let bottom_hint = if !state.activity.subagents.is_empty() {
+    let bottom_hint = if !state.busy && has_active_subagents(state) {
+        " Ctrl+O log subagent · Esc hentikan background "
+    } else if !state.activity.subagents.is_empty() {
         " Ctrl+O log subagent · Esc hentikan "
     } else {
         " Esc hentikan proses "
@@ -2257,7 +2275,8 @@ fn push_input_line_wrapped(
 /// dengan jalur cepat zero-alloc untuk ASCII sehingga teks copy-paste raksasa tetap mulus.
 pub fn wrap_input_visual_lines(input: &str, cursor: usize, text_width: usize) -> WrappedInput {
     let w = text_width.max(1);
-    let total_chars = if input.is_ascii() {
+    let pure_ascii = input.is_ascii() && !input.contains('\r');
+    let total_chars = if pure_ascii {
         input.len()
     } else {
         input.chars().filter(|&c| c != '\r').count()
@@ -2270,7 +2289,7 @@ pub fn wrap_input_visual_lines(input: &str, cursor: usize, text_width: usize) ->
     let mut char_offset = 0usize;
 
     for (hard_idx, line) in input.split('\n').enumerate() {
-        let line_chars = if line.is_ascii() {
+        let line_chars = if pure_ascii {
             line.len()
         } else {
             line.chars().filter(|&c| c != '\r').count()
@@ -2627,7 +2646,7 @@ fn render_subagent_monitor_overlay(
         ))
         .title_bottom(
             Line::styled(
-                " Tab / ←→ ganti subagent · ↑↓ / PgUpPgDn scroll log · Esc / Ctrl+O tutup ",
+                " Tab / ←→ pilih · ↑↓ / PgUpPgDn scroll · X hentikan · Esc tutup ",
                 Style::default().fg(TEXT_MUTED),
             )
             .alignment(Alignment::Right),

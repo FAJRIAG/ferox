@@ -16,7 +16,10 @@ use std::io::{self, IsTerminal};
 use std::process;
 
 pub async fn run() {
-    let args = CliArgs::parse();
+    let mut args = CliArgs::parse();
+    if args.provider.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        args.provider = None;
+    }
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
 
     if args.update {

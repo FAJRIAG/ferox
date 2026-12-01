@@ -45,8 +45,9 @@ pub async fn compact_messages(
 
     // Tentukan batas potong:
     //  - Multi-turn normal: simpan `keep_turns` pesan user terakhir utuh.
-    //  - Tengah giliran tool yang sangat panjang (atau 1 giliran raksasa >24 pesan):
-    //    potong pada batas `assistant(tool_calls)` agar 8 ronde tool terakhir tetap utuh.
+    //  - Tengah giliran tool yang sangat panjang (atau >24 pesan akibat banyak tool calls paralel/beruntun):
+    //    potong pada batas `assistant(tool_calls)` agar ronde tool terakhir tetap utuh.
+    let keep_turns = keep_turns.max(1);
     let mut mid_turn_user_goal: Option<String> = None;
     let normal_split = if user_indices.len() > keep_turns && messages.len() > 4 {
         Some(user_indices[user_indices.len() - keep_turns])
@@ -58,15 +59,21 @@ pub async fn compact_messages(
         Some(idx)
             if !(in_tool_turn
                 && messages.len().saturating_sub(idx) > 24
-                && asst_tool_indices.len() > 8) =>
+                && asst_tool_indices.len() >= 2) =>
         {
             idx
         }
-        _ if messages.len() > 24 && asst_tool_indices.len() > 8 => {
-            let cut = asst_tool_indices[asst_tool_indices.len() - 8];
-            let last_user_idx = user_indices.last().copied();
-            if last_user_idx.is_some_and(|u| cut > u) {
-                mid_turn_user_goal = last_user_idx.and_then(|u| messages[u].content.clone());
+        _ if messages.len() > 24 && asst_tool_indices.len() >= 2 => {
+            let keep_asst = 8.min(asst_tool_indices.len().saturating_sub(1).max(1));
+            let cut = asst_tool_indices[asst_tool_indices.len() - keep_asst];
+            let last_user_idx = user_indices.iter().copied().rfind(|&u| u < cut);
+            if let Some(u_idx) = last_user_idx {
+                mid_turn_user_goal = Some(
+                    messages[u_idx]
+                        .content
+                        .clone()
+                        .unwrap_or_else(|| "(lanjutkan tugas aktif)".to_string()),
+                );
                 cut
             } else if let Some(idx) = normal_split {
                 idx
@@ -172,8 +179,17 @@ pub async fn compact_messages(
     let mut next = Vec::with_capacity(3 + tail.len());
     next.push(head);
     if let Some(goal) = mid_turn_user_goal {
+        let orig_goal = if let Some(after_hdr) = goal.strip_prefix("[Tugas pengguna & ringkasan progres sejauh ini]\nTugas asli: ") {
+            after_hdr
+                .split("\n\nProgres yang sudah selesai:")
+                .next()
+                .unwrap_or(after_hdr)
+                .to_string()
+        } else {
+            goal
+        };
         next.push(ChatMessage::user(format!(
-            "[Tugas pengguna & ringkasan progres sejauh ini]\nTugas asli: {goal}\n\nProgres yang sudah selesai:\n{summary}\n\nLanjutkan sisa pekerjaan sampai tuntas dari langkah terakhir di bawah."
+            "[Tugas pengguna & ringkasan progres sejauh ini]\nTugas asli: {orig_goal}\n\nProgres yang sudah selesai:\n{summary}\n\nLanjutkan sisa pekerjaan sampai tuntas dari langkah terakhir di bawah."
         )));
     } else {
         next.push(ChatMessage::user(format!(

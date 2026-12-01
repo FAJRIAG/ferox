@@ -1459,17 +1459,49 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         "wrapping paste ~50KB harus instan (<250ms debug), butuh {wrap_ms}ms"
     );
 
-    // 12g. Live steering (`steer_queue`), BackgroundSubagentSpawner (`background: true`), & SubagentMonitor UI
-    use ferox::domain::ports::{BackgroundSubagentRequest, BackgroundSubagentSpawner};
+    // 12g. Live steering (`steer_queue`), BackgroundSubagentSpawner (`background: true` + `status`/`stop`), & SubagentMonitor UI
+    use ferox::domain::ports::{
+        BackgroundSubagentInfo, BackgroundSubagentRequest, BackgroundSubagentSpawner,
+    };
     use ferox::interfaces::tui::ui::{render_ui, SubagentMonitorState, SubagentStatus};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    struct MockBgSpawner(Mutex<Vec<BackgroundSubagentRequest>>);
+    #[derive(Default)]
+    struct MockBgState {
+        spawned: Vec<BackgroundSubagentRequest>,
+        running: Vec<BackgroundSubagentInfo>,
+        stopped: Vec<usize>,
+    }
+
+    struct MockBgSpawner(Mutex<MockBgState>);
     impl BackgroundSubagentSpawner for MockBgSpawner {
         fn spawn(&self, req: BackgroundSubagentRequest) -> std::result::Result<usize, String> {
-            self.0.lock().unwrap().push(req);
-            Ok(101)
+            let mut st = self.0.lock().unwrap();
+            let id = 101 + st.spawned.len();
+            st.running.push(BackgroundSubagentInfo {
+                id,
+                role: req.role.clone(),
+                task: req.task.clone(),
+            });
+            st.spawned.push(req);
+            Ok(id)
+        }
+        fn list_running(&self) -> Vec<BackgroundSubagentInfo> {
+            self.0.lock().unwrap().running.clone()
+        }
+        fn stop(&self, id: Option<usize>) -> std::result::Result<Vec<usize>, String> {
+            let mut st = self.0.lock().unwrap();
+            let drained: Vec<usize> = match id {
+                Some(t) => {
+                    let prev_len = st.running.len();
+                    st.running.retain(|b| b.id != t && (t >= 100 || b.id != 100 + t));
+                    if st.running.len() < prev_len { vec![t] } else { vec![] }
+                }
+                None => st.running.drain(..).map(|b| b.id).collect(),
+            };
+            st.stopped.extend(drained.iter().copied());
+            Ok(drained)
         }
     }
 
@@ -1492,6 +1524,50 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
                 total_tokens: 15,
                 estimated: false,
             };
+            let saw_runtime_bg = messages.iter().any(|m| {
+                m.role == "system"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("active background subagents right now"))
+            });
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("");
+            let last_tool = messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != "user")
+                .find(|m| m.role == "tool")
+                .and_then(|m| m.content.as_deref());
+            if last_user == "hentikan subagent" {
+                if let Some(t) = last_tool {
+                    return Ok((
+                        ChatMessage::assistant(Some(format!("status_stop={t}")), None),
+                        u,
+                    ));
+                }
+                assert!(
+                    saw_runtime_bg,
+                    "LLM harus menerima status background subagent saat giliran dimulai"
+                );
+                return Ok((
+                    ChatMessage::assistant(
+                        None,
+                        Some(vec![ToolCall {
+                            id: "stop1".into(),
+                            call_type: "function".into(),
+                            function: ToolFunction {
+                                name: "subagent".into(),
+                                arguments: "{\"action\":\"stop\"}".into(),
+                            },
+                        }]),
+                    ),
+                    u,
+                ));
+            }
             let tool_cnt = messages.iter().filter(|m| m.role == "tool").count();
             if tool_cnt == 0 {
                 return Ok((
@@ -1537,7 +1613,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     let bg_ws = tmp.join("bg_steer_ws");
     fs::create_dir_all(&bg_ws).unwrap();
     fs::write(bg_ws.join("steer.txt"), "ok").unwrap();
-    let spawner = Arc::new(MockBgSpawner(Mutex::new(Vec::new())));
+    let spawner = Arc::new(MockBgSpawner(Mutex::new(MockBgState::default())));
     let mut bg_session = AgentSession::new(
         Arc::new(SteerAndBgLlm),
         bg_ws.clone(),
@@ -1582,11 +1658,37 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         final_steer_reply.contains("bisa lbih dari 3 !"),
         "prompt susulan saat sibuk harus masuk ke LLM di ronde 2: {final_steer_reply}"
     );
-    let spawned = spawner.0.lock().unwrap();
-    assert_eq!(spawned.len(), 1);
-    assert_eq!(spawned[0].role, "explorer");
-    assert_eq!(spawned[0].task, "scan bg project");
-    drop(spawned);
+    {
+        let state_guard = spawner.0.lock().unwrap();
+        assert_eq!(state_guard.spawned.len(), 1);
+        assert_eq!(state_guard.spawned[0].role, "explorer");
+        assert_eq!(state_guard.spawned[0].task, "scan bg project");
+    }
+
+    // Minta LLM hentikan background subagent -> harus sadar BG aktif & memanggil subagent(action="stop")
+    let mut stop_reply = String::new();
+    let mut stop_ev = |ev: TurnEvent| {
+        if let TurnEvent::AssistantMessage { content: Some(c), has_tool_calls: false, .. } = ev {
+            stop_reply = c;
+        }
+    };
+    let stop_out = run_turn(&mut bg_session, "hentikan subagent", false, false, &mut yes_confirm, &mut stop_ev)
+        .await
+        .unwrap();
+    assert!(stop_out.converged);
+    assert!(
+        stop_reply.contains("Menghentikan 1 background subagent"),
+        "LLM harus bisa menghentikan background subagent: {stop_reply}"
+    );
+    assert_eq!(spawner.0.lock().unwrap().stopped, vec![101]);
+    assert!(
+        !bg_session.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("active background subagents right now"))
+        }),
+        "pesan runtime sementara background subagent tidak boleh mengotori riwayat sesi persisten"
+    );
 
     // Render ActivityPanel + Antrean Prompt + Overlay Monitor Subagent (`Ctrl+O`) ke TestBackend
     let sub_act = ActivityState {
@@ -1675,6 +1777,332 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
         .join("\n");
     assert!(mon_screen.contains("Pantauan Subagent Live"));
     assert!(mon_screen.contains("menganalisis controller routes"));
+
+    // Jika !busy dan hanya ada subagent foreground (<100), banner "Subagent aktif (X background)" TIDAK boleh muncul!
+    let orphan_fg_act = ActivityState {
+        phase: String::new(),
+        round: 0,
+        max_rounds: 0,
+        reasoning: String::new(),
+        tool_output: String::new(),
+        live_text: String::new(),
+        subagents: vec![SubagentStatus {
+            id: 1,
+            role: "reviewer".into(),
+            task: "Audit kasir".into(),
+            round: 26,
+            status: "dihentikan (Esc)".into(),
+            logs: vec!["⏹ dihentikan (Esc)".into()],
+            done: false,
+            error: true,
+        }],
+    };
+    let orphan_snap = UiSnapshot {
+        busy: false,
+        activity: &orphan_fg_act,
+        queued_prompts: &[],
+        ..mon_snap
+    };
+    let orphan_snap = UiSnapshot {
+        subagent_monitor: None,
+        ..orphan_snap
+    };
+    term.draw(|f| render_ui(f, &orphan_snap)).unwrap();
+    let orphan_buf = term.backend().buffer().clone();
+    let orphan_screen: String = (0..orphan_buf.area.height)
+        .map(|y| {
+            (0..orphan_buf.area.width)
+                .map(|x| orphan_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !orphan_screen.contains("Subagent aktif"),
+        "subagent foreground (<100) saat idle tidak boleh tampil sebagai background aktif:\n{orphan_screen}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn audit_domain_and_application_regressions() {
+    use ferox::application::build_system_prompt::build_system_with_options;
+    use ferox::domain::conversation::message::{is_tool_error_output, rollback_turn_to};
+    use ferox::domain::skill::SkillInfo;
+
+    // 1. Wildcard command patterns, chained allow bypasses & hardened sandbox checks
+    assert!(matches_command_pattern("sudo rm -rf /", "*sudo*"));
+    assert!(matches_command_pattern("anything", "**"));
+    assert!(matches_command_pattern("echo line1\necho line2", "echo *"));
+    let allow_cargo = PermissionRules {
+        allow: vec!["cargo *".into()],
+        deny: vec![],
+    };
+    assert_ne!(
+        evaluate_bash_permission("cargo test && rm -rf /", &allow_cargo),
+        PermissionDecision::Allow
+    );
+    assert!(check_sandbox_policy("/usr/bin/sudo ls").is_some());
+    assert!(check_sandbox_policy("cat ${HOME}/.ssh/id_rsa").is_some());
+
+    // 2. Hardened SSRF & IP representations
+    assert!(is_private_host("localhost."));
+    assert!(is_private_host("[fe81::1]"));
+    assert!(is_private_host("[64:ff9b::7f00:1]"));
+    assert!(validate_url("http://0177.0.0.1/", false).is_err());
+    assert!(validate_url("http://127.1/", false).is_err());
+    assert!(validate_url("https://fdroid.org/app", false).is_ok());
+
+    // 3. Tool error markers, turn rollback, frontmatter, glob, html, context window
+    for err_out in [
+        "exit ?",
+        "BLOCKED by permission",
+        "ERROR: BLOCKED command",
+        "SANDBOX BLOCKED: disallowed",
+        "unknown tool: missing",
+    ] {
+        assert!(is_tool_error_output(err_out), "must detect error: {err_out}");
+    }
+    assert!(!is_tool_error_output("exit 0\nok"));
+
+    let mut msgs = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("t1"),
+        ChatMessage::assistant(Some("a1".into()), None),
+        ChatMessage::user("steered"),
+        ChatMessage::assistant(Some("partial".into()), None),
+    ];
+    rollback_turn_to(&mut msgs, 3);
+    assert_eq!(msgs.len(), 3);
+    rollback_turn_to(&mut msgs, 99);
+    assert_eq!(msgs.len(), 3);
+
+    let (fm_meta, fm_body) = parse_frontmatter("---\n---\nbody text");
+    assert!(fm_meta.is_empty());
+    assert_eq!(fm_body, "body text");
+    assert!(glob_to_regex("././src/*.rs").unwrap().is_match("src/main.rs"));
+
+    let (html_title, html_text) = html_to_text(
+        "<html><head><title>Judul</title><script>var secret=1;</script ><style>p{}</style></head><body>Halo Dunia</body></html>",
+    );
+    assert_eq!(html_title, "Judul");
+    assert!(html_text.contains("Halo Dunia"));
+    assert!(!html_text.contains("var secret"));
+    assert_ne!(estimate_context_window("custom-foo3-model"), 200_000);
+
+    // 4. Slash commands & session lifecycle cleanup (/skills off, /skills show, /clear, resume)
+    struct LocalDemoSkills;
+    impl SkillRepoPort for LocalDemoSkills {
+        fn discover(&self, _cwd: &Path) -> Vec<SkillInfo> {
+            vec![SkillInfo {
+                name: "demo-skill".into(),
+                description: "Demo skill".into(),
+                body: "Demo instructions".into(),
+                source: "workspace".into(),
+            }]
+        }
+        fn load(&self, _cwd: &Path, name: &str) -> Option<String> {
+            if name == "demo-skill" {
+                Some("Demo instructions".into())
+            } else {
+                None
+            }
+        }
+    }
+
+    let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
+    let mut session = AgentSession::new(
+        Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
+        "/virtual".into(),
+        false,
+        SessionPorts {
+            sessions: sessions.clone(),
+            skills: Arc::new(LocalDemoSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            updater: Arc::new(StubUpdater),
+        },
+        None,
+        None,
+    );
+
+    match dispatch_slash_command(&mut session, "/skills off demo-skill", Surface::Repl).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("belum aktif"), "out={output}"),
+        other => panic!("expected inactive notice, got {other:?}"),
+    }
+    assert!(session.active_skills.is_empty());
+
+    match dispatch_slash_command(&mut session, "/skills show no-such-skill", Surface::Repl).await {
+        SlashAction::Message { output, .. } => assert!(output.contains("tidak ditemukan")),
+        other => panic!("expected missing skill message, got {other:?}"),
+    }
+
+    assert_eq!(session.toggle_skill("demo-skill"), Some(true));
+    session.steer_queue.lock().unwrap().push_back("pending steer".into());
+    assert!(matches!(
+        dispatch_slash_command(&mut session, "/clear", Surface::Repl).await,
+        SlashAction::Cleared { .. }
+    ));
+    assert!(session.active_skills.is_empty());
+    assert!(session.steer_queue.lock().unwrap().is_empty());
+
+    session.messages.push(ChatMessage::user("saved turn"));
+    session.save(true);
+    let saved_id = session.id.clone();
+    assert_eq!(session.toggle_skill("demo-skill"), Some(true));
+    session.steer_queue.lock().unwrap().push_back("stale steer".into());
+    let resumed = session.resume(&saved_id);
+    assert!(resumed.ok);
+    assert!(session.active_skills.is_empty());
+    assert!(session.steer_queue.lock().unwrap().is_empty());
+
+    let main_sys = build_system_with_options(Path::new("/tmp"), &StubCtx, &LocalDemoSkills, &[], true);
+    let subagent_sys =
+        build_system_with_options(Path::new("/tmp"), &StubCtx, &LocalDemoSkills, &[], false);
+    assert!(main_sys.contains("use the `subagent` tool"));
+    assert!(!subagent_sys.contains("use the `subagent` tool"));
+}
+
+#[tokio::test]
+async fn audit_infrastructure_and_cli_regressions() {
+    use ferox::interfaces::cli::args::CliArgs;
+    use ferox::interfaces::cli::container::create_llm_client;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = std::env::temp_dir().join(format!("ferox-reg-{}", create_session_id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let fs_tools = StdFsTools;
+
+    // 1. fuzzy edit_file deleting a line must not leave a phantom blank line & must preserve CRLF
+    let lf_file = tmp.join("lf.txt");
+    fs::write(&lf_file, "a\n  b\nc\n").unwrap();
+    let mut always_yes = |_: String| {
+        Box::pin(async { true }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    };
+    let mut always_no = |_: String| {
+        Box::pin(async { false }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    };
+    let ed1 = fs_tools
+        .edit_file(&json!({"path": "lf.txt", "old_string": "    b", "new_string": ""}), &tmp, &mut always_yes, None)
+        .await
+        .unwrap();
+    assert!(ed1.contains("edited lf.txt"), "ed1={ed1}");
+    assert_eq!(fs::read_to_string(&lf_file).unwrap(), "a\nc\n");
+
+    let crlf_file = tmp.join("crlf.txt");
+    fs::write(&crlf_file, "a\r\n  b\r\nc\r\n").unwrap();
+    let ed2 = fs_tools
+        .edit_file(&json!({"path": "crlf.txt", "old_string": "    b", "new_string": ""}), &tmp, &mut always_yes, None)
+        .await
+        .unwrap();
+    assert!(ed2.contains("edited crlf.txt"), "ed2={ed2}");
+    assert_eq!(fs::read_to_string(&crlf_file).unwrap(), "a\r\nc\r\n");
+
+    // 2. write_file requires overwrite confirmation for non-UTF-8 binary files
+    let bin_file = tmp.join("blob.bin");
+    fs::write(&bin_file, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+    let bin_out = fs_tools
+        .write_file(&json!({"path": "blob.bin", "content": "text"}), &tmp, &mut always_no, None)
+        .await
+        .unwrap();
+    assert!(bin_out.contains("CANCELLED"), "bin_out={bin_out}");
+    assert_eq!(fs::read(&bin_file).unwrap(), vec![0xffu8, 0xfe, 0x00, 0x01]);
+
+    #[cfg(unix)]
+    {
+        // 3. read_file rejects non-regular device files immediately without hanging
+        let dev_out = fs_tools
+            .read_file(&json!({"path": "/dev/null"}), Path::new("/dev"))
+            .unwrap();
+        assert!(dev_out.contains("not a regular file"), "dev_out={dev_out}");
+
+        // 4. os_sandbox max_bytes terminates SIGTERM-ignoring process groups quickly via SIGKILL
+        let t0 = Instant::now();
+        let out = OsShellRunner
+            .exec_direct(
+                "trap '' TERM; while true; do echo 1234567890; done",
+                &tmp,
+                4_000,
+                512,
+                None,
+            )
+            .await;
+        assert!(out.contains("truncated") || out.contains("1234567890"), "out={out}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "max_bytes hung: {:?}", t0.elapsed());
+    }
+
+    // 5. OpenAiClient SSE handles extreme tool_calls index, missing continuation index, multi-line data & --base-url key isolation
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_req = Arc::new(Mutex::new(String::new()));
+    let seen_req_srv = seen_req.clone();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8192];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        *seen_req_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":999999999,\"id\":\"bad\",\"function\":{\"name\":\"oops\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\n",
+            "data: \"content\":\"ok\"},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let prefs = UserPreferences {
+        provider: Some("openai".into()),
+        model: Some("gpt-4o-saved".into()),
+        api_key: Some("sk-openai-saved-secret".into()),
+        ..Default::default()
+    };
+    let args = CliArgs {
+        provider: None,
+        model: None,
+        api_key: None,
+        base_url: Some(format!("http://{addr}/v1")),
+        prompt: None,
+        yes: false,
+        no_stream: false,
+        repl: false,
+        resume: None,
+        sandbox: false,
+        setup: false,
+        update: false,
+        reset: false,
+    };
+    let client = create_llm_client(&args, &prefs).unwrap();
+    assert_ne!(client.model(), "gpt-4o-saved");
+    let (msg, usage) = client
+        .chat(&[ChatMessage::user("hi")], None, true, None)
+        .await
+        .unwrap();
+    let _ = server.await;
+    let raw_req = seen_req.lock().unwrap().clone();
+    assert!(
+        !raw_req.contains("sk-openai-saved-secret"),
+        "saved preset key leaked to custom --base-url:\n{raw_req}"
+    );
+    assert_eq!(msg.content.as_deref(), Some("ok"));
+    assert_eq!(usage.total_tokens, 5);
+    let tcs = msg.tool_calls.unwrap();
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].id, "call_1");
+    assert_eq!(tcs[0].function.name, "read_file");
+    assert_eq!(tcs[0].function.arguments, "{\"path\":\"a.txt\"}");
 
     let _ = fs::remove_dir_all(&tmp);
 }

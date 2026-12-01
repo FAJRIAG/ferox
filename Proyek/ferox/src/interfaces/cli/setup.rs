@@ -82,7 +82,11 @@ fn prompt_secret(label: &str) -> Result<String> {
                 }
             }
             Ok(Event::Paste(p)) => {
-                let clean = p.trim();
+                let clean: String = p
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                let clean = clean.trim();
                 secret.push_str(clean);
                 for _ in clean.chars() {
                     print!("*");
@@ -306,7 +310,11 @@ fn pick_model_interactive(
                 _ => {}
             },
             Event::Paste(p) => {
-                filter.push_str(p.trim());
+                let clean: String = p
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                filter.push_str(clean.trim());
                 index = 0;
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -530,15 +538,16 @@ pub async fn run_setup_wizard() -> Result<UserPreferences> {
         }
     };
 
+    let existing_prefs = crate::interfaces::cli::container::load_user_preferences();
     let prefs = UserPreferences {
         provider: Some(provider_name.clone()),
         base_url: Some(base_url.clone()),
         api_key: saved_api_key,
         model: Some(model.clone()),
-        sandbox: Some(false),
-        mode: Some("auto".to_string()),
-        auto_compact_pct: Some(80),
-        max_rounds: None,
+        sandbox: existing_prefs.sandbox.or(Some(false)),
+        mode: existing_prefs.mode.or_else(|| Some("auto".to_string())),
+        auto_compact_pct: existing_prefs.auto_compact_pct.or(Some(80)),
+        max_rounds: existing_prefs.max_rounds,
     };
 
     println!();

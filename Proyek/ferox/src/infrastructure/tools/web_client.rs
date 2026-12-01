@@ -1,7 +1,7 @@
 //! Infrastructure Web Client — `web_fetch` (batas 2MB + SSRF guard tiap redirect) & `web_search` (DDG / JSON).
 
 use crate::domain::policy::html::{html_to_text, parse_duckduckgo_html, SearchResultItem};
-use crate::domain::policy::security::validate_url;
+use crate::domain::policy::security::{is_private_ip, validate_url};
 use crate::domain::ports::WebClientPort;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -32,8 +32,44 @@ impl ReqwestWebClient {
             .timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
             .build()
-            .expect("reqwest client");
+            .unwrap_or_else(|_| Client::new());
         Self { http }
+    }
+
+    async fn resolve_public_addrs(
+        &self,
+        url: &url::Url,
+        allow_private: bool,
+    ) -> Result<Option<Vec<std::net::SocketAddr>>, String> {
+        if allow_private {
+            return Ok(None);
+        }
+        let Some(host) = url.host_str() else {
+            return Err("Missing host in URL".to_string());
+        };
+        let port = url.port_or_known_default().unwrap_or(80);
+        if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+            if is_private_ip(ip) {
+                return Err(format!("Blocked private/loopback IP: {ip}"));
+            }
+            return Ok(Some(vec![std::net::SocketAddr::new(ip, port)]));
+        }
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("No DNS addresses resolved for {host}"));
+        }
+        for addr in &addrs {
+            if is_private_ip(addr.ip()) {
+                return Err(format!(
+                    "Blocked private/loopback IP {} resolved for {host}",
+                    addr.ip()
+                ));
+            }
+        }
+        Ok(Some(addrs))
     }
 
     async fn safe_fetch(
@@ -44,8 +80,22 @@ impl ReqwestWebClient {
     ) -> Result<(Response, String), String> {
         let mut current = validate_url(raw_url, allow_private)?;
         for _ in 0..=MAX_REDIRECTS {
-            let res = self
-                .http
+            let client = if let Some(addrs) = self.resolve_public_addrs(&current, allow_private).await? {
+                if let Some(host) = current.host_str() {
+                    Client::builder()
+                        .redirect(Policy::none())
+                        .timeout(Duration::from_secs(15))
+                        .user_agent(USER_AGENT)
+                        .resolve_to_addrs(host, &addrs)
+                        .build()
+                        .unwrap_or_else(|_| self.http.clone())
+                } else {
+                    self.http.clone()
+                }
+            } else {
+                self.http.clone()
+            };
+            let res = client
                 .get(current.as_str())
                 .header("accept", accept)
                 .send()

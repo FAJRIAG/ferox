@@ -161,6 +161,16 @@ impl AgentSession {
         true
     }
 
+    /// Nonaktifkan satu skill yang sedang aktif tanpa pernah mengaktifkannya bila belum aktif.
+    pub fn deactivate_skill(&mut self, name: &str) -> bool {
+        if let Some(pos) = self.active_skills.iter().position(|s| s == name) {
+            self.active_skills.remove(pos);
+            self.refresh_system_prompt();
+            return true;
+        }
+        false
+    }
+
     /// Toggle status aktif suatu skill: `Some(true)` = aktif, `Some(false)` = nonaktif, `None` = tidak ditemukan.
     pub fn toggle_skill(&mut self, name: &str) -> Option<bool> {
         if let Some(pos) = self.active_skills.iter().position(|s| s == name) {
@@ -199,6 +209,10 @@ impl AgentSession {
     pub fn change_dir(&mut self, new_cwd: PathBuf) {
         self.cwd = new_cwd;
         self.permissions = self.ports.config.load_permissions(&self.cwd);
+        let cwd_ref = &self.cwd;
+        let skills_port = &self.ports.skills;
+        self.active_skills
+            .retain(|name| skills_port.load(cwd_ref, name).is_some());
         self.refresh_system_prompt();
     }
 
@@ -234,6 +248,10 @@ impl AgentSession {
     }
 
     pub fn reset(&mut self) {
+        self.active_skills.clear();
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.clear();
+        }
         let sys = self.build_system_prompt();
         self.messages = vec![ChatMessage::system(sys)];
         self.id = create_session_id();
@@ -253,11 +271,18 @@ impl AgentSession {
                 reason: format!("sesi \"{key}\" tidak ditemukan"),
             };
         };
-        let mut restored = loaded.messages;
-        if restored.first().map(|m| m.role.as_str()) != Some("system") {
-            restored.insert(0, ChatMessage::system(self.build_system_prompt()));
+        self.active_skills.clear();
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.clear();
         }
-        self.messages = restored;
+        if !loaded.cwd.trim().is_empty() {
+            let loaded_dir = PathBuf::from(&loaded.cwd);
+            if loaded_dir.is_dir() {
+                self.cwd = loaded_dir;
+                self.permissions = self.ports.config.load_permissions(&self.cwd);
+            }
+        }
+        self.messages = loaded.messages;
         self.refresh_system_prompt();
         self.id = loaded.id;
         if let Some(cp) = self.checkpoints.as_mut() {

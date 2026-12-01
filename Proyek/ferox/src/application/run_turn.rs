@@ -2,19 +2,23 @@
 
 use crate::application::agent_session::AgentSession;
 use crate::application::subagent::{
-    is_parallel_subagent_args, run_readonly_subagent, run_worker_subagent,
+    run_readonly_subagent, run_worker_subagent, SubagentRole,
 };
 use crate::application::tool_registry::{
     execute_read_only_tool, execute_tool, is_read_only_tool, ToolAdapters,
 };
 use crate::domain::conversation::message::{
-    count_user_turns, is_tool_error_output, parse_tool_arguments, rollback_failed_turn,
+    count_user_turns, is_tool_error_output, parse_tool_arguments, rollback_turn_to,
     summarize_tool_args, ChatMessage, ToolCall,
 };
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
-use crate::domain::ports::{BackgroundSubagentRequest, ConfirmFn, EventCallback, TurnEvent};
+use crate::domain::ports::{
+    BackgroundSubagentRequest, BackgroundSubagentSpawner, ConfirmFn, EventCallback, TurnEvent,
+};
 use anyhow::Result;
 use futures_util::future::join_all;
+use std::borrow::Cow;
+use std::path::Path;
 use std::time::Instant;
 
 /// 0 = unlimited tool rounds by default.
@@ -22,14 +26,95 @@ pub const MAX_TOOL_ROUNDS: usize = 0;
 const MAX_IDENTICAL_ERROR_STREAK: usize = 4;
 const MAX_TOOL_RESULT_CHARS: usize = 40_000;
 
-fn try_spawn_background_subagent(
+fn format_bg_tag(id: usize) -> String {
+    if id >= 100 {
+        format!("BG#{} (#{id})", id - 100)
+    } else {
+        format!("#{id}")
+    }
+}
+
+fn handle_subagent_control_or_bg(
     args: &serde_json::Value,
-    session: &AgentSession,
+    spawner: Option<&dyn BackgroundSubagentSpawner>,
+    cwd: &Path,
+    sandbox: bool,
 ) -> Option<Result<String, String>> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    match action.as_deref() {
+        Some("status") => {
+            let list = spawner.map(|s| s.list_running()).unwrap_or_default();
+            if list.is_empty() {
+                return Some(Ok(
+                    "Tidak ada background subagent yang sedang berjalan saat ini.".to_string(),
+                ));
+            }
+            let lines = list
+                .iter()
+                .map(|b| format!("- {} [{}]: {}", format_bg_tag(b.id), b.role, b.task))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(Ok(format!(
+                "Background subagent yang sedang berjalan ({}):\n{}",
+                list.len(),
+                lines
+            )));
+        }
+        Some("stop") => {
+            let Some(sp) = spawner else {
+                return Some(Ok(
+                    "Tidak ada background subagent aktif untuk dihentikan.".to_string(),
+                ));
+            };
+            let target_id = match args.get("id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let parsed = v.as_u64().map(|n| n as usize).or_else(|| {
+                        v.as_str().and_then(|s| {
+                            let clean = s
+                                .trim()
+                                .trim_start_matches("BG#")
+                                .trim_start_matches("bg#")
+                                .trim_start_matches('#');
+                            clean.parse::<usize>().ok()
+                        })
+                    });
+                    if parsed.is_none() {
+                        return Some(Ok(
+                            "ERROR: parameter `id` subagent harus berupa angka valid (contoh: 101 atau \"BG#1\")".to_string(),
+                        ));
+                    }
+                    parsed
+                }
+            };
+            return Some(match sp.stop(target_id) {
+                Ok(ids) if ids.is_empty() => Ok(
+                    "Tidak ada background subagent yang cocok / sedang berjalan.".to_string(),
+                ),
+                Ok(ids) => {
+                    let tags = ids
+                        .iter()
+                        .map(|id| format_bg_tag(*id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Ok(format!(
+                        "✓ Menghentikan {} background subagent: {tags}",
+                        ids.len()
+                    ))
+                }
+                Err(e) => Ok(format!("ERROR: gagal menghentikan subagent: {e}")),
+            });
+        }
+        _ => {}
+    }
+
     if args.get("background").and_then(|v| v.as_bool()) != Some(true) {
         return None;
     }
-    let spawner = session.bg_subagent_spawner.as_ref()?;
+    let spawner = spawner?;
     let role = args
         .get("role")
         .and_then(|v| v.as_str())
@@ -53,24 +138,40 @@ fn try_spawn_background_subagent(
         role: role.clone(),
         task,
         skill,
-        cwd: session.cwd.clone(),
-        sandbox: session.sandbox,
+        cwd: cwd.to_path_buf(),
+        sandbox,
     };
     Some(match spawner.spawn(req) {
         Ok(id) => Ok(format!(
-            "✓ Subagent #{id} [{role}] berjalan di background. User tetap bisa mengirim prompt baru dan memantau progres live via Ctrl+O atau `/subagents`; hasilnya akan masuk otomatis saat selesai."
+            "✓ Subagent {} [{role}] berjalan di background. User tetap bisa mengirim prompt baru dan memantau progres live via Ctrl+O atau `/subagents`; hasilnya akan masuk otomatis saat selesai.",
+            format_bg_tag(id)
         )),
         Err(e) => Ok(format!("ERROR: gagal menjalankan background subagent: {e}")),
     })
 }
 
-fn is_parallel_safe_call(call: &ToolCall) -> bool {
+fn is_parallel_safe_call(call: &ToolCall, has_bg_spawner: bool) -> bool {
     if is_read_only_tool(&call.function.name) {
         return true;
     }
     if call.function.name == "subagent" {
         let args = parse_tool_arguments(&call.function.arguments);
-        return is_parallel_subagent_args(&args);
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(action.as_deref(), Some("status" | "stop")) {
+            return true;
+        }
+        if has_bg_spawner && args.get("background").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+        let role = args
+            .get("role")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("worker");
+        return SubagentRole::parse(role).is_read_only();
     }
     false
 }
@@ -88,30 +189,7 @@ pub async fn run_turn(
     confirm: ConfirmFn<'_>,
     on_event: EventCallback<'_>,
 ) -> Result<TurnOutcome> {
-    let convo_len = session.messages.len();
-    if let Some(cp) = session.checkpoints.as_mut() {
-        cp.begin_turn(user_text, convo_len);
-    }
-    session.messages.push(ChatMessage::user(user_text));
-
-    let outcome = run_turn_inner(session, stream, auto_save, confirm, &mut *on_event).await;
-    if outcome.is_err() {
-        rollback_failed_turn(&mut session.messages);
-    }
-    if let Some(cp) = session.checkpoints.as_mut() {
-        cp.commit_turn();
-    }
-    outcome
-}
-
-async fn run_turn_inner(
-    session: &mut AgentSession,
-    stream: bool,
-    auto_save: bool,
-    confirm: ConfirmFn<'_>,
-    on_event: EventCallback<'_>,
-) -> Result<TurnOutcome> {
-    // Auto-compact otomatis sebelum ronde pertama jika konteks mendekati batas window model
+    // Auto-compact sebelum giliran baru dimulai agar `convo_len` checkpoint akurat untuk `/undo`
     let (_, _, pct) = context_pressure(&session.messages, &session.client.model());
     if pct >= session.auto_compact_pct && count_user_turns(&session.messages) > 3 {
         on_event(TurnEvent::Status(format!(
@@ -128,6 +206,29 @@ async fn run_turn_inner(
         }
     }
 
+    let convo_len = session.messages.len();
+    if let Some(cp) = session.checkpoints.as_mut() {
+        cp.begin_turn(user_text, convo_len);
+    }
+    session.messages.push(ChatMessage::user(user_text));
+
+    let outcome = run_turn_inner(session, stream, auto_save, confirm, &mut *on_event).await;
+    if outcome.is_err() {
+        rollback_turn_to(&mut session.messages, convo_len);
+    }
+    if let Some(cp) = session.checkpoints.as_mut() {
+        cp.commit_turn();
+    }
+    outcome
+}
+
+async fn run_turn_inner(
+    session: &mut AgentSession,
+    stream: bool,
+    auto_save: bool,
+    confirm: ConfirmFn<'_>,
+    on_event: EventCallback<'_>,
+) -> Result<TurnOutcome> {
     let max_rounds = session.max_rounds; // 0 = unlimited
     let mut last_err_sig = String::new();
     let mut same_err_streak: usize = 0;
@@ -187,6 +288,33 @@ async fn run_turn_inner(
         let tools = session.all_tools();
         let mut streamed_text = String::new();
 
+        // Jika ada background subagent yang masih berjalan di TUI, sertakan daftarnya
+        // secara sementara agar agent sadar & bisa merespons permintaan cek/hentikan subagent.
+        let active_bg = if round_no == 1 {
+            session
+                .bg_subagent_spawner
+                .as_deref()
+                .map(|s| s.list_running())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let msg_view: Cow<'_, [ChatMessage]> = if !active_bg.is_empty() {
+            let summary = active_bg
+                .iter()
+                .map(|b| format!("- {} [{}]: {}", format_bg_tag(b.id), b.role, b.task))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut enriched = session.messages.clone();
+            enriched.push(ChatMessage::system(format!(
+                "Runtime status — active background subagents right now:\n{summary}\n\
+                If the user asks to inspect, pause, or stop a subagent, call tool `subagent` with `action: \"status\"` or `action: \"stop\"`."
+            )));
+            Cow::Owned(enriched)
+        } else {
+            Cow::Borrowed(&session.messages)
+        };
+
         let (mut msg, usage) = {
             let mut relay = |ev: TurnEvent| {
                 if let TurnEvent::ContentDelta(ref c) = ev {
@@ -196,7 +324,7 @@ async fn run_turn_inner(
             };
             session
                 .client
-                .chat(&session.messages, Some(&tools), stream, Some(&mut relay))
+                .chat(&msg_view, Some(&tools), stream, Some(&mut relay))
                 .await?
         };
 
@@ -248,7 +376,11 @@ async fn run_turn_inner(
         let mut round_all_errored = true;
 
         // Jalankan secara paralel bila semua call dalam ronde ini murni read-only (>1 call)
-        let all_read_only = valid_calls.len() > 1 && valid_calls.iter().all(is_parallel_safe_call);
+        let has_bg_spawner = session.bg_subagent_spawner.is_some();
+        let all_read_only = valid_calls.len() > 1
+            && valid_calls
+                .iter()
+                .all(|c| is_parallel_safe_call(c, has_bg_spawner));
 
         if all_read_only {
             let subagent_cnt = valid_calls
@@ -309,42 +441,8 @@ async fn run_turn_inner(
                 async move {
                     let t0 = Instant::now();
                     let (res, sub_usage) = if name == "subagent" {
-                        if args.get("background").and_then(|v| v.as_bool()) == Some(true) {
-                            if let Some(spawner) = bg_spawner {
-                                let role = args
-                                    .get("role")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("explorer")
-                                    .to_string();
-                                let task = args
-                                    .get("task")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let skill = args
-                                    .get("skill")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty());
-                                let out = if task.trim().is_empty() {
-                                    Ok("ERROR: `task` subagent kosong".to_string())
-                                } else {
-                                    match spawner.spawn(BackgroundSubagentRequest {
-                                        role: role.clone(),
-                                        task,
-                                        skill,
-                                        cwd: cwd.to_path_buf(),
-                                        sandbox,
-                                    }) {
-                                        Ok(id) => Ok(format!(
-                                            "✓ Subagent #{id} [{role}] berjalan di background — progres live dapat dipantau via Ctrl+O atau `/subagents`."
-                                        )),
-                                        Err(e) => Ok(format!("ERROR: {e}")),
-                                    }
-                                };
-                                return (out, UsageRecord::default(), t0.elapsed().as_millis() as u64);
-                            }
+                        if let Some(handled) = handle_subagent_control_or_bg(args, bg_spawner, cwd, sandbox) {
+                            return (handled, UsageRecord::default(), t0.elapsed().as_millis() as u64);
                         }
                         let role_lbl = args
                             .get("role")
@@ -432,8 +530,16 @@ async fn run_turn_inner(
                 });
 
                 let t0 = Instant::now();
-                let (res, sub_usage) = if let Some(bg_res) =
-                    (name == "subagent").then(|| try_spawn_background_subagent(&args, session)).flatten()
+                let (res, sub_usage) = if let Some(bg_res) = (name == "subagent")
+                    .then(|| {
+                        handle_subagent_control_or_bg(
+                            &args,
+                            session.bg_subagent_spawner.as_deref(),
+                            &session.cwd,
+                            session.sandbox,
+                        )
+                    })
+                    .flatten()
                 {
                     (bg_res, UsageRecord::default())
                 } else {

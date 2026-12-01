@@ -53,6 +53,7 @@ fn walk_files(root: &Path, limit: usize) -> Vec<String> {
         .git_global(true)
         .git_exclude(true)
         .ignore(true)
+        .require_git(false)
         .follow_links(false)
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -60,7 +61,10 @@ fn walk_files(root: &Path, limit: usize) -> Vec<String> {
             }
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let name = e.file_name().to_string_lossy();
-                if matches!(name.as_ref(), "node_modules" | ".git" | "target" | ".next" | "dist") {
+                if matches!(
+                    name.as_ref(),
+                    "node_modules" | "vendor" | ".git" | "target" | ".next" | "dist" | ".venv" | "__pycache__"
+                ) {
                     return false;
                 }
             }
@@ -138,23 +142,30 @@ fn apply_unique_trimmed_edit(src: &str, old_str: &str, new_str: &str) -> Option<
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect();
+    let eol = if src[start_b..end_b].contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let trailing_nl = src[start_b..end_b].ends_with('\n');
 
     let mut adjusted = String::new();
-    let new_lines: Vec<&str> = new_str.lines().collect();
-    for (idx, line) in new_lines.iter().enumerate() {
-        if idx > 0 {
-            adjusted.push('\n');
+    if !new_str.is_empty() {
+        let new_lines: Vec<&str> = new_str.lines().collect();
+        for (idx, line) in new_lines.iter().enumerate() {
+            if idx > 0 {
+                adjusted.push_str(eol);
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = line.strip_prefix(&old_indent).unwrap_or(line);
+            adjusted.push_str(&file_indent);
+            adjusted.push_str(stripped);
         }
-        if line.trim().is_empty() {
-            continue;
+        if trailing_nl && !adjusted.ends_with('\n') {
+            adjusted.push_str(eol);
         }
-        let stripped = line.strip_prefix(&old_indent).unwrap_or(line);
-        adjusted.push_str(&file_indent);
-        adjusted.push_str(stripped);
-    }
-    if trailing_nl && !adjusted.ends_with('\n') {
-        adjusted.push('\n');
     }
 
     let mut next = String::with_capacity(src.len() + adjusted.len());
@@ -175,6 +186,9 @@ impl FsToolsPort for StdFsTools {
         let meta = fs::metadata(&p)?;
         if meta.is_dir() {
             return Ok(format!("ERROR: \"{raw}\" is a directory, use list_dir instead"));
+        }
+        if !meta.is_file() {
+            return Ok(format!("ERROR: \"{raw}\" is not a regular file"));
         }
         if meta.len() > MAX_READ_BYTES {
             return Ok(format!("[file too large: {} bytes]", meta.len()));
@@ -197,19 +211,22 @@ impl FsToolsPort for StdFsTools {
             return Ok("ERROR: content must be a string".to_string());
         };
         let p = resolve_path(cwd, raw);
-        let old = fs::read_to_string(&p).ok();
-        if let Some(ref existing) = old {
-            if existing == content {
-                return Ok(format!("unchanged {raw} (content identical)"));
-            }
-            let diff = diff_text(existing, content, 40).unwrap_or_else(|| {
-                format!(
-                    "({} → {} lines, too large for diff preview)",
-                    existing.lines().count(),
-                    content.lines().count()
-                )
-            });
-            if !confirm(format!("Overwrite {raw}?\n{diff}")).await {
+        if fs::symlink_metadata(&p).is_ok() {
+            if let Ok(existing) = fs::read_to_string(&p) {
+                if existing == content {
+                    return Ok(format!("unchanged {raw} (content identical)"));
+                }
+                let diff = diff_text(&existing, content, 40).unwrap_or_else(|| {
+                    format!(
+                        "({} → {} lines, too large for diff preview)",
+                        existing.lines().count(),
+                        content.lines().count()
+                    )
+                });
+                if !confirm(format!("Overwrite {raw}?\n{diff}")).await {
+                    return Ok("CANCELLED by user".to_string());
+                }
+            } else if !confirm(format!("Overwrite existing binary/non-UTF-8 file {raw}?")).await {
                 return Ok("CANCELLED by user".to_string());
             }
         }
@@ -303,7 +320,6 @@ impl FsToolsPort for StdFsTools {
         let p = resolve_path(cwd, if raw.is_empty() { "." } else { raw });
         let mut entries: Vec<String> = fs::read_dir(&p)?
             .flatten()
-            .take(MAX_RESULTS)
             .map(|e| {
                 let kind = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     "d"
@@ -314,8 +330,12 @@ impl FsToolsPort for StdFsTools {
             })
             .collect();
         entries.sort();
+        let total = entries.len();
+        entries.truncate(MAX_RESULTS);
         if entries.is_empty() {
             Ok("(empty)".to_string())
+        } else if total > MAX_RESULTS {
+            Ok(format!("{}\n(...{} more)", entries.join("\n"), total - MAX_RESULTS))
         } else {
             Ok(entries.join("\n"))
         }
@@ -393,6 +413,12 @@ impl FsToolsPort for StdFsTools {
                 if !nre.is_match(&base_name) {
                     continue;
                 }
+            }
+            let Ok(m) = fs::metadata(&full) else {
+                continue;
+            };
+            if !m.is_file() || m.len() > 2 * 1024 * 1024 {
+                continue;
             }
             let Ok(content) = fs::read_to_string(&full) else {
                 continue;

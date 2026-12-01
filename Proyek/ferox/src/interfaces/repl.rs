@@ -92,12 +92,12 @@ async fn handle_repl_model(
         }
     }
 
-    if !arg.is_empty() && (models.iter().any(|m| m == arg) || models.is_empty()) {
-        client.set_model(arg.to_string());
-        println!("{GREEN}model diganti → {arg}{RESET}");
+    if fetch_err.is_some() {
         return;
     }
-    if fetch_err.is_some() {
+    if !arg.is_empty() && models.iter().any(|m| m == arg) {
+        client.set_model(arg.to_string());
+        println!("{GREEN}model diganti → {arg}{RESET}");
         return;
     }
     if models.is_empty() {
@@ -248,7 +248,9 @@ pub async fn run_repl(
                 println!("{output}");
                 continue;
             }
-            SlashAction::ToggleMouseCapture | SlashAction::SubagentsPrompt => {
+            SlashAction::ToggleMouseCapture
+            | SlashAction::SubagentsPrompt
+            | SlashAction::SubagentsStop => {
                 continue;
             }
             SlashAction::Cleared { output } => {

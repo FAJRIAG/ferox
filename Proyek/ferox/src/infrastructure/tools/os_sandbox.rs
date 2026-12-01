@@ -79,8 +79,16 @@ fn safe_realpath(p: &Path) -> PathBuf {
 }
 
 fn sandbox_tmp_dir() -> PathBuf {
-    let dir = safe_realpath(&env::temp_dir()).join("ferox-sandbox-tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = safe_realpath(&env::temp_dir());
+    let dir = base.join(format!("ferox-sb-{}-{seq}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     safe_realpath(&dir)
 }
 
@@ -97,6 +105,9 @@ pub fn build_seatbelt_profile(cwd: &Path, tmp_dir: &Path) -> String {
         format!("  (subpath {})", sb_str(&real_home.join(".ssh"))),
         format!("  (subpath {})", sb_str(&real_home.join(".aws"))),
         format!("  (subpath {})", sb_str(&real_home.join(".gnupg"))),
+        format!("  (subpath {})", sb_str(&real_home.join(".kube"))),
+        format!("  (subpath {})", sb_str(&real_home.join(".config/ferox"))),
+        format!("  (literal {})", sb_str(&real_home.join(".git-credentials"))),
         format!("  (literal {}))", sb_str(&real_home.join(".netrc"))),
         "(deny file-write*)".to_string(),
         "(allow file-write*".to_string(),
@@ -179,6 +190,36 @@ Tell the user to run `/cd <existing-folder>`, recreate the folder, or restart fe
     ))
 }
 
+fn flush_utf8_chunk(buf: &mut Vec<u8>, flush_all: bool) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    if flush_all {
+        let all = std::mem::take(buf);
+        return String::from_utf8_lossy(&all).into_owned();
+    }
+    match std::str::from_utf8(buf) {
+        Ok(valid) => {
+            let out = valid.to_string();
+            buf.clear();
+            out
+        }
+        Err(err) => {
+            let up_to = err.valid_up_to();
+            if err.error_len().is_some() {
+                let all = std::mem::take(buf);
+                String::from_utf8_lossy(&all).into_owned()
+            } else if up_to > 0 {
+                let valid = String::from_utf8_lossy(&buf[..up_to]).into_owned();
+                buf.drain(..up_to);
+                valid
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
 async fn run_spawned(
     bin: &str,
     args: &[String],
@@ -236,7 +277,7 @@ async fn run_spawned(
         finished: false,
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<(bool, Vec<u8>)>();
+    let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(64);
 
     if let Some(mut stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -246,7 +287,9 @@ async fn run_spawned(
                 if n == 0 {
                     break;
                 }
-                let _ = tx_out.send((false, buf[..n].to_vec()));
+                if tx_out.send((false, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
             }
         });
     }
@@ -258,7 +301,9 @@ async fn run_spawned(
                 if n == 0 {
                     break;
                 }
-                let _ = tx_err.send((true, buf[..n].to_vec()));
+                if tx_err.send((true, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
             }
         });
     }
@@ -266,57 +311,106 @@ async fn run_spawned(
 
     let mut out_str = String::new();
     let mut err_str = String::new();
+    let mut out_utf8_tail: Vec<u8> = Vec::new();
+    let mut err_utf8_tail: Vec<u8> = Vec::new();
     let mut total_bytes = 0usize;
     let mut killed_reason: Option<String> = None;
 
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
+    let drain_deadline = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(drain_deadline);
+    let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let trigger_kill = |reason: String,
+                        killed_reason: &mut Option<String>,
+                        child: &mut tokio::process::Child,
+                        drain_deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>| {
+        if killed_reason.is_none() {
+            *killed_reason = Some(reason);
+            drain_deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_millis(1200));
+            if let Some(p) = pid {
+                kill_process_tree(p, false);
+                let reaped_flag = reaped.clone();
+                #[cfg(unix)]
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    if !reaped_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        kill_process_tree(p, true);
+                    }
+                });
+                #[cfg(not(unix))]
+                {
+                    let _ = reaped_flag;
+                    let _ = child.start_kill();
+                }
+            } else {
+                let _ = child.start_kill();
+            }
+        }
+    };
 
     loop {
         tokio::select! {
             biased;
             _ = &mut deadline, if killed_reason.is_none() => {
-                killed_reason = Some(format!("timed out after {}s", timeout_ms / 1000));
+                trigger_kill(
+                    format!("timed out after {}s", timeout_ms / 1000),
+                    &mut killed_reason,
+                    &mut child,
+                    &mut drain_deadline,
+                );
+            }
+            _ = &mut drain_deadline, if killed_reason.is_some() => {
                 if let Some(p) = pid {
-                    kill_process_tree(p, false);
-                    #[cfg(unix)]
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !reaped.load(std::sync::atomic::Ordering::Acquire) {
                         kill_process_tree(p, true);
-                    });
-                    #[cfg(not(unix))]
-                    let _ = child.start_kill();
-                } else {
-                    let _ = child.start_kill();
+                    }
                 }
+                let _ = child.start_kill();
+                break;
             }
             maybe = rx.recv() => {
                 let Some((is_err, bytes)) = maybe else { break; };
                 total_bytes += bytes.len();
                 if total_bytes > max_bytes {
-                    if killed_reason.is_none() {
-                        killed_reason = Some(format!("output exceeded {}KB", max_bytes / 1024));
-                        if let Some(p) = pid {
-                            kill_process_tree(p, false);
-                            #[cfg(not(unix))]
-                            let _ = child.start_kill();
-                        } else {
-                            let _ = child.start_kill();
-                        }
-                    }
+                    trigger_kill(
+                        format!("output exceeded {}KB", max_bytes / 1024),
+                        &mut killed_reason,
+                        &mut child,
+                        &mut drain_deadline,
+                    );
                     continue;
                 }
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                if is_err {
-                    err_str.push_str(&text);
+                let text = if is_err {
+                    err_utf8_tail.extend_from_slice(&bytes);
+                    flush_utf8_chunk(&mut err_utf8_tail, false)
                 } else {
-                    out_str.push_str(&text);
-                }
-                if let Some(cb) = on_output.as_mut() {
-                    cb(text);
+                    out_utf8_tail.extend_from_slice(&bytes);
+                    flush_utf8_chunk(&mut out_utf8_tail, false)
+                };
+                if !text.is_empty() {
+                    if is_err {
+                        err_str.push_str(&text);
+                    } else {
+                        out_str.push_str(&text);
+                    }
+                    if let Some(cb) = on_output.as_mut() {
+                        cb(text);
+                    }
                 }
             }
         }
+    }
+    let rem_out = flush_utf8_chunk(&mut out_utf8_tail, true);
+    if !rem_out.is_empty() {
+        out_str.push_str(&rem_out);
+    }
+    let rem_err = flush_utf8_chunk(&mut err_utf8_tail, true);
+    if !rem_err.is_empty() {
+        err_str.push_str(&rem_err);
     }
 
     let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
@@ -324,6 +418,7 @@ async fn run_spawned(
         .ok()
         .and_then(|r| r.ok());
     if status.is_some() {
+        reaped.store(true, std::sync::atomic::Ordering::Release);
         pg_guard.finished = true;
     }
     let code = status.and_then(|s| s.code());
@@ -396,7 +491,7 @@ impl ShellRunnerPort for OsShellRunner {
                     "-c".to_string(),
                     command.to_string(),
                 ];
-                run_spawned(
+                let out = run_spawned(
                     "/usr/bin/sandbox-exec",
                     &args,
                     cwd,
@@ -405,20 +500,40 @@ impl ShellRunnerPort for OsShellRunner {
                     max_bytes,
                     on_output,
                 )
-                .await
+                .await;
+                let _ = fs::remove_dir_all(&tmp_dir);
+                out
             }
             SandboxBackend::LinuxBwrap => {
                 let real_cwd = safe_realpath(cwd).to_string_lossy().into_owned();
                 let real_tmp = tmp_dir.to_string_lossy().into_owned();
-                let args = vec![
+                let mut args = vec![
                     "--ro-bind".into(), "/".into(), "/".into(),
                     "--bind".into(), real_cwd.clone(), real_cwd,
                     "--bind".into(), real_tmp.clone(), real_tmp,
                     "--dev".into(), "/dev".into(),
                     "--proc".into(), "/proc".into(),
-                    "/bin/sh".into(), "-c".into(), command.to_string(),
                 ];
-                run_spawned(
+                if let Ok(h) = env::var("HOME") {
+                    let real_home = safe_realpath(Path::new(&h));
+                    for sens_dir in [".ssh", ".aws", ".gnupg", ".kube", ".config/ferox"] {
+                        let p = real_home.join(sens_dir);
+                        if p.is_dir() {
+                            args.push("--tmpfs".into());
+                            args.push(p.to_string_lossy().into_owned());
+                        }
+                    }
+                    for sens_file in [".netrc", ".git-credentials"] {
+                        let p = real_home.join(sens_file);
+                        if p.is_file() {
+                            args.push("--ro-bind".into());
+                            args.push("/dev/null".into());
+                            args.push(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                args.extend(["/bin/sh".into(), "-c".into(), command.to_string()]);
+                let out = run_spawned(
                     "bwrap",
                     &args,
                     cwd,
@@ -427,7 +542,9 @@ impl ShellRunnerPort for OsShellRunner {
                     max_bytes,
                     on_output,
                 )
-                .await
+                .await;
+                let _ = fs::remove_dir_all(&tmp_dir);
+                out
             }
             SandboxBackend::PolicyOnly => {
                 let (shell_bin, args) = default_shell(command);

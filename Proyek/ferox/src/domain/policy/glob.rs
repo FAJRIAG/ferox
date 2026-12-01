@@ -3,7 +3,11 @@
 use regex::Regex;
 
 pub fn glob_to_regex(glob: &str) -> Result<Regex, regex::Error> {
-    let clean = glob.strip_prefix("./").unwrap_or(glob);
+    let normalized = glob.replace('\\', "/");
+    let mut clean = normalized.as_str();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
     let segs: Vec<&str> = clean.split('/').collect();
     let mut re = String::from("^");
     for (i, seg) in segs.iter().enumerate() {

@@ -236,6 +236,13 @@ impl SkillRegistryPort for SkillsShRegistry {
         let suffix: u32 = rand::thread_rng().gen();
         let tmp_dir = env::temp_dir().join(format!("ferox-skill-install-{suffix:x}"));
         let _ = fs::remove_dir_all(&tmp_dir);
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _tmp_guard = TempCleanup(tmp_dir.clone());
 
         let clone_out = tokio::time::timeout(
             Duration::from_secs(45),
@@ -243,13 +250,13 @@ impl SkillRegistryPort for SkillsShRegistry {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .args(["clone", "--depth", "1", "--quiet", &clone_url])
                 .arg(&tmp_dir)
+                .kill_on_drop(true)
                 .output(),
         )
         .await
         .map_err(|_| anyhow!("git clone timeout (>45s) untuk {clone_url}"))??;
 
         if !clone_out.status.success() {
-            let _ = fs::remove_dir_all(&tmp_dir);
             let err = String::from_utf8_lossy(&clone_out.stderr);
             return Err(anyhow!(
                 "gagal mengambil repo {clone_url}: {}",
@@ -267,10 +274,20 @@ impl SkillRegistryPort for SkillsShRegistry {
         {
             if entry.file_type().is_file() && entry.file_name() == "SKILL.md" {
                 if let Some(dir) = entry.path().parent() {
-                    let folder_name = dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let folder_name = if dir == tmp_dir {
+                        clone_url
+                            .trim_end_matches('/')
+                            .trim_end_matches(".git")
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("skill")
+                            .to_string()
+                    } else {
+                        dir.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    };
                     let raw = fs::read_to_string(entry.path()).unwrap_or_default();
                     let (meta, _) = parse_frontmatter(&raw);
                     let meta_name = meta

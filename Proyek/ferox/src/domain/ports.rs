@@ -288,9 +288,22 @@ pub struct BackgroundSubagentRequest {
     pub sandbox: bool,
 }
 
-/// Port opsional untuk menjalankan subagent secara asinkron di background (mis. TUI).
+#[derive(Debug, Clone)]
+pub struct BackgroundSubagentInfo {
+    pub id: usize,
+    pub role: String,
+    pub task: String,
+}
+
+/// Port opsional untuk menjalankan & mengendalikan subagent secara asinkron di background (mis. TUI).
 pub trait BackgroundSubagentSpawner: Send + Sync {
     fn spawn(&self, req: BackgroundSubagentRequest) -> Result<usize, String>;
+    fn list_running(&self) -> Vec<BackgroundSubagentInfo> {
+        Vec::new()
+    }
+    fn stop(&self, _id: Option<usize>) -> Result<Vec<usize>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]

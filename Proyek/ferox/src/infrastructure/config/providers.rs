@@ -84,21 +84,24 @@ pub fn resolve_provider(
     api_key_override: Option<&str>,
     base_url_override: Option<&str>,
 ) -> Result<ResolvedProvider> {
-    if name == "custom" {
-        let base_url = base_url_override
-            .map(|s| s.trim())
+    let clean_opt = |opt: Option<&str>| {
+        opt.map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Provider \"custom\" membutuhkan --base-url atau konfigurasi baseUrl"))?
-            .to_string();
-        let api_key = api_key_override
             .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| env::var("OPENAI_API_KEY").ok().filter(|v| !v.is_empty()));
-        let model = model_override
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("gpt-4o-mini")
-            .to_string();
+    };
+    let clean_key = api_key_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let clean_url = clean_opt(base_url_override);
+    let clean_model = clean_opt(model_override);
+
+    if name == "custom" {
+        let base_url = clean_url
+            .ok_or_else(|| anyhow!("Provider \"custom\" membutuhkan --base-url atau konfigurasi baseUrl"))?;
+        let api_key = clean_key
+            .or_else(|| env::var("FEROX_API_KEY").ok().filter(|v| !v.trim().is_empty()));
+        let model = clean_model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         return Ok(ResolvedProvider {
             name: "custom".to_string(),
             base_url,
@@ -117,8 +120,8 @@ pub fn resolve_provider(
             )
         })?;
 
-    let api_key = if let Some(k) = api_key_override {
-        Some(k.to_string())
+    let api_key = if clean_key.is_some() {
+        clean_key
     } else if let Some(env_name) = preset.env_key {
         env::var(env_name).ok().filter(|v| !v.is_empty())
     } else {
@@ -135,8 +138,8 @@ pub fn resolve_provider(
 
     Ok(ResolvedProvider {
         name: name.to_string(),
-        base_url: base_url_override.unwrap_or(preset.base_url).to_string(),
+        base_url: clean_url.unwrap_or_else(|| preset.base_url.to_string()),
         api_key,
-        model: model_override.unwrap_or(preset.default_model).to_string(),
+        model: clean_model.unwrap_or_else(|| preset.default_model.to_string()),
     })
 }

@@ -202,14 +202,14 @@ ferox --reset
 | `Ctrl+V` / `Alt+V` | Tempel teks langsung dari clipboard OS (`pbpaste`/`wl-paste`/`xclip`/PowerShell) |
 | `Drag / Double-Klik Mouse` | Blok atau pilih kata di riwayat chat lalu **salin otomatis** ke clipboard OS |
 | `Alt+M` | Toggle cepat antara scroll/drag TUI vs mode seleksi teks terminal native (`[SELECT]`) |
-| `Ctrl+O` | Buka **Overlay Pantauan Subagent Live** (tab subagent + log langkah real-time yang bisa di-scroll) |
+| `Ctrl+O` | Buka **Overlay Pantauan Subagent Live** (tab subagent + scroll log + tekan `X` untuk menghentikan background subagent) |
 | `Enter` | Kirim prompt — **tetap bisa mengirim prompt saat agen/subagent berjalan** (masuk antrean & langsung disisipkan di giliran berikutnya) |
 | `Alt+X` | Kosongkan antrean prompt susulan |
 | `↑` / `↓` | Navigasi riwayat prompt persisten (`~/.config/ferox/history.txt`) atau item di dalam popup/picker |
 | `Shift+Tab` | Toggle mode `AUTO` (eksekusi langsung) ↔ `CONFIRM` (minta konfirmasi sebelum edit/bash) |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll riwayat percakapan atau daftar panjang pada modal picker |
 | `Home` / `End` | Lompat ke item paling awal / akhir di dalam modal picker |
-| `Esc` | **Hentikan turn & subprocess yang sedang berjalan seketika** (memutus stream + membersihkan process group + rollback state parsial), atau tutup popup/picker |
+| `Esc` | **Hentikan turn, subprocess, atau background subagent yang sedang berjalan** (memutus stream + membersihkan process group + rollback state parsial), atau tutup popup/picker |
 | `Ctrl+C` / `Ctrl+D` | Keluar dari `ferox` dengan ringkasan sesi tersimpan |
 
 ---
@@ -236,7 +236,7 @@ ferox --reset
 | **Umum** | `/cd [path]` | Lihat direktori workspace aktif atau pindah ke folder proyek lain tanpa restart |
 | **Umum** | `/copy` | Salin jawaban asisten terakhir langsung ke clipboard OS |
 | **Umum** | `/mouse` | Toggle mode seleksi teks terminal native vs scroll & drag TUI (`Alt+M`) |
-| **Umum** | `/subagents` | Buka modal pantauan live & log aktivitas semua subagent aktif/background (`Ctrl+O`) |
+| **Umum** | `/subagents [stop]` | Buka modal pantauan live (`Ctrl+O`) atau hentikan background subagent (`/subagents stop`) |
 | **Umum** | `/config` | Tampilkan konfigurasi aktif, lokasi file, preferensi, dan aturan izin (`allow`/`deny`) |
 | **Umum** | `/clear` | Mulai sesi percakapan baru & muat ulang system prompt (membaca ulang `AGENTS.md` & skill terbaru) |
 | **Umum** | `/update [check]` | Cek ketersediaan versi baru atau langsung perbarui binary `ferox` otomatis |

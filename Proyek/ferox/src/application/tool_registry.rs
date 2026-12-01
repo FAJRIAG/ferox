@@ -167,17 +167,26 @@ pub fn builtin_tool_defs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "subagent",
-                "description": "Spawn an isolated subagent with its own fresh context window to explore, implement, test, or review a focused subtask, returning a concise report. Emit multiple `explorer` or `reviewer` subagent calls in a single turn to execute them concurrently in parallel.",
+                "description": "Spawn or control isolated subagents. Default action='run' launches an isolated subagent (`explorer`, `reviewer`, `worker`) with its own context window (pass multiple explorer/reviewer calls in parallel, or `background: true` to run async). Use action='status' to list active background subagents or action='stop' to cancel them immediately.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["run", "status", "stop"],
+                            "description": "Optional operation: 'run' (default — requires role + task), 'status' (list active background subagents), or 'stop' (stop running background subagent(s))."
+                        },
+                        "id": {
+                            "type": "integer",
+                            "description": "Optional numeric background subagent ID when action='stop' (omit to stop all running background subagents)."
+                        },
                         "role": {
                             "type": "string",
-                            "description": "Subagent mode: 'explorer' (fast read-only codebase/web research, parallel-safe), 'reviewer' (read-only code/security review, parallel-safe), or 'worker' (full read/write/edit/bash implementation & testing)"
+                            "description": "Subagent mode for action='run': 'explorer' (fast read-only codebase/web research, parallel-safe), 'reviewer' (read-only code/security review, parallel-safe), or 'worker' (full read/write/edit/bash implementation & testing)"
                         },
                         "task": {
                             "type": "string",
-                            "description": "Clear, self-contained assignment, target files/paths, and expected deliverable"
+                            "description": "Clear, self-contained assignment, target files/paths, and expected deliverable (required for action='run')"
                         },
                         "skill": {
                             "type": "string",
@@ -188,7 +197,7 @@ pub fn builtin_tool_defs() -> Vec<Value> {
                             "description": "Optional: set true to launch this subagent asynchronously in the background so the user can monitor its live logs (Ctrl+O) and keep sending prompts immediately while it runs"
                         }
                     },
-                    "required": ["role", "task"]
+                    "required": []
                 }
             }
         }),
@@ -327,7 +336,7 @@ pub async fn execute_tool(
                 return Ok("ERROR: command must be a non-empty string".to_string());
             }
             match evaluate_bash_permission(cmd, permissions) {
-                PermissionDecision::Deny(reason) => return Ok(reason),
+                PermissionDecision::Deny(reason) => return Ok(format!("ERROR: {reason}")),
                 PermissionDecision::Ask => {
                     if !confirm(format!("Run risky command?\n  $ {cmd}")).await {
                         return Ok("CANCELLED by user".to_string());
@@ -354,7 +363,7 @@ pub async fn execute_tool(
                     return Ok(mcp.call_tool(name, args).await);
                 }
             }
-            Ok(format!("unknown tool: {name}"))
+            Ok(format!("ERROR: unknown tool: {name}"))
         }
     }
 }

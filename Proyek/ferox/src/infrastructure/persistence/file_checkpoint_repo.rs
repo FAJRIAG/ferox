@@ -85,6 +85,27 @@ impl FileCheckpointStore {
     }
 }
 
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        p.to_path_buf()
+    } else {
+        out
+    }
+}
+
 impl CheckpointPort for FileCheckpointStore {
     fn reset(&mut self, session_id: &str) {
         self.session_id = validate_session_id(session_id).unwrap_or_else(|_| "default".to_string());
@@ -114,7 +135,8 @@ impl CheckpointPort for FileCheckpointStore {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        let key = abs_path.to_string_lossy().into_owned();
+        let norm = fs::canonicalize(abs_path).unwrap_or_else(|_| normalize_lexical_path(abs_path));
+        let key = norm.to_string_lossy().into_owned();
         if draft.files.contains_key(&key) {
             return;
         }
@@ -212,9 +234,12 @@ impl CheckpointPort for FileCheckpointStore {
         for cp in to_undo.iter().rev() {
             for (file_path, snap) in &cp.files {
                 if snap.skipped {
+                    restored.remove(file_path);
+                    deleted.remove(file_path);
                     skipped.insert(file_path.clone());
                     continue;
                 }
+                skipped.remove(file_path);
                 let p = Path::new(file_path);
                 if snap.existed {
                     if let Some(parent) = p.parent() {

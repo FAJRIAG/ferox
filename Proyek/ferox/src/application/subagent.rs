@@ -6,7 +6,7 @@
 //!   - Pencegahan rekursi (subagent tidak memiliki tool `subagent`)
 //!   - Akumulasi pemakaian token (`UsageRecord`) kembali ke sesi induk
 
-use crate::application::build_system_prompt::build_system_with_active;
+use crate::application::build_system_prompt::build_system_with_options;
 use crate::application::compact_history::compact_messages;
 use crate::application::tool_registry::{
     execute_read_only_tool, execute_tool, is_read_only_tool, subagent_tool_defs, ToolAdapters,
@@ -71,10 +71,21 @@ impl SubagentRole {
 }
 
 pub fn is_parallel_subagent_args(args: &Value) -> bool {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(action.as_deref(), Some("status" | "stop")) {
+        return true;
+    }
     if args.get("background").and_then(|v| v.as_bool()) == Some(true) {
         return true;
     }
-    let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker");
+    let role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("worker");
     SubagentRole::parse(role).is_read_only()
 }
 
@@ -238,7 +249,12 @@ fn init_subagent(
     if task.is_empty() {
         return Err("ERROR: subagent `task` must be a non-empty string".to_string());
     }
-    let role = SubagentRole::parse(args.get("role").and_then(|v| v.as_str()).unwrap_or(default_role));
+    let raw_role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_role);
+    let role = SubagentRole::parse(raw_role);
     let skill_opt = args.get("skill").and_then(|v| v.as_str());
 
     let mut active = Vec::new();
@@ -254,7 +270,7 @@ fn init_subagent(
         }
     }
 
-    let base = build_system_with_active(cwd, project_context, skills_repo, &active);
+    let base = build_system_with_options(cwd, project_context, skills_repo, &active, false);
     let sys = format!("{}\n\nSubagent role:\n{}", base, role.role_directive());
     Ok((role, vec![ChatMessage::system(sys), ChatMessage::user(task)]))
 }
