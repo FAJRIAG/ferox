@@ -377,7 +377,7 @@ async fn run_spawned(
                 total_bytes += bytes.len();
                 if total_bytes > max_bytes {
                     trigger_kill(
-                        format!("output exceeded {}KB", max_bytes / 1024),
+                        format!("output exceeded {}KB", max_bytes.div_ceil(1024)),
                         &mut killed_reason,
                         &mut child,
                         &mut drain_deadline,

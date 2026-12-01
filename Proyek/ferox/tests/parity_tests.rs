@@ -2029,11 +2029,11 @@ async fn audit_infrastructure_and_cli_regressions() {
                 "trap '' TERM; while true; do echo 1234567890; done",
                 &tmp,
                 4_000,
-                512,
+                2048,
                 None,
             )
             .await;
-        assert!(out.contains("truncated") || out.contains("1234567890"), "out={out}");
+        assert!(out.contains("output exceeded 2KB"), "out={out}");
         assert!(t0.elapsed() < Duration::from_secs(3), "max_bytes hung: {:?}", t0.elapsed());
     }
 

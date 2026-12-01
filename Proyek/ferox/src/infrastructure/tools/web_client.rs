@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::env;
 use std::time::Duration;
 
-const USER_AGENT: &str = "ferox/0.2.7";
+const USER_AGENT: &str = concat!("ferox/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECTS: usize = 5;
 const MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
 
