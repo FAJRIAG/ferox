@@ -216,21 +216,30 @@ impl LlmPort for OpenAiClient {
         let res = {
             let mut attempt = 0usize;
             loop {
-                match self
-                    .build_request(reqwest::Method::POST, "/chat/completions")
-                    .json(&body)
-                    .send()
-                    .await
+                // Time-to-first-byte dibatasi: connect_timeout hanya mencakup TCP connect,
+                // tanpa ini header + stall body bikin turn menggantung selamanya.
+                match tokio::time::timeout(
+                    Duration::from_secs(120),
+                    self.build_request(reqwest::Method::POST, "/chat/completions")
+                        .json(&body)
+                        .send(),
+                )
+                .await
                 {
-                    Ok(resp) if resp.status().is_success() => break resp,
-                    Ok(resp) => {
+                    Ok(Ok(resp)) if resp.status().is_success() => break resp,
+                    Ok(Ok(resp)) => {
                         let status = resp.status().as_u16();
                         let retry_after = resp
                             .headers()
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.trim().parse::<u64>().ok());
-                        let text = resp.text().await.unwrap_or_default();
+                        // Body error-path juga dibatasi — proxy yang stall body
+                        // tidak boleh menggantung loop retry.
+                        let text = match tokio::time::timeout(Duration::from_secs(30), resp.text()).await {
+                            Ok(text) => text.unwrap_or_default(),
+                            Err(_) => String::new(),
+                        };
                         if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
                             let wait = retry_delay(attempt, retry_after);
                             attempt += 1;
@@ -246,7 +255,7 @@ impl LlmPort for OpenAiClient {
                         let clip: String = text.chars().take(500).collect();
                         return Err(anyhow!("LLM API {status}: {clip}"));
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         if attempt < MAX_HTTP_RETRIES && (err.is_connect() || err.is_timeout() || err.is_request()) {
                             let wait = retry_delay(attempt, None);
                             attempt += 1;
@@ -260,6 +269,21 @@ impl LlmPort for OpenAiClient {
                             continue;
                         }
                         return Err(err.into());
+                    }
+                    Err(_) => {
+                        if attempt < MAX_HTTP_RETRIES {
+                            let wait = retry_delay(attempt, None);
+                            attempt += 1;
+                            if let Some(cb) = on_event.as_mut() {
+                                cb(TurnEvent::Status(format!(
+                                    "Tidak ada respons server (>120s) — mencoba ulang ({attempt}/{MAX_HTTP_RETRIES}) dalam {:.1}s…",
+                                    wait.as_secs_f64()
+                                )));
+                            }
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        return Err(anyhow!("LLM API time-to-first-byte timeout (>120s)"));
                     }
                 }
             }
@@ -486,17 +510,21 @@ impl LlmPort for OpenAiClient {
     }
 
     async fn fetch_models(&self, filter: Option<&str>) -> Result<Vec<String>> {
-        let res = self
-            .build_request(reqwest::Method::GET, "/models")
-            .send()
-            .await?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.build_request(reqwest::Method::GET, "/models").send(),
+        )
+        .await
+        .map_err(|_| anyhow!("GET /models timeout (>30s)"))??;
         if !res.status().is_success() {
             return Err(anyhow!(
                 "GET /models {}: (provider mungkin tidak mendukung listing model)",
                 res.status().as_u16()
             ));
         }
-        let data: Value = res.json().await?;
+        let data: Value = tokio::time::timeout(Duration::from_secs(30), res.json())
+            .await
+            .map_err(|_| anyhow!("GET /models response timeout (>30s)"))??;
         let items = if let Some(arr) = data.as_array() {
             arr
         } else if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
