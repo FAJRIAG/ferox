@@ -189,6 +189,7 @@ async fn fs_tools_and_checkpoint_undo() {
         .write_file(
             &json!({"path": "a/b/demo.js", "content": "const x = \"100\";\n"}),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut always_yes,
             None,
         )
@@ -203,6 +204,7 @@ async fn fs_tools_and_checkpoint_undo() {
         .write_file(
             &json!({"path": outside.join("evil.txt").to_string_lossy(), "content": "pwn"}),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut always_no,
             None,
         )
@@ -214,6 +216,7 @@ async fn fs_tools_and_checkpoint_undo() {
         .write_file(
             &json!({"path": outside.join("ok.txt").to_string_lossy(), "content": "fine"}),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut always_yes,
             None,
         )
@@ -222,11 +225,75 @@ async fn fs_tools_and_checkpoint_undo() {
     assert!(allowed.starts_with("wrote"), "allowed={allowed}");
     let _ = fs::remove_dir_all(&outside);
 
+    // Regresi: AutoAcceptEdits melewati dialog edit/timpa dalam cwd, TAPI
+    // rail luar-cwd tetap menanya; hanya FullAccess yang melewati semuanya.
+    let auto_edit = ferox::domain::policy::security::PermissionMode::AutoAcceptEdits;
+    let full = ferox::domain::policy::security::PermissionMode::FullAccess;
+    let supervised = ferox::domain::policy::security::PermissionMode::Supervised;
+    let ed_auto = fs_tools
+        .edit_file(
+            &json!({"path": "a/b/demo.js", "old_string": "\"100\"", "new_string": "\"200\""}),
+            &tmp,
+            auto_edit,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ed_auto.contains("edited"), "auto-edit harus tanpa dialog: {ed_auto}");
+    let ed_sup = fs_tools
+        .edit_file(
+            &json!({"path": "a/b/demo.js", "old_string": "\"200\"", "new_string": "\"300\""}),
+            &tmp,
+            supervised,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ed_sup.contains("CANCELLED"), "supervised tetap menanya: {ed_sup}");
+    let outside_auto = fs_tools
+        .write_file(
+            &json!({"path": outside.join("still-ask.txt").to_string_lossy(), "content": "x"}),
+            &tmp,
+            auto_edit,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outside_auto.contains("CANCELLED"), "rail luar-cwd bertahan di auto-edit: {outside_auto}");
+    let outside_full = fs_tools
+        .write_file(
+            &json!({"path": outside.join("full-ok.txt").to_string_lossy(), "content": "x"}),
+            &tmp,
+            full,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outside_full.starts_with("wrote"), "full access tanpa prompt: {outside_full}");
+    let _ = fs::remove_dir_all(&outside);
+    // Pulihkan konten asli agar alur checkpoint/undo berikutnya tetap konsisten.
+    let restore = fs_tools
+        .edit_file(
+            &json!({"path": "a/b/demo.js", "old_string": "\"200\"", "new_string": "\"100\""}),
+            &tmp,
+            auto_edit,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(restore.contains("edited"), "restore={restore}");
+
     // edit_file preserves $&, $$, $1, $' literally & rejects empty old_string
     let bad = fs_tools
         .edit_file(
             &json!({"path": "a/b/demo.js", "old_string": "", "new_string": "x"}),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut always_yes,
             None,
         )
@@ -244,6 +311,7 @@ async fn fs_tools_and_checkpoint_undo() {
         .edit_file(
             &json!({"path": "a/b/demo.js", "old_string": "\"100\"", "new_string": "\"$$100 $& $1 $'\""}),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut always_yes,
             Some(&mut capture),
         )
@@ -468,8 +536,8 @@ impl FsToolsPort for StubFs {
     fn read_file(&self, args: &Value, _cwd: &Path) -> Result<String> {
         Ok(format!("isi({})", args["path"].as_str().unwrap_or("")))
     }
-    async fn write_file(&self, _: &Value, _: &Path, _: ferox::domain::ports::ConfirmFn<'_>, _: Option<ferox::domain::ports::BeforeWriteFn<'_>>) -> Result<String> { Ok("ok".into()) }
-    async fn edit_file(&self, _: &Value, _: &Path, _: ferox::domain::ports::ConfirmFn<'_>, _: Option<ferox::domain::ports::BeforeWriteFn<'_>>) -> Result<String> { Ok("ok".into()) }
+    async fn write_file(&self, _: &Value, _: &Path, _: ferox::domain::policy::security::PermissionMode, _: ferox::domain::ports::ConfirmFn<'_>, _: Option<ferox::domain::ports::BeforeWriteFn<'_>>) -> Result<String> { Ok("ok".into()) }
+    async fn edit_file(&self, _: &Value, _: &Path, _: ferox::domain::policy::security::PermissionMode, _: ferox::domain::ports::ConfirmFn<'_>, _: Option<ferox::domain::ports::BeforeWriteFn<'_>>) -> Result<String> { Ok("ok".into()) }
     fn list_dir(&self, _: &Value, _: &Path) -> Result<String> { Ok("ok".into()) }
     fn glob(&self, _: &Value, _: &Path) -> Result<String> { Ok("ok".into()) }
     fn grep(&self, _: &Value, _: &Path) -> Result<String> { Ok("ok".into()) }
@@ -650,6 +718,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
                 "new_string": "  let x = 10;\n  let y = 20;"
             }),
             &tmp,
+            ferox::domain::policy::security::PermissionMode::Supervised,
             &mut yes_confirm,
             None,
         )
@@ -1911,6 +1980,37 @@ async fn audit_domain_and_application_regressions() {
     assert!(is_risky_command("find / -delete"));
     assert!(!is_risky_command("cargo build --release"));
     assert!(check_sandbox_policy("/usr/bin/sudo ls").is_some());
+
+    // Regresi: matrix PermissionMode — deny SELALU menang, Ask dilonggaran hanya di FullAccess.
+    use ferox::domain::policy::security::{evaluate_bash_permission_with_mode, PermissionMode};
+    let no_rules = PermissionRules::default();
+    assert_eq!(
+        evaluate_bash_permission_with_mode("sudo id", &no_rules, PermissionMode::Supervised),
+        PermissionDecision::Ask
+    );
+    assert_eq!(
+        evaluate_bash_permission_with_mode("sudo id", &no_rules, PermissionMode::FullAccess),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        evaluate_bash_permission_with_mode("sudo id", &no_rules, PermissionMode::AutoAcceptEdits),
+        PermissionDecision::Ask
+    );
+    let deny_sudo = PermissionRules {
+        allow: vec![],
+        deny: vec!["sudo*".into()],
+    };
+    assert!(matches!(
+        evaluate_bash_permission_with_mode("sudo id", &deny_sudo, PermissionMode::FullAccess),
+        PermissionDecision::Deny(_)
+    ));
+    assert_eq!(PermissionMode::parse("confirm"), Some(PermissionMode::Supervised));
+    assert_eq!(PermissionMode::parse("auto"), Some(PermissionMode::FullAccess));
+    assert_eq!(PermissionMode::parse("auto-edit"), Some(PermissionMode::AutoAcceptEdits));
+    assert_eq!(PermissionMode::parse("ngaco"), None);
+    assert_eq!(PermissionMode::FullAccess.as_str(), "auto");
+    assert_eq!(PermissionMode::Supervised.as_str(), "confirm");
+    assert_eq!(PermissionMode::AutoAcceptEdits.as_str(), "auto-edit");
     assert!(check_sandbox_policy("cat ${HOME}/.ssh/id_rsa").is_some());
 
     // 2. Hardened SSRF & IP representations
@@ -2056,7 +2156,7 @@ async fn audit_infrastructure_and_cli_regressions() {
         Box::pin(async { false }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
     };
     let ed1 = fs_tools
-        .edit_file(&json!({"path": "lf.txt", "old_string": "    b", "new_string": ""}), &tmp, &mut always_yes, None)
+        .edit_file(&json!({"path": "lf.txt", "old_string": "    b", "new_string": ""}), &tmp, ferox::domain::policy::security::PermissionMode::Supervised, &mut always_yes, None)
         .await
         .unwrap();
     assert!(ed1.contains("edited lf.txt"), "ed1={ed1}");
@@ -2065,7 +2165,7 @@ async fn audit_infrastructure_and_cli_regressions() {
     let crlf_file = tmp.join("crlf.txt");
     fs::write(&crlf_file, "a\r\n  b\r\nc\r\n").unwrap();
     let ed2 = fs_tools
-        .edit_file(&json!({"path": "crlf.txt", "old_string": "    b", "new_string": ""}), &tmp, &mut always_yes, None)
+        .edit_file(&json!({"path": "crlf.txt", "old_string": "    b", "new_string": ""}), &tmp, ferox::domain::policy::security::PermissionMode::Supervised, &mut always_yes, None)
         .await
         .unwrap();
     assert!(ed2.contains("edited crlf.txt"), "ed2={ed2}");
@@ -2075,7 +2175,7 @@ async fn audit_infrastructure_and_cli_regressions() {
     let bin_file = tmp.join("blob.bin");
     fs::write(&bin_file, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
     let bin_out = fs_tools
-        .write_file(&json!({"path": "blob.bin", "content": "text"}), &tmp, &mut always_no, None)
+        .write_file(&json!({"path": "blob.bin", "content": "text"}), &tmp, ferox::domain::policy::security::PermissionMode::Supervised, &mut always_no, None)
         .await
         .unwrap();
     assert!(bin_out.contains("CANCELLED"), "bin_out={bin_out}");

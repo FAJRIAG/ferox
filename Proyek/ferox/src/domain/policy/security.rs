@@ -24,6 +24,68 @@ pub enum PermissionDecision {
     Deny(String),
 }
 
+/// Mode izin sesi (ala T3 Code):
+/// - `Supervised`  : semua aksi berisiko dikonfirmasi ke user.
+/// - `AutoAcceptEdits`: tulis/edit file otomatis disetujui; bash risky tetap ditanya.
+/// - `FullAccess`  : tanpa prompt — aturan `deny` eksplisit & sandbox policy tetap berlaku.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    FullAccess,
+}
+
+impl PermissionMode {
+    /// Parse dari preferensi tersimpan / argumen `/mode`.
+    /// `"confirm"` & `"auto"` dipertahankan demi kompatibilitas nilai lama.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "supervised" | "confirm" | "ask" => Some(Self::Supervised),
+            "auto-edit" | "auto_edit" | "autoedit" | "edit" => Some(Self::AutoAcceptEdits),
+            "auto" | "full" | "full-access" | "fullaccess" | "yolo" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+
+    /// Nilai yang disimpan ke `prefs.mode` (kompatibel dengan TUI lama).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Supervised => "confirm",
+            Self::AutoAcceptEdits => "auto-edit",
+            Self::FullAccess => "auto",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Supervised => "Supervised — semua aksi berisiko dikonfirmasi",
+            Self::AutoAcceptEdits => "Auto-accept edits — edit file otomatis, bash risky ditanya",
+            Self::FullAccess => "Full access — tanpa prompt (deny & sandbox tetap berlaku)",
+        }
+    }
+
+    pub fn allows_auto_edit(&self) -> bool {
+        !matches!(self, Self::Supervised)
+    }
+
+    pub fn auto_approves_bash(&self) -> bool {
+        matches!(self, Self::FullAccess)
+    }
+}
+
+/// `evaluate_bash_permission` + pelonggaran sesuai mode izin sesi.
+/// Aturan `deny` eksplisit tetap SELALU menang di semua mode.
+pub fn evaluate_bash_permission_with_mode(
+    command: &str,
+    rules: &PermissionRules,
+    mode: PermissionMode,
+) -> PermissionDecision {
+    match evaluate_bash_permission(command, rules) {
+        PermissionDecision::Ask if mode.auto_approves_bash() => PermissionDecision::Allow,
+        other => other,
+    }
+}
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn collapse_inline_ws(s: &str) -> String {

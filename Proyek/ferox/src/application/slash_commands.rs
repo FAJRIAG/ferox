@@ -3,6 +3,7 @@
 use crate::application::agent_session::AgentSession;
 use crate::domain::conversation::session::{format_sessions, SessionSummary};
 use crate::domain::conversation::usage::format_token_count;
+use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{CheckpointSummary, RemoteSkillEntry};
 use crate::domain::skill::SkillInfo;
 
@@ -93,6 +94,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/sandbox",
         args: "[on|off]",
         description: "Status / toggle sandbox OS untuk run_bash",
+        category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/mode",
+        args: "[supervised|auto-edit|auto]",
+        description: "Mode izin: supervised / auto-edit / full access",
         category: "Tools",
         takes_arg: true,
     },
@@ -247,6 +255,7 @@ pub fn format_help(surface: Surface) -> String {
         "/subagents [stop] pantau log live subagent (`Ctrl+O`) atau hentikan background",
         "/mcp [reload]     status server MCP & daftar tool eksternal",
         "/sandbox [on|off] status/toggle sandbox run_bash",
+        "/mode [m]         mode izin: supervised / auto-edit / auto (full access)",
         "/sessions         daftar sesi tersimpan",
         "/resume [no|id]   lanjutkan sesi sebelumnya",
         "/checkpoints      daftar checkpoint file yang bisa di-undo",
@@ -772,6 +781,35 @@ pub async fn dispatch_slash_command(
         }
         return SlashAction::SandboxChanged {
             output: session.ports.shell.format_sandbox_status(session.sandbox),
+        };
+    }
+
+    if text == "/mode" || text.starts_with("/mode ") {
+        let arg = text["/mode".len()..].trim();
+        if arg.is_empty() {
+            return SlashAction::Message {
+                output: format!(
+                    "mode izin saat ini: {}\n{}",
+                    session.permission_mode.as_str(),
+                    session.permission_mode.label()
+                ),
+                tone: Tone::Info,
+            };
+        }
+        return match PermissionMode::parse(arg) {
+            Some(m) => {
+                session.set_mode(m);
+                SlashAction::Message {
+                    output: format!("✓ mode izin → {} — {}", m.as_str(), m.label()),
+                    tone: Tone::Success,
+                }
+            }
+            None => SlashAction::Message {
+                output: format!(
+                    "mode tidak dikenal \"{arg}\" — gunakan: /mode supervised | /mode auto-edit | /mode auto"
+                ),
+                tone: Tone::Warn,
+            },
         };
     }
 

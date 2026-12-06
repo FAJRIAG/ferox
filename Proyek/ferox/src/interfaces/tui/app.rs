@@ -22,7 +22,7 @@ use crate::domain::conversation::message::{
     is_tool_error_output, messages_to_blocks, rollback_turn_to, ChatMessage, RenderBlock,
 };
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
-use crate::domain::policy::security::PermissionRules;
+use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::ports::{
     BackgroundSubagentInfo, BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort,
     SharedCheckpoints, TurnEvent,
@@ -125,6 +125,11 @@ enum BgMessage {
 struct RunningBgEntry {
     info: BackgroundSubagentInfo,
     cancel: Option<oneshot::Sender<()>>,
+}
+
+/// Mode TUI mengikuti mode izin sesi (sumber kebenaran: sesi — diubah via `/mode` / Shift+Tab).
+fn mode_from_session(sess: &AgentSession) -> String {
+    sess.permission_mode.as_str().to_string()
 }
 
 struct TuiBgSubagentSpawner {
@@ -306,6 +311,7 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                 }));
             };
             let role_run = role.clone();
+            let mode_run = req.mode;
             let run_fut = async {
                 if matches!(role_run.as_str(), "explorer" | "reviewer") {
                     run_readonly_subagent(
@@ -314,6 +320,7 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                         client.as_ref(),
                         ports.project_context.as_ref(),
                         &adapters,
+                        mode_run,
                         Some(&sub_cb),
                     )
                     .await
@@ -351,6 +358,7 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                         &req.cwd,
                         req.sandbox,
                         &permissions,
+                        req.mode,
                         client.as_ref(),
                         ports.project_context.as_ref(),
                         &adapters,
@@ -477,12 +485,9 @@ pub async fn run_tui(
         }
     }
 
-    let saved_prefs = session.ports.config.load_preferences();
-    let mut mode: &'static str = if saved_prefs.mode.as_deref() == Some("confirm") {
-        "confirm"
-    } else {
-        "auto"
-    };
+    // Mode TUI mengikuti mode izin sesi (sumber kebenaran: session.permission_mode,
+    // diubah via /mode atau Shift+Tab; "confirm"/"auto" = nilai legacy yang dipertahankan).
+    let mut mode: String = session.permission_mode.as_str().to_string();
     let mut prompt_history: Vec<String> = session.ports.config.load_history();
     let mut history_pos: Option<usize> = None;
     let mut history_draft = String::new();
@@ -606,7 +611,7 @@ pub async fn run_tui(
                 host: &host,
                 cwd: &cwd_str,
                 model: &model_now,
-                mode,
+                mode: &mode,
                 sandbox: current_sandbox,
                 footer_usage: &footer_usage,
                 meta: &meta,
@@ -948,8 +953,8 @@ pub async fn run_tui(
                                             q.remove(pos);
                                         }
                                     }
-                                    dispatch_queued_or_launch(
-                                        session,
+                                    mode = mode_from_session(&session);
+                                    dispatch_queued_or_launch(                                        session,
                                         next_prompt,
                                         stream,
                                         &bg_tx,
@@ -962,6 +967,7 @@ pub async fn run_tui(
                                         &mut active_turn_block_base,
                                     );
                                 } else {
+                                    mode = mode_from_session(&session);
                                     session_slot = Some(session);
                                 }
                             }
@@ -978,6 +984,7 @@ pub async fn run_tui(
                                 ..Default::default()
                             };
                             current_sandbox = session.sandbox;
+                            mode = mode_from_session(&session);
                             bg_spawner_impl.update_permissions(session.permissions.clone());
                             let next_cwd = session.cwd.to_string_lossy().into_owned();
                             if next_cwd != cwd_str {
@@ -2015,9 +2022,26 @@ pub async fn run_tui(
                                     at_dismissed = true;
                                 }
                                 KeyCode::BackTab | KeyCode::Tab => {
-                                    mode = if mode == "auto" { "confirm" } else { "auto" };
-                                    if let Some(sess) = session_slot.as_deref() {
-                                        sess.persist_mode(mode);
+                                    // Siklus 3 mode izin; saat idle langsung dipersist ke sesi.
+                                    if let Some(mut sess) = session_slot.take() {
+                                        let next = match sess.permission_mode {
+                                            PermissionMode::Supervised => PermissionMode::AutoAcceptEdits,
+                                            PermissionMode::AutoAcceptEdits => PermissionMode::FullAccess,
+                                            PermissionMode::FullAccess => PermissionMode::Supervised,
+                                        };
+                                        sess.set_mode(next);
+                                        mode = next.as_str().to_string();
+                                        session_slot = Some(sess);
+                                    } else {
+                                        mode = match PermissionMode::parse(&mode) {
+                                            Some(PermissionMode::Supervised) => {
+                                                PermissionMode::AutoAcceptEdits.as_str().to_string()
+                                            }
+                                            Some(PermissionMode::AutoAcceptEdits) => {
+                                                PermissionMode::FullAccess.as_str().to_string()
+                                            }
+                                            _ => PermissionMode::Supervised.as_str().to_string(),
+                                        };
                                     }
                                 }
                             KeyCode::PageUp => {

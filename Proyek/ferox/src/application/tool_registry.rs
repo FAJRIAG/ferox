@@ -1,7 +1,7 @@
 //! Application Service — definisi 10 tool bawaan (`tool_defs`) & dispatcher eksekusi berbasis Ports.
 
 use crate::domain::policy::security::{
-    evaluate_bash_permission, PermissionDecision, PermissionRules,
+    evaluate_bash_permission_with_mode, PermissionDecision, PermissionMode, PermissionRules,
 };
 use crate::domain::ports::{
     BeforeWriteFn, ConfirmFn, FsToolsPort, McpGatewayPort, OutputFn, ShellRunnerPort,
@@ -311,6 +311,7 @@ pub async fn execute_tool(
     sandbox: bool,
     allow_private_web: bool,
     permissions: &PermissionRules,
+    mode: PermissionMode,
     adapters: &ToolAdapters<'_>,
     confirm: ConfirmFn<'_>,
     on_before_write: Option<BeforeWriteFn<'_>>,
@@ -322,12 +323,12 @@ pub async fn execute_tool(
     match name {
         "write_file" => adapters
             .fs
-            .write_file(args, cwd, confirm, on_before_write)
+            .write_file(args, cwd, mode, confirm, on_before_write)
             .await
             .map_err(|e| e.to_string()),
         "edit_file" => adapters
             .fs
-            .edit_file(args, cwd, confirm, on_before_write)
+            .edit_file(args, cwd, mode, confirm, on_before_write)
             .await
             .map_err(|e| e.to_string()),
         "run_bash" => {
@@ -335,7 +336,7 @@ pub async fn execute_tool(
             if cmd.trim().is_empty() {
                 return Ok("ERROR: command must be a non-empty string".to_string());
             }
-            match evaluate_bash_permission(cmd, permissions) {
+            match evaluate_bash_permission_with_mode(cmd, permissions, mode) {
                 PermissionDecision::Deny(reason) => return Ok(format!("ERROR: {reason}")),
                 PermissionDecision::Ask => {
                     if !confirm(format!("Run risky command?\n  $ {cmd}")).await {

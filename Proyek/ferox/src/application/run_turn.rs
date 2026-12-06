@@ -12,6 +12,7 @@ use crate::domain::conversation::message::{
     summarize_tool_args, ChatMessage, ToolCall,
 };
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
+use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{
     BackgroundSubagentRequest, BackgroundSubagentSpawner, ConfirmFn, EventCallback, TurnEvent,
 };
@@ -39,6 +40,7 @@ fn handle_subagent_control_or_bg(
     spawner: Option<&dyn BackgroundSubagentSpawner>,
     cwd: &Path,
     sandbox: bool,
+    mode: PermissionMode,
 ) -> Option<Result<String, String>> {
     let action = args
         .get("action")
@@ -140,6 +142,7 @@ fn handle_subagent_control_or_bg(
         skill,
         cwd: cwd.to_path_buf(),
         sandbox,
+        mode,
     };
     Some(match spawner.spawn(req) {
         Ok(id) => Ok(format!(
@@ -435,6 +438,7 @@ async fn run_turn_inner(
             let adapters_ref = &adapters;
             let cwd = &session.cwd;
             let sandbox = session.sandbox;
+            let mode = session.permission_mode;
             let client_ref = session.client.as_ref();
             let ctx_ref = session.ports.project_context.as_ref();
             let bg_spawner = session.bg_subagent_spawner.as_deref();
@@ -445,7 +449,9 @@ async fn run_turn_inner(
                 async move {
                     let t0 = Instant::now();
                     let (res, sub_usage) = if name == "subagent" {
-                        if let Some(handled) = handle_subagent_control_or_bg(args, bg_spawner, cwd, sandbox) {
+                        if let Some(handled) =
+                            handle_subagent_control_or_bg(args, bg_spawner, cwd, sandbox, mode)
+                        {
                             return (handled, UsageRecord::default(), t0.elapsed().as_millis() as u64);
                         }
                         let role_lbl = args
@@ -481,6 +487,7 @@ async fn run_turn_inner(
                             client_ref,
                             ctx_ref,
                             adapters_ref,
+                            mode,
                             Some(&sub_cb),
                         )
                         .await
@@ -541,6 +548,7 @@ async fn run_turn_inner(
                             session.bg_subagent_spawner.as_deref(),
                             &session.cwd,
                             session.sandbox,
+                            session.permission_mode,
                         )
                     })
                     .flatten()
@@ -608,6 +616,7 @@ async fn run_turn_inner(
                             &session.cwd,
                             session.sandbox,
                             &session.permissions,
+                            session.permission_mode,
                             session.client.as_ref(),
                             session.ports.project_context.as_ref(),
                             &adapters,
@@ -626,6 +635,7 @@ async fn run_turn_inner(
                                 session.sandbox,
                                 false,
                                 &session.permissions,
+                                session.permission_mode,
                                 &adapters,
                                 confirm,
                                 Some(&mut before_write),

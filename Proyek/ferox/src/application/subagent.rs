@@ -15,7 +15,7 @@ use crate::domain::conversation::message::{
     is_tool_error_output, parse_tool_arguments, summarize_tool_args, ChatMessage, ToolCall,
 };
 use crate::domain::conversation::usage::{context_pressure, UsageRecord};
-use crate::domain::policy::security::PermissionRules;
+use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::ports::{
     BeforeWriteFn, ConfirmFn, LlmPort, OutputFn, ProjectContextPort, SkillRepoPort, TurnEvent,
 };
@@ -353,6 +353,7 @@ pub async fn run_readonly_subagent(
     client: &dyn LlmPort,
     project_context: &dyn ProjectContextPort,
     adapters: &ToolAdapters<'_>,
+    _mode: PermissionMode,
     progress: Option<SubagentProgressFn<'_>>,
 ) -> (Result<String, String>, UsageRecord) {
     let mut total_usage = UsageRecord::default();
@@ -504,6 +505,7 @@ pub async fn run_worker_subagent(
     cwd: &Path,
     sandbox: bool,
     permissions: &PermissionRules,
+    mode: PermissionMode,
     client: &dyn LlmPort,
     project_context: &dyn ProjectContextPort,
     adapters: &ToolAdapters<'_>,
@@ -522,7 +524,8 @@ pub async fn run_worker_subagent(
             }
         };
     if role.is_read_only() {
-        return run_readonly_subagent(args, cwd, client, project_context, adapters, progress).await;
+        return run_readonly_subagent(args, cwd, client, project_context, adapters, mode, progress)
+            .await;
     }
 
     emit_sub_progress(progress, 0, "memulai…", Some("▶ worker subagent dimulai"), false, false);
@@ -637,6 +640,7 @@ pub async fn run_worker_subagent(
                 sandbox,
                 false,
                 permissions,
+                mode,
                 adapters,
                 confirm,
                 bw,

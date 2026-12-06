@@ -8,7 +8,7 @@ use crate::application::tool_registry::builtin_tool_defs;
 use crate::domain::conversation::message::{count_user_turns, ChatMessage};
 use crate::domain::conversation::session::{create_session_id, SessionRecord, SessionSummary};
 use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
-use crate::domain::policy::security::PermissionRules;
+use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::ports::{
     BackgroundSubagentSpawner, CheckpointSummary, ConfigStorePort, FsToolsPort,
     LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
@@ -52,6 +52,8 @@ pub struct AgentSession {
     pub mcp: Option<Box<dyn McpGatewayPort>>,
     pub sandbox: bool,
     pub permissions: PermissionRules,
+    /// Mode izin sesi — sumber kebenaran tunggal keputusan konfirmasi tool.
+    pub permission_mode: PermissionMode,
     pub auto_compact_pct: u8,
     pub max_rounds: usize,
     pub active_skills: Vec<String>,
@@ -72,6 +74,11 @@ impl AgentSession {
         let system = build_system(&cwd, ports.project_context.as_ref(), ports.skills.as_ref());
         let permissions = ports.config.load_permissions(&cwd);
         let prefs = ports.config.load_preferences();
+        let permission_mode = prefs
+            .mode
+            .as_deref()
+            .and_then(PermissionMode::parse)
+            .unwrap_or(PermissionMode::FullAccess);
         let auto_compact_pct = prefs.auto_compact_pct.unwrap_or(80).clamp(50, 95);
         let env_rounds = std::env::var("FEROX_MAX_ROUNDS")
             .ok()
@@ -89,6 +96,7 @@ impl AgentSession {
             mcp,
             sandbox,
             permissions,
+            permission_mode,
             auto_compact_pct,
             max_rounds,
             active_skills: Vec::new(),
@@ -119,6 +127,12 @@ impl AgentSession {
         let mut prefs = self.ports.config.load_preferences();
         prefs.mode = Some(mode.to_string());
         self.ports.config.save_preferences(&prefs);
+    }
+
+    /// Ubah mode izin sesi (berlaku untuk ronde tool berikutnya) + persist.
+    pub fn set_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+        self.persist_mode(mode.as_str());
     }
 
     pub fn checkpoint_summaries(&self) -> Vec<CheckpointSummary> {

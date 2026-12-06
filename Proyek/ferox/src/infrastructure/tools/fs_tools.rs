@@ -2,6 +2,7 @@
 
 use crate::domain::policy::diff::diff_text;
 use crate::domain::policy::glob::glob_to_regex;
+use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{BeforeWriteFn, ConfirmFn, FsToolsPort};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -248,6 +249,7 @@ impl FsToolsPort for StdFsTools {
         &self,
         args: &Value,
         cwd: &Path,
+        mode: PermissionMode,
         confirm: ConfirmFn<'_>,
         mut on_before_write: Option<BeforeWriteFn<'_>>,
     ) -> Result<String> {
@@ -260,10 +262,11 @@ impl FsToolsPort for StdFsTools {
         };
         let p = resolve_path(cwd, raw);
         // File BARU di luar direktori kerja = jalur escape sandbox paling murah
-        // (mis. /Library/LaunchAgents/...). Wajib konfirmasi eksplisit; file
-        // existing di luar cwd sudah tercakup oleh confirm overwrite di bawah.
+        // (mis. /Library/LaunchAgents/...). Tetap wajib konfirmasi bahkan di
+        // AutoAcceptEdits; hanya FullAccess (tanpa prompt) yang melewatinya.
         if fs::symlink_metadata(&p).is_err()
             && !is_within_cwd(cwd, &p)
+            && !matches!(mode, PermissionMode::FullAccess)
             && !confirm(format!("Create new file OUTSIDE the working directory: {raw}?")).await
         {
             return Ok("CANCELLED by user (outside-cwd write)".to_string());
@@ -273,17 +276,21 @@ impl FsToolsPort for StdFsTools {
                 if existing == content {
                     return Ok(format!("unchanged {raw} (content identical)"));
                 }
-                let diff = diff_text(&existing, content, 40).unwrap_or_else(|| {
-                    format!(
-                        "({} → {} lines, too large for diff preview)",
-                        existing.lines().count(),
-                        content.lines().count()
-                    )
-                });
-                if !confirm(format!("Overwrite {raw}?\n{diff}")).await {
-                    return Ok("CANCELLED by user".to_string());
+                if !mode.allows_auto_edit() {
+                    let diff = diff_text(&existing, content, 40).unwrap_or_else(|| {
+                        format!(
+                            "({} → {} lines, too large for diff preview)",
+                            existing.lines().count(),
+                            content.lines().count()
+                        )
+                    });
+                    if !confirm(format!("Overwrite {raw}?\n{diff}")).await {
+                        return Ok("CANCELLED by user".to_string());
+                    }
                 }
-            } else if !confirm(format!("Overwrite existing binary/non-UTF-8 file {raw}?")).await {
+            } else if !mode.allows_auto_edit()
+                && !confirm(format!("Overwrite existing binary/non-UTF-8 file {raw}?")).await
+            {
                 return Ok("CANCELLED by user".to_string());
             }
         }
@@ -301,6 +308,7 @@ impl FsToolsPort for StdFsTools {
         &self,
         args: &Value,
         cwd: &Path,
+        mode: PermissionMode,
         confirm: ConfirmFn<'_>,
         mut on_before_write: Option<BeforeWriteFn<'_>>,
     ) -> Result<String> {
@@ -358,7 +366,8 @@ impl FsToolsPort for StdFsTools {
                 next.lines().count()
             )
         });
-        if !confirm(format!("Edit {raw}?\n{diff}")).await {
+        // Auto-accept edits: dalam AutoAcceptEdits/FullAccess, edit tanpa dialog.
+        if !mode.allows_auto_edit() && !confirm(format!("Edit {raw}?\n{diff}")).await {
             return Ok("CANCELLED by user".to_string());
         }
         if let Some(cb) = on_before_write.as_mut() {

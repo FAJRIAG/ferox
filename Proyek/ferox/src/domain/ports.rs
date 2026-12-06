@@ -3,7 +3,7 @@
 use crate::domain::conversation::message::ChatMessage;
 use crate::domain::conversation::session::{SessionRecord, SessionSummary};
 use crate::domain::conversation::usage::UsageRecord;
-use crate::domain::policy::security::PermissionRules;
+use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::skill::SkillInfo;
 use crate::domain::update::{UpdateInfo, UpdateOutcome};
 use anyhow::Result;
@@ -262,6 +262,7 @@ pub trait FsToolsPort: Send + Sync {
         &self,
         args: &Value,
         cwd: &Path,
+        mode: PermissionMode,
         confirm: ConfirmFn<'_>,
         on_before_write: Option<BeforeWriteFn<'_>>,
     ) -> Result<String>;
@@ -269,6 +270,7 @@ pub trait FsToolsPort: Send + Sync {
         &self,
         args: &Value,
         cwd: &Path,
+        mode: PermissionMode,
         confirm: ConfirmFn<'_>,
         on_before_write: Option<BeforeWriteFn<'_>>,
     ) -> Result<String>;
@@ -292,6 +294,8 @@ pub struct BackgroundSubagentRequest {
     pub skill: Option<String>,
     pub cwd: PathBuf,
     pub sandbox: bool,
+    /// Mode izin sesi induk saat spawn (agar kebijakan konfirmasi konsisten).
+    pub mode: PermissionMode,
 }
 
 #[derive(Debug, Clone)]
