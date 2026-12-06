@@ -15,7 +15,6 @@ use crate::application::agent_session::{AgentSession, SessionPorts};
 use crate::application::run_turn::run_turn;
 use crate::application::slash_commands::{
     dispatch_slash_command, filter_slash_commands, is_known_slash_command, SlashAction, Surface,
-    Tone,
 };
 use crate::application::subagent::{run_readonly_subagent, run_worker_subagent};
 use crate::application::tool_registry::{builtin_tool_defs, ToolAdapters};
@@ -26,7 +25,7 @@ use crate::domain::conversation::usage::{context_pressure, format_token_count, U
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
     BackgroundSubagentInfo, BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort,
-    TurnEvent,
+    SharedCheckpoints, TurnEvent,
 };
 use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
@@ -133,6 +132,9 @@ struct TuiBgSubagentSpawner {
     client: Arc<dyn LlmPort>,
     ports: SessionPorts,
     permissions: Arc<Mutex<PermissionRules>>,
+    /// Checkpoint store sesi induk — BG worker melaporkan setiap tulisan
+    /// file-nya agar tetap dapat dipulihkan via `/undo`.
+    checkpoints: Option<SharedCheckpoints>,
     next_id: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
     running: Arc<Mutex<HashMap<usize, RunningBgEntry>>>,
@@ -234,6 +236,7 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
         let tx = self.tx.clone();
         let client = Arc::clone(&self.client);
         let ports = self.ports.clone();
+        let cp_shared = self.checkpoints.clone();
         let permissions = self
             .permissions
             .lock()
@@ -332,6 +335,17 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                             rrx.await.unwrap_or(false)
                         }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
                     };
+                    // Checkpoint milik turn induk (shared Arc<Mutex>, di-clone
+                    // sebelum spawn) — file yang ditulis BG worker tetap
+                    // ter-snapshot & dapat dipulihkan via /undo.
+                    // Catatan: hanya berlaku selama draft turn induk masih terbuka.
+                    let mut before_write = move |p: &std::path::Path| {
+                        if let Some(cp) = cp_shared.as_ref() {
+                            if let Ok(mut cp) = cp.lock() {
+                                cp.capture_file(p);
+                            }
+                        }
+                    };
                     run_worker_subagent(
                         &args,
                         &req.cwd,
@@ -341,7 +355,7 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
                         ports.project_context.as_ref(),
                         &adapters,
                         &mut confirm,
-                        None,
+                        Some(&mut before_write),
                         None,
                         Some(&sub_cb),
                     )
@@ -440,6 +454,7 @@ pub async fn run_tui(
         client: Arc::clone(&client),
         ports: session.ports.clone(),
         permissions: Arc::new(Mutex::new(session.permissions.clone())),
+        checkpoints: session.checkpoints.clone(),
         next_id: Arc::new(AtomicUsize::new(101)),
         epoch: Arc::new(AtomicU64::new(1)),
         running: Arc::new(Mutex::new(HashMap::new())),
@@ -1765,17 +1780,12 @@ pub async fn run_tui(
                                                 ..Default::default()
                                             };
                                             let tx = bg_tx.clone();
-                                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                                            active_cancel = Some(cancel_tx);
                                             active_task = Some(tokio::spawn(async move {
-                                                let action = tokio::select! {
-                                                    biased;
-                                                    _ = cancel_rx => SlashAction::Message {
-                                                        output: "⏹ Pencarian skills.sh dibatalkan (Esc)".to_string(),
-                                                        tone: Tone::Warn,
-                                                    },
-                                                    act = dispatch_slash_command(&mut sess, &cmd, Surface::Tui) => act,
-                                                };
+                                                // Pencarian skills.sh read-only tetap
+                                                // dijalankan sampai selesai (aman).
+                                                let action =
+                                                    dispatch_slash_command(&mut sess, &cmd, Surface::Tui)
+                                                        .await;
                                                 let _ = tx.send(BgMessage::SlashDone {
                                                     session: sess,
                                                     action,
@@ -1794,17 +1804,13 @@ pub async fn run_tui(
                                                 ..Default::default()
                                             };
                                             let tx = bg_tx.clone();
-                                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                                            active_cancel = Some(cancel_tx);
                                             active_task = Some(tokio::spawn(async move {
-                                                let action = tokio::select! {
-                                                    biased;
-                                                    _ = cancel_rx => SlashAction::Message {
-                                                        output: "⏹ Instalasi skill dibatalkan (Esc)".to_string(),
-                                                        tone: Tone::Warn,
-                                                    },
-                                                    act = dispatch_slash_command(&mut sess, &cmd, Surface::Tui) => act,
-                                                };
+                                                // Instalasi skill MUTASI state — tidak boleh
+                                                // di-drop di tengah jalan (skill setengah
+                                                // terpasang). Selalu jalankan sampai selesai.
+                                                let action =
+                                                    dispatch_slash_command(&mut sess, &cmd, Surface::Tui)
+                                                        .await;
                                                 let _ = tx.send(BgMessage::SlashDone {
                                                     session: sess,
                                                     action,
@@ -1975,6 +1981,13 @@ pub async fn run_tui(
                                         if let Some(cancel_tx) = active_cancel.take() {
                                             let _ = cancel_tx.send(());
                                             activity.phase = "Menghentikan proses…".to_string();
+                                        } else {
+                                            // Slash command berjalan tanpa jalur cancel:
+                                            // state sesi tidak aman dipotong di tengah mutasi.
+                                            status_toast = Some((
+                                                "Slash command sedang berjalan dan harus diselesaikan (tidak aman dibatalkan di tengah mutasi).".to_string(),
+                                                Instant::now(),
+                                            ));
                                         }
                                     } else if activity.subagents.iter().any(|s| s.id >= 100 && !s.done) {
                                         if let Ok(stopped) = bg_spawner_impl.stop(None) {
@@ -2260,17 +2273,14 @@ pub async fn run_tui(
                                             ..Default::default()
                                         };
                                         let tx = bg_tx.clone();
-                                        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                                        active_cancel = Some(cancel_tx);
                                         active_task = Some(tokio::spawn(async move {
-                                            let action = tokio::select! {
-                                                biased;
-                                                _ = cancel_rx => SlashAction::Message {
-                                                    output: "⏹ Perintah dibatalkan (Esc)".to_string(),
-                                                    tone: Tone::Warn,
-                                                },
-                                                act = dispatch_slash_command(&mut sess, &text, Surface::Tui) => act,
-                                            };
+                                            // Slash command tidak boleh di-drop oleh Esc:
+                                            // membatalkan di tengah bisa meninggalkan state
+                                            // sesi setengah-mutasi tanpa rollback. Biarkan
+                                            // berjalan sampai selesai agar state konsisten.
+                                            let action =
+                                                dispatch_slash_command(&mut sess, &text, Surface::Tui)
+                                                    .await;
                                             let _ = tx.send(BgMessage::SlashDone {
                                                 session: sess,
                                                 action,
@@ -2542,7 +2552,8 @@ fn apply_picker_selection(
                 if res.ok {
                     let out = sess
                         .checkpoints
-                        .as_deref()
+                        .as_ref()
+                        .and_then(|c| c.lock().ok())
                         .map(|c| c.format_undo_result(&res, &sess.cwd))
                         .unwrap_or_else(|| "undo berhasil".to_string());
                     *blocks = messages_to_blocks(&sess.messages);
@@ -2902,17 +2913,9 @@ fn dispatch_queued_or_launch(
                 ..Default::default()
             };
             let tx = bg_tx.clone();
-            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-            *active_cancel = Some(cancel_tx);
             *active_task = Some(tokio::spawn(async move {
-                let action = tokio::select! {
-                    biased;
-                    _ = cancel_rx => SlashAction::Message {
-                        output: "⏹ Perintah dibatalkan (Esc)".to_string(),
-                        tone: Tone::Warn,
-                    },
-                    act = dispatch_slash_command(&mut sess, &text, Surface::Tui) => act,
-                };
+                // Slash command tidak boleh di-drop oleh Esc (state setengah-mutasi).
+                let action = dispatch_slash_command(&mut sess, &text, Surface::Tui).await;
                 let _ = tx.send(BgMessage::SlashDone {
                     session: sess,
                     action,
@@ -2991,8 +2994,10 @@ fn launch_agent_turn(
             biased;
             _ = cancel_rx => {
                 rollback_turn_to(&mut sess.messages, base_msg_len);
-                if let Some(cp) = sess.checkpoints.as_mut() {
-                    cp.commit_turn();
+                if let Some(cp) = sess.checkpoints.as_ref() {
+                    if let Ok(mut cp) = cp.lock() {
+                        cp.commit_turn();
+                    }
                 }
                 (None, true)
             }
