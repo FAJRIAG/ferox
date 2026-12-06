@@ -548,7 +548,7 @@ impl ShellRunnerPort for OsShellRunner {
             }
             SandboxBackend::PolicyOnly => {
                 let (shell_bin, args) = default_shell(command);
-                run_spawned(
+                let out = run_spawned(
                     shell_bin,
                     &args,
                     cwd,
@@ -557,7 +557,11 @@ impl ShellRunnerPort for OsShellRunner {
                     max_bytes,
                     on_output,
                 )
-                .await
+                .await;
+                // Temp dir dibuat untuk SEMUA backend (TMPDIR override) —
+                // mode PolicyOnly pun wajib dibersihkan.
+                let _ = fs::remove_dir_all(&tmp_dir);
+                out
             }
         }
     }

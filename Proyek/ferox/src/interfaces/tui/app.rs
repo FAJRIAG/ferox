@@ -855,6 +855,15 @@ pub async fn run_tui(
                             active_cancel = None;
                             busy = false;
                             busy_started = None;
+                            if cancelled {
+                                // Future run_turn sudah di-drop bersama semua
+                                // receiver confirm miliknya — buang dialog aktif
+                                // dan antrean basi agar UI tidak terus meminta
+                                // jawaban untuk task yang sudah mati. Jawaban
+                                // default = deny (arah aman).
+                                pending_confirm = None;
+                                confirm_queue.clear();
+                            }
                             let partial_text = std::mem::take(&mut activity.live_text);
                             // Pastikan tidak ada subagent foreground (< 100) tertinggal status aktif
                             // setelah giliran induk selesai atau dibatalkan lewat Esc.

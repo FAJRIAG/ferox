@@ -60,6 +60,36 @@ fn is_within_cwd(cwd: &Path, p: &Path) -> bool {
     p_abs.starts_with(&cwd_abs) || p.starts_with(cwd)
 }
 
+/// Tulis atomik: temp file di direktori target lalu `rename` — crash/kill di
+/// tengah penulisan tidak menyisakan file terpotong. Target yang berupa
+/// symlink diikuti (pola dotfiles) agar file aslinya yang diganti atomik,
+/// bukan symlink-nya yang diganti file biasa.
+fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let target = if fs::symlink_metadata(path).is_ok() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{name}.ferox-tmp-{}-{nanos}",
+        std::process::id()
+    ));
+    let res = fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, &target));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Pemindaian file mematuhi `.gitignore`, `.git/info/exclude`, dan melewati direktori build/VCS.
 fn walk_files(root: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -263,7 +293,7 @@ impl FsToolsPort for StdFsTools {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&p, content)?;
+        write_atomic(&p, content.as_bytes())?;
         Ok(format!("wrote {raw} ({} bytes)", content.len()))
     }
 
@@ -334,7 +364,7 @@ impl FsToolsPort for StdFsTools {
         if let Some(cb) = on_before_write.as_mut() {
             cb(&p);
         }
-        fs::write(&p, &next)?;
+        write_atomic(&p, next.as_bytes())?;
         let fuzzy_note = if fuzzy_used { " (whitespace-tolerant match)" } else { "" };
         Ok(format!(
             "edited {raw} ({effective_count} occurrence{} replaced{fuzzy_note})",
