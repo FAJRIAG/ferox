@@ -10,6 +10,7 @@ use crate::infrastructure::llm::factory::PrefsLlmFactory;
 use crate::infrastructure::llm::openai_client::OpenAiClient;
 use crate::infrastructure::mcp::stdio_mcp_manager::StdioMcpManager;
 use crate::infrastructure::persistence::file_checkpoint_repo::FileCheckpointStore;
+use crate::infrastructure::persistence::git_checkpoint_repo::GitCheckpointStore;
 use crate::infrastructure::persistence::file_session_repo::FileSessionRepo;
 use crate::infrastructure::skills::file_skill_repo::FileSkillRepo;
 use crate::infrastructure::skills::project_context::FileProjectContext;
@@ -22,7 +23,27 @@ use crate::infrastructure::updater::github_updater::GithubUpdater;
 use crate::interfaces::cli::args::CliArgs;
 use anyhow::Result;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+
+/// Root repo git bila `cwd` berada di dalam work tree git; `None` bila bukan.
+fn git_repo_root(cwd: &std::path::Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if root.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(root))
+    }
+}
 
 pub fn create_default_ports() -> SessionPorts {
     SessionPorts {
@@ -115,7 +136,12 @@ pub async fn create_agent_session(
 ) -> AgentSession {
     let mcp: Box<dyn McpGatewayPort> = Box::new(StdioMcpManager::create(cwd.clone()).await);
     let checkpoints: Option<SharedCheckpoints> = if enable_checkpoints {
-        Some(Arc::new(Mutex::new(FileCheckpointStore::new("init"))))
+        Some(match git_repo_root(&cwd) {
+            // Di dalam repo git → checkpoint via hidden refs `refs/ferox/<session>`;
+            // di luar repo → backend file JSON klasik.
+            Some(repo) => Arc::new(Mutex::new(GitCheckpointStore::new("init", repo))),
+            None => Arc::new(Mutex::new(FileCheckpointStore::new("init"))),
+        })
     } else {
         None
     };

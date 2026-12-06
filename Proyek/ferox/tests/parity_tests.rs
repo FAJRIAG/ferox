@@ -690,6 +690,77 @@ async fn application_in_memory_di_turn_and_slash_commands() {
 }
 
 #[tokio::test]
+async fn git_checkpoint_roundtrip_undo_and_restore() {
+    use ferox::domain::ports::CheckpointPort;
+    use ferox::infrastructure::persistence::git_checkpoint_repo::GitCheckpointStore;
+    use std::process::Command as PCommand;
+
+    let repo = std::env::temp_dir().join(format!("ferox-cp-repo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&repo);
+    fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let out = PCommand::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} gagal: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    fs::write(repo.join("base.txt"), "base").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+    // Commit baseline agar working tree bersih (checkpoint refs tidak menambah commit branch).
+    let base_head = String::from_utf8(
+        PCommand::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let mut cp = GitCheckpointStore::new("cp-test-session", repo.clone());
+    // Turn 1: edit base.txt → checkpoint menangkap isi SEBELUM edit.
+    cp.begin_turn("edit base", 3);
+    cp.capture_file(&repo.join("base.txt"));
+    fs::write(repo.join("base.txt"), "diubah agent").unwrap();
+    // file BARU: capture dilakukan SEBELUM file ditulis (sama dengan alur
+    // on_before_write nyata) → saat undo file ini harus terhapus.
+    cp.capture_file(&repo.join("baru.txt"));
+    fs::write(repo.join("baru.txt"), "file baru").unwrap();
+    assert!(cp.commit_turn());
+
+    // Hidden refs tidak menambah commit di branch user.
+    let head_now = String::from_utf8(
+        PCommand::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(base_head, head_now, "HEAD branch user tidak boleh berubah");
+
+    // Undo → base.txt kembali "base", baru.txt terhapus, pesan terpangkas ke convo_len.
+    let mut messages = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("u1"),
+        ChatMessage::assistant(Some("a1".to_string()), None),
+        ChatMessage::user("u2"),
+    ];
+    let out = cp.undo(None, &mut messages);
+    assert!(out.ok, "undo gagal: {}", out.reason);
+    assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base");
+    assert!(!repo.join("baru.txt").exists(), "file baru harus terhapus saat undo");
+    assert_eq!(messages.len(), 3, "convo dipangkas ke convo_length checkpoint");
+    assert!(out.restored.iter().any(|f| f.ends_with("base.txt")));
+    assert!(out.deleted.iter().any(|f| f.ends_with("baru.txt")));
+
+    // Ref checkpoint sudah dikonsumsi → daftar kosong.
+    assert!(cp.list_summaries(&repo).is_empty());
+    // Undo lagi tanpa checkpoint → gagal dengan pesan jelas.
+    let out2 = cp.undo(None, &mut messages);
+    assert!(!out2.ok);
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
 async fn worktree_create_list_remove_roundtrip() {
     use ferox::domain::ports::WorktreePort;
     use ferox::infrastructure::tools::git_worktree::GitWorktree;
