@@ -70,7 +70,31 @@ Urutan Fase 1: **1a → 1b → 1c → 1d** (mode → queue → worktree → dele
 
 ## 7. Tindak Lanjut Terbuka
 
-- [ ] Tunggu & proses hasil audit bug-hunt subagent → tuntaskan P0/P1 (Fase 0)
-- [ ] Update `ferox_architecture_ddd.md` ke penamaan Rust
-- [ ] Review & approve roadmap P03 oleh user
+- [x] Tunggu & proses hasil audit bug-hunt subagent → tuntaskan P0/P1 (Fase 0)
+- [x] Update `ferox_architecture_ddd.md` ke penamaan Rust
+- [x] Review & approve roadmap P03 oleh user (full T3-style, Fase 1–3)
 - [ ] Mulai task 1a (Permission Modes) setelah Fase 0 beres
+
+---
+
+## 8. PENUTUP FASE 0 (update 2026-12-07, lanjutan sesi)
+
+Audit bug-hunt subagent selesai: **4×P1 + 8×P2**, semua dituntaskan di branch `dev`
+(protected: no force-push/deletion; repo personal tanpa collaborator lain = efektif hanya-owner).
+
+| Slice | Commit | Bug |
+|---|---|---|
+| 1 | `4e5ed08` | 🔴 #1 `&` tunggal bypass allow-rule; 🔴 #2 `$(...)`/backtick bypass; 🟡 #3 heuristic (`rm --recursive`, `git push -f`, `wget\|sh`, `find -delete`) |
+| 2 | `ab21759` | 🔴 #4 timeout TTFB 120s (retryable) + body error-path 30s + `/models` 30s |
+| 3 | `7fa20c8` | 🔴 #8 write_file baru di luar cwd wajib confirm (anti symlink-escape, fallback leksikal macOS) |
+| 4 | `955c5c4` | 🟡 #5 tool_call delta index (id-match + name-fragment); 🟡 #7 SUBAGENT_MAX_ROUNDS=40 |
+| 5 | `4d4fc0e` | 🟡 #10 flush confirm yatim saat cancel; 🟡 #11 tmp dir PolicyOnly; 🟡 #12 write_atomic (temp+rename, symlink dotfiles aman) |
+| 6 | `25d1ea8` | 🟡 #6 SharedCheckpoints `Arc<Mutex<dyn CheckpointPort>>` — BG worker ikut ter-checkpoint |
+| 6 | `7cf105a` | 🟡 #9 4 situs dispatch slash tidak lagi di-drop Esc; toast penjelasan saat slash-busy |
+
+Hasil validasi akhir Fase 0: `cargo test` 9/9 · clippy `-D warnings` 0 · `test_ferox_parity.mjs`
+PASS (56 file .rs, 0 DDD violation). Tidak ada `cargo build --release` → binary global tetap v0.2.8.
+Dokumen arsitektur (`4_Resources/ferox_architecture_ddd.md`) ditulis ulang ke realitas Rust.
+
+Follow-up tercatat: mock SSE server untuk test parser streaming (#5) — ditunda agar tidak
+over-engineering; realitas akan tercakup test parity Fase 3 (server).
