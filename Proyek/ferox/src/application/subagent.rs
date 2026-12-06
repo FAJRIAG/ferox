@@ -26,6 +26,9 @@ use std::path::Path;
 const SUBAGENT_MAX_TOOL_CHARS: usize = 30_000;
 const SUBAGENT_ERR_STREAK_CAP: usize = 4;
 const SUBAGENT_COMPACT_PCT: u8 = 80;
+/// Cap ronde keras: model yang salah arah tapi tidak pernah error identik
+/// tidak boleh membakar token tanpa henti.
+const SUBAGENT_MAX_ROUNDS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentRole {
@@ -369,6 +372,14 @@ pub async fn run_readonly_subagent(
 
     loop {
         round += 1;
+        if round > SUBAGENT_MAX_ROUNDS {
+            let stop = format!(
+                "Subagent [{}] berhenti: cap {SUBAGENT_MAX_ROUNDS} ronde tercapai tanpa penyelesaian tugas.",
+                role.as_str()
+            );
+            emit_sub_progress(progress, round, &stop, Some(&stop), true, true);
+            return (Ok(stop), total_usage);
+        }
         if maybe_compact_subagent(client, &mut messages, &mut total_usage).await {
             emit_sub_progress(
                 progress,
@@ -522,6 +533,14 @@ pub async fn run_worker_subagent(
 
     loop {
         round += 1;
+        if round > SUBAGENT_MAX_ROUNDS {
+            let stop = format!(
+                "Subagent [{}] berhenti: cap {SUBAGENT_MAX_ROUNDS} ronde tercapai tanpa penyelesaian tugas.",
+                role.as_str()
+            );
+            emit_sub_progress(progress, round, &stop, Some(&stop), true, true);
+            return (Ok(stop), total_usage);
+        }
         if maybe_compact_subagent(client, &mut messages, &mut total_usage).await {
             emit_sub_progress(
                 progress,

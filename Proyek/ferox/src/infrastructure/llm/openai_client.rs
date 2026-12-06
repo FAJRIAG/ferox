@@ -367,10 +367,29 @@ impl LlmPort for OpenAiClient {
                             n as usize
                         }
                         None => {
-                            if !tcalls.is_empty() && raw_id.is_empty() && raw_name.is_empty() {
-                                tcalls.len() - 1
-                            } else {
+                            if tcalls.is_empty() {
                                 tcalls.len()
+                            } else if !raw_id.is_empty() {
+                                // Provider yang mengirim ulang `id` pada setiap delta
+                                // harus melanjutkan call yang sama, bukan membuat baru.
+                                match tcalls.iter().position(|t| {
+                                    t.as_ref()
+                                        .is_some_and(|tc| !tc.id.is_empty() && tc.id == raw_id)
+                                }) {
+                                    Some(pos) => pos,
+                                    None => tcalls.len(),
+                                }
+                            } else if !raw_name.is_empty() {
+                                // Nama terfragmentasi ("run" + "_bash") melanjutkan call
+                                // terakhir selama ia belum menerima argumen.
+                                match tcalls.last() {
+                                    Some(Some(tc)) if tc.function.arguments.is_empty() => {
+                                        tcalls.len() - 1
+                                    }
+                                    _ => tcalls.len(),
+                                }
+                            } else {
+                                tcalls.len() - 1
                             }
                         }
                     };
