@@ -180,9 +180,38 @@ pub async fn run_repl(
 
     let mut did_reset = false;
     loop {
-        let input = {
-            let mut guard = reader.lock().unwrap();
-            guard.ask(&format!("{CYAN}you> {RESET}"))
+        // Auto-resume (P03 Fase 2c): intent limit usage yang sudah jatuh tempo
+        // dijalankan sebelum membaca input baru.
+        let pending_resume = session
+            .ports
+            .config
+            .load_pending_resume()
+            .filter(|p| p.session_id == session.id);
+        let input = if let Some(p) = pending_resume {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if p.resume_at <= now_ms {
+                session.ports.config.save_pending_resume(&None);
+                println!(
+                    "{YELLOW}⏳ auto-resume: limit sudah reset — melanjutkan prompt tersimpan…{RESET}"
+                );
+                Some(p.prompt)
+            } else {
+                let when = chrono::DateTime::from_timestamp_millis(p.resume_at)
+                    .map(|dt| dt.format("%H:%M").to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                println!("{DIM}⏳ 1 prompt menunggu auto-resume pada {when} (/queue untuk antrean){RESET}");
+                let guarded = {
+                    let mut guard = reader.lock().unwrap();
+                    guard.ask(&format!("{CYAN}you> {RESET}"))
+                };
+                guarded
+            }
+        } else {
+            let guarded = {
+                let mut guard = reader.lock().unwrap();
+                guard.ask(&format!("{CYAN}you> {RESET}"))
+            };
+            guarded
         };
         let Some(line) = input else {
             println!("{DIM}\nstdin ditutup{RESET}");

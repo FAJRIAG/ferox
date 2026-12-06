@@ -2,7 +2,7 @@
 //! aturan izin granular (`permissions.json`), dan riwayat prompt (`history.txt`).
 
 use crate::domain::policy::security::PermissionRules;
-use crate::domain::ports::{ConfigStorePort, UserPreferences};
+use crate::domain::ports::{ConfigStorePort, PendingResume, UserPreferences};
 use crate::infrastructure::config::paths::config_dir;
 use anyhow::Result;
 use std::fs;
@@ -29,6 +29,10 @@ impl FileConfigStore {
 
     fn history_path() -> PathBuf {
         config_dir().join("history.txt")
+    }
+
+    fn pending_resume_path() -> PathBuf {
+        config_dir().join("pending_resume.json")
     }
 
     fn read_perms_file(path: &Path) -> PermissionRules {
@@ -130,6 +134,26 @@ impl ConfigStorePort for FileConfigStore {
                 .collect::<Vec<_>>()
                 .join("\n");
             let _ = fs::write(Self::history_path(), format!("{body}\n"));
+        }
+    }
+
+    fn load_pending_resume(&self) -> Option<PendingResume> {
+        fs::read_to_string(Self::pending_resume_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<PendingResume>(&s).ok())
+    }
+
+    fn save_pending_resume(&self, pending: &Option<PendingResume>) {
+        let path = Self::pending_resume_path();
+        match pending {
+            Some(p) => {
+                if let Ok(json) = serde_json::to_string_pretty(p) {
+                    let _ = fs::write(&path, json);
+                }
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 

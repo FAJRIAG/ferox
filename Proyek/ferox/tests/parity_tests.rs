@@ -440,6 +440,36 @@ async fn os_sandbox_streaming_timeout_and_seatbelt() {
 
 struct StubLlm(Mutex<String>);
 
+/// LLM stub yang selalu gagal 429 dengan info reset limit (untuk auto-resume).
+struct StubLimitLlm {
+    reset_at: i64,
+}
+#[async_trait]
+impl ferox::domain::ports::LlmPort for StubLimitLlm {
+    fn base_url(&self) -> &str {
+        "stub://limit"
+    }
+    fn model(&self) -> String {
+        "limit-model".into()
+    }
+    fn set_model(&self, _: String) {}
+    async fn chat(
+        &self,
+        _: &[ChatMessage],
+        _: Option<&[Value]>,
+        _: bool,
+        _: Option<ferox::domain::ports::EventCallback<'_>>,
+    ) -> Result<(ChatMessage, ferox::domain::conversation::usage::UsageRecord)> {
+        Err(anyhow::anyhow!("LLM API 429: usage limit reached"))
+    }
+    async fn fetch_models(&self, _: Option<&str>) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    fn last_usage_limit_reset(&self) -> Option<i64> {
+        Some(self.reset_at)
+    }
+}
+
 struct StubLlmFactory;
 #[async_trait]
 impl ferox::domain::ports::LlmFactoryPort for StubLlmFactory {
@@ -567,13 +597,24 @@ impl WebClientPort for StubWeb {
     async fn fetch(&self, _: &str, _: usize, _: bool) -> String { "ok".into() }
     async fn search(&self, _: &str, _: usize, _: bool) -> String { "ok".into() }
 }
-struct StubConfig(Mutex<UserPreferences>);
+struct StubConfig {
+    prefs: Mutex<UserPreferences>,
+    pending: Mutex<Option<ferox::domain::ports::PendingResume>>,
+}
+impl StubConfig {
+    fn new() -> Self {
+        Self {
+            prefs: Mutex::new(UserPreferences::default()),
+            pending: Mutex::new(None),
+        }
+    }
+}
 impl ConfigStorePort for StubConfig {
     fn load_preferences(&self) -> UserPreferences {
-        self.0.lock().unwrap().clone()
+        self.prefs.lock().unwrap().clone()
     }
     fn save_preferences(&self, prefs: &UserPreferences) {
-        *self.0.lock().unwrap() = prefs.clone();
+        *self.prefs.lock().unwrap() = prefs.clone();
     }
     fn load_permissions(&self, _cwd: &Path) -> PermissionRules {
         PermissionRules::default()
@@ -582,6 +623,12 @@ impl ConfigStorePort for StubConfig {
         Vec::new()
     }
     fn append_history(&self, _entry: &str) {}
+    fn load_pending_resume(&self) -> Option<ferox::domain::ports::PendingResume> {
+        self.pending.lock().unwrap().clone()
+    }
+    fn save_pending_resume(&self, pending: &Option<ferox::domain::ports::PendingResume>) {
+        *self.pending.lock().unwrap() = pending.clone();
+    }
 }
 struct StubUpdater;
 struct StubWorktree;
@@ -624,7 +671,7 @@ impl UpdaterPort for StubUpdater {
 #[tokio::test]
 async fn application_in_memory_di_turn_and_slash_commands() {
     let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
-    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
+    let cfg = Arc::new(StubConfig::new());
     let mut session = AgentSession::new(
         Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
         "/virtual".into(),
@@ -830,7 +877,7 @@ async fn worktree_create_list_remove_roundtrip() {
 #[tokio::test]
 async fn durable_queue_roundtrip_and_slash_commands() {
     let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
-    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
+    let cfg = Arc::new(StubConfig::new());
     let ports = || SessionPorts {
         sessions: sessions.clone(),
         skills: Arc::new(StubSkills),
@@ -923,7 +970,7 @@ async fn durable_queue_roundtrip_and_slash_commands() {
 #[tokio::test]
 async fn fork_session_copies_history_and_switches() {
     let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
-    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
+    let cfg = Arc::new(StubConfig::new());
     let mut session = AgentSession::new(
         Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
         "/virtual".into(),
@@ -976,6 +1023,50 @@ async fn fork_session_copies_history_and_switches() {
     // Fork ke nomor turn yang melebihi isi → seluruh riwayat.
     session.fork(Some(99)).unwrap();
     assert_eq!(session.messages.len(), 3);
+}
+
+#[tokio::test]
+async fn run_turn_saves_pending_resume_on_usage_limit() {
+    let cfg = Arc::new(StubConfig::new());
+    let reset_at = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let mut session = AgentSession::new(
+        Arc::new(StubLimitLlm { reset_at }),
+        "/virtual".into(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: cfg.clone(),
+            updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
+        },
+        None,
+        None,
+    );
+    let mut confirm = |_: String| {
+        Box::pin(async { true }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    };
+    let mut on_ev = |_: TurnEvent| {};
+
+    let out = run_turn(&mut session, "coba kirim", false, false, &mut confirm, &mut on_ev).await;
+    assert!(out.is_err(), "turn harus gagal karena limit");
+
+    let pending = cfg.load_pending_resume();
+    let p = pending.expect("intent auto-resume harus tersimpan");
+    assert_eq!(p.prompt, "coba kirim");
+    assert_eq!(p.session_id, session.id);
+    assert_eq!(p.resume_at, reset_at);
+    assert!(p.resume_at > chrono::Utc::now().timestamp_millis());
+
+    // Reset intent (simulasi dibatalkan/dihapus) → tidak ada lagi.
+    cfg.save_pending_resume(&None);
+    assert!(cfg.load_pending_resume().is_none());
 }
 
 #[tokio::test]
@@ -1112,7 +1203,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),
@@ -1334,7 +1425,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),
@@ -1430,7 +1521,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),
@@ -1654,7 +1745,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             fs_tools: Arc::new(StdFsTools),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),
@@ -2051,7 +2142,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             fs_tools: Arc::new(StdFsTools),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),
@@ -2420,7 +2511,7 @@ async fn audit_domain_and_application_regressions() {
             fs_tools: Arc::new(StubFs),
             shell: Arc::new(StubShell),
             web: Arc::new(StubWeb),
-            config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
+            config: Arc::new(StubConfig::new()),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
             llm_factory: Arc::new(StubLlmFactory),

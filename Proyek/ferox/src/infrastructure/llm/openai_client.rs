@@ -38,6 +38,9 @@ fn retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
 pub struct OpenAiClient {
     http: Client,
     base_url: String,
+    /// Unix ms reset limit usage dari header `Retry-After`/`X-RateLimit-Reset`
+    /// pada respons 429 terakhir (auto-resume).
+    limit_reset: RwLock<Option<i64>>,
     api_key: Option<String>,
     model: RwLock<String>,
 }
@@ -52,7 +55,15 @@ impl OpenAiClient {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
+            limit_reset: RwLock::new(None),
             model: RwLock::new(model),
+        }
+    }
+
+    /// Catat reset limit usage terbaru (dipanggil saat respons 429).
+    fn note_limit_reset(&self, reset_at_ms: i64) {
+        if let Ok(mut g) = self.limit_reset.write() {
+            *g = Some(reset_at_ms);
         }
     }
 
@@ -193,6 +204,10 @@ impl LlmPort for OpenAiClient {
         *self.model.write().unwrap() = model;
     }
 
+    fn last_usage_limit_reset(&self) -> Option<i64> {
+        *self.limit_reset.read().unwrap()
+    }
+
     async fn chat(
         &self,
         messages: &[ChatMessage],
@@ -234,6 +249,23 @@ impl LlmPort for OpenAiClient {
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.trim().parse::<u64>().ok());
+                        let rate_limit_reset = resp
+                            .headers()
+                            .get("x-ratelimit-reset")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<i64>().ok());
+                        if status == 429 {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            if let Some(ra) = retry_after {
+                                self.note_limit_reset(now_ms + (ra as i64) * 1000);
+                            } else if let Some(mut reset) = rate_limit_reset {
+                                // Header ini kadang detik, kadang ms — normalisasi.
+                                if reset < 10_000_000_000 {
+                                    reset *= 1000;
+                                }
+                                self.note_limit_reset(reset);
+                            }
+                        }
                         // Body error-path juga dibatasi — proxy yang stall body
                         // tidak boleh menggantung loop retry.
                         let text = match tokio::time::timeout(Duration::from_secs(30), resp.text()).await {

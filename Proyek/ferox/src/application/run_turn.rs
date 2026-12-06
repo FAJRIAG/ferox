@@ -15,7 +15,7 @@ use crate::domain::conversation::usage::{context_pressure, format_token_count, U
 use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{
     BackgroundSubagentRequest, BackgroundSubagentSpawner, ConfirmFn, EventCallback, LlmPort,
-    TurnEvent,
+    PendingResume, TurnEvent,
 };
 use anyhow::Result;
 use futures_util::future::join_all;
@@ -267,7 +267,8 @@ pub async fn run_turn(
         &mut steered_log,
     )
     .await;
-    if outcome.is_err() {
+    if let Err(err_text) = &outcome {
+        let err_text = err_text.to_string();
         rollback_turn_to(&mut session.messages, convo_len);
         // Steered message dari turn gagal dikembalikan ke antrean durable
         // (urutan asli dipertahankan) agar tidak hilang & bisa di-retry.
@@ -275,6 +276,32 @@ pub async fn run_turn(
             if let Ok(mut q) = session.steer_queue.lock() {
                 for t in steered_log.iter().rev() {
                     q.push_front(t.clone());
+                }
+            }
+        }
+        // Auto-resume (P03 Fase 2c): turn gagal karena limit usage + provider
+        // memberitahu waktu reset → simpan intent agar turn bisa dijalankan
+        // ulang otomatis (survive restart via pending_resume.json).
+        let is_limit = err_text.contains("429")
+            || err_text.to_lowercase().contains("usage limit")
+            || err_text.to_lowercase().contains("rate limit")
+            || err_text.to_lowercase().contains("quota");
+        if is_limit {
+            if let Some(reset_ms) = session.client.last_usage_limit_reset() {
+                if reset_ms > chrono::Utc::now().timestamp_millis() {
+                    let pending = PendingResume {
+                        session_id: session.id.clone(),
+                        prompt: user_text.to_string(),
+                        resume_at: reset_ms,
+                        created_at: chrono::Utc::now().timestamp_millis(),
+                    };
+                    session.ports.config.save_pending_resume(&Some(pending));
+                    let when = chrono::DateTime::from_timestamp_millis(reset_ms)
+                        .map(|dt| dt.format("%H:%M").to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    on_event(TurnEvent::Status(format!(
+                        "⏳ Limit usage tercapai — turn ini otomatis dilanjutkan pada {when} (intent tersimpan, survive restart)."
+                    )));
                 }
             }
         }

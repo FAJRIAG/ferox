@@ -25,7 +25,7 @@ use crate::domain::conversation::usage::{context_pressure, format_token_count, U
 use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::ports::{
     BackgroundSubagentInfo, BackgroundSubagentRequest, BackgroundSubagentSpawner, LlmPort,
-    SharedCheckpoints, TurnEvent,
+    PendingResume, SharedCheckpoints, TurnEvent,
 };
 use crate::interfaces::cli::container::create_agent_session;
 use crate::interfaces::tui::ui::{
@@ -563,6 +563,18 @@ pub async fn run_tui(
     let mut activity = ActivityState::default();
     let mut pending_confirm: Option<(String, oneshot::Sender<bool>)> = None;
     let mut confirm_queue: VecDeque<(String, oneshot::Sender<bool>)> = VecDeque::new();
+    // Auto-resume intent (P03 Fase 2c): prompt tersimpan menunggu reset limit usage.
+    let mut pending_resume: Option<PendingResume> = session_slot
+        .as_deref()
+        .and_then(|s| s.ports.config.load_pending_resume().filter(|p| p.session_id == s.id));
+    if let Some(p) = &pending_resume {
+        let when = chrono::DateTime::from_timestamp_millis(p.resume_at)
+            .map(|dt| dt.format("%H:%M").to_string())
+            .unwrap_or_else(|| "?".to_string());
+        blocks.push(RenderBlock::Assistant {
+            text: format!("⏳ ada prompt tersimpan untuk auto-resume pada {when} — akan dijalankan otomatis."),
+        });
+    }
     let mut list_picker: Option<ListPickerState> = None;
     let mut slash_index: usize = 0;
     let mut slash_dismissed = false;
@@ -680,6 +692,34 @@ pub async fn run_tui(
                 {
                     status_toast = None;
                     dirty = true;
+                }
+                // Auto-resume (P03 Fase 2c): intent jatuh tempo & sesi idle → jalankan.
+                if pending_resume
+                    .as_ref()
+                    .is_some_and(|p| chrono::Utc::now().timestamp_millis() >= p.resume_at)
+                {
+                    if let Some(sess) = session_slot.take() {
+                        let p = pending_resume.take().expect("baru dicek");
+                        sess.ports.config.save_pending_resume(&None);
+                        blocks.push(RenderBlock::Assistant {
+                            text: "⏳ limit usage sudah reset — melanjutkan prompt tersimpan…".to_string(),
+                        });
+                        dispatch_queued_or_launch(
+                            sess,
+                            p.prompt,
+                            stream,
+                            &bg_tx,
+                            &mut blocks,
+                            &mut busy,
+                            &mut busy_started,
+                            &mut activity,
+                            &mut active_cancel,
+                            &mut active_task,
+                            &mut active_turn_block_base,
+                        );
+                        dirty = true;
+                    }
+                    // busy → cek lagi di tick berikutnya.
                 }
             }
             maybe_bg = bg_rx.recv() => {
@@ -911,6 +951,26 @@ pub async fn run_tui(
                                 // default = deny (arah aman).
                                 pending_confirm = None;
                                 confirm_queue.clear();
+                                // Pembatalan eksplisit = user tidak menginginkan auto-resume.
+                                session.ports.config.save_pending_resume(&None);
+                                pending_resume = None;
+                            } else {
+                                // Muat ulang intent auto-resume (bila turn tadi
+                                // gagal karena limit usage) + toast pemberitahuan.
+                                pending_resume = session
+                                    .ports
+                                    .config
+                                    .load_pending_resume()
+                                    .filter(|p| p.session_id == session.id);
+                                if let Some(p) = &pending_resume {
+                                    let when = chrono::DateTime::from_timestamp_millis(p.resume_at)
+                                        .map(|dt| dt.format("%H:%M").to_string())
+                                        .unwrap_or_else(|| "?".to_string());
+                                    status_toast = Some((
+                                        format!("⏳ auto-resume dijadwalkan {when} — prompt tersimpan survive restart"),
+                                        Instant::now(),
+                                    ));
+                                }
                             }
                             let partial_text = std::mem::take(&mut activity.live_text);
                             // Pastikan tidak ada subagent foreground (< 100) tertinggal status aktif

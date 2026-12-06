@@ -135,6 +135,23 @@ pub trait LlmPort: Send + Sync {
     ) -> Result<(ChatMessage, UsageRecord)>;
 
     async fn fetch_models(&self, filter: Option<&str>) -> Result<Vec<String>>;
+
+    /// Unix ms saat limit usage direset, bila provider memberitahunya pada
+    /// respons 429 terakhir (auto-resume, P03 Fase 2c). Default: tidak tahu.
+    fn last_usage_limit_reset(&self) -> Option<i64> {
+        None
+    }
+}
+
+/// Intent auto-resume yang dipersist saat turn gagal karena limit usage —
+/// dirantai ke `session_id` agar survive restart dan bisa dijalankan ulang.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingResume {
+    pub session_id: String,
+    pub prompt: String,
+    /// Unix ms saat turn dijadwalkan dijalankan ulang.
+    pub resume_at: i64,
+    pub created_at: i64,
 }
 
 pub trait SessionRepoPort: Send + Sync {
@@ -211,6 +228,11 @@ pub trait ConfigStorePort: Send + Sync {
     fn load_permissions(&self, cwd: &Path) -> PermissionRules;
     fn load_history(&self) -> Vec<String>;
     fn append_history(&self, entry: &str);
+    /// Intent auto-resume setelah limit usage (P03 Fase 2c).
+    fn load_pending_resume(&self) -> Option<PendingResume> {
+        None
+    }
+    fn save_pending_resume(&self, _pending: &Option<PendingResume>) {}
     fn reset_all(&self) -> Result<()> {
         Ok(())
     }
