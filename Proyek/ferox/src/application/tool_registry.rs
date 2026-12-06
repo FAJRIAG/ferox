@@ -192,6 +192,14 @@ pub fn builtin_tool_defs() -> Vec<Value> {
                             "type": "string",
                             "description": "Optional skill name to auto-activate in the subagent (e.g. 'codebase-scout', 'frontend-ui', 'database-sql', 'security-audit', 'debugging')"
                         },
+                        "provider": {
+                            "type": "string",
+                            "description": "Optional delegate_task override: run this subagent on a different OpenAI-compatible provider (e.g. 'anthropic', 'deepseek', 'groq', 'ollama'). Omit to inherit the parent's provider."
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional delegate_task override: model for this subagent (e.g. 'deepseek-chat', 'claude-sonnet-4-5'). Omit to use the provider's default/saved model."
+                        },
                         "background": {
                             "type": "boolean",
                             "description": "Optional: set true to launch this subagent asynchronously in the background so the user can monitor its live logs (Ctrl+O) and keep sending prompts immediately while it runs"

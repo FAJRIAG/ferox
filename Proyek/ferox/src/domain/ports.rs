@@ -194,6 +194,17 @@ pub trait WorktreePort: Send + Sync {
     async fn prune(&self, repo_cwd: &Path) -> Result<String>;
 }
 
+/// Pabrik `LlmPort` untuk delegate_task: subagent dapat berjalan di
+/// provider/model lain sesuai argumen opsional tool `subagent`.
+#[async_trait]
+pub trait LlmFactoryPort: Send + Sync {
+    async fn create(
+        &self,
+        provider: Option<String>,
+        model: Option<String>,
+    ) -> Result<Arc<dyn LlmPort>>;
+}
+
 pub trait ConfigStorePort: Send + Sync {
     fn load_preferences(&self) -> UserPreferences;
     fn save_preferences(&self, prefs: &UserPreferences);
@@ -318,6 +329,9 @@ pub struct BackgroundSubagentRequest {
     pub sandbox: bool,
     /// Mode izin sesi induk saat spawn (agar kebijakan konfirmasi konsisten).
     pub mode: PermissionMode,
+    /// delegate_task: provider/model kustom untuk subagent background.
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]

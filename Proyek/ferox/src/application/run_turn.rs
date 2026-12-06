@@ -14,7 +14,8 @@ use crate::domain::conversation::message::{
 use crate::domain::conversation::usage::{context_pressure, format_token_count, UsageRecord};
 use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{
-    BackgroundSubagentRequest, BackgroundSubagentSpawner, ConfirmFn, EventCallback, TurnEvent,
+    BackgroundSubagentRequest, BackgroundSubagentSpawner, ConfirmFn, EventCallback, LlmPort,
+    TurnEvent,
 };
 use anyhow::Result;
 use futures_util::future::join_all;
@@ -32,6 +33,25 @@ fn format_bg_tag(id: usize) -> String {
         format!("BG#{} (#{id})", id - 100)
     } else {
         format!("#{id}")
+    }
+}
+
+/// Ambil argumen delegate_task (provider/model) dari argumen tool `subagent`.
+fn subagent_delegate_args(args: &serde_json::Value) -> Option<(Option<String>, Option<String>)> {
+    let p = args
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let m = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if p.is_none() && m.is_none() {
+        None
+    } else {
+        Some((p, m))
     }
 }
 
@@ -136,6 +156,16 @@ fn handle_subagent_control_or_bg(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let provider = args
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let req = BackgroundSubagentRequest {
         role: role.clone(),
         task,
@@ -143,10 +173,20 @@ fn handle_subagent_control_or_bg(
         cwd: cwd.to_path_buf(),
         sandbox,
         mode,
+        provider,
+        model,
+    };
+    let delegate_note = if req.provider.is_some() || req.model.is_some() {
+        format!(
+            " pada {}",
+            req.provider.as_deref().unwrap_or("provider yang sama")
+        )
+    } else {
+        String::new()
     };
     Some(match spawner.spawn(req) {
         Ok(id) => Ok(format!(
-            "✓ Subagent {} [{role}] berjalan di background. User tetap bisa mengirim prompt baru dan memantau progres live via Ctrl+O atau `/subagents`; hasilnya akan masuk otomatis saat selesai.",
+            "✓ Subagent {} [{role}]{delegate_note} berjalan di background. User tetap bisa mengirim prompt baru dan memantau progres live via Ctrl+O atau `/subagents`; hasilnya akan masuk otomatis saat selesai.",
             format_bg_tag(id)
         )),
         Err(e) => Ok(format!("ERROR: gagal menjalankan background subagent: {e}")),
@@ -462,6 +502,7 @@ async fn run_turn_inner(
             let sandbox = session.sandbox;
             let mode = session.permission_mode;
             let client_ref = session.client.as_ref();
+            let factory_ref = session.ports.llm_factory.as_ref();
             let ctx_ref = session.ports.project_context.as_ref();
             let bg_spawner = session.bg_subagent_spawner.as_deref();
             let ev_mutex = std::sync::Mutex::new(&mut *on_event);
@@ -503,10 +544,27 @@ async fn run_turn_inner(
                                 });
                             }
                         };
+                        // delegate_task: provider/model override untuk subagent paralel.
+                        let sub_client: Option<std::sync::Arc<dyn LlmPort>> =
+                            match subagent_delegate_args(args) {
+                                Some((p, m)) => match factory_ref.create(p, m).await {
+                                    Ok(c) => Some(c),
+                                    Err(e) => {
+                                        return (
+                                            Err(format!("ERROR: delegate gagal: {e}")),
+                                            UsageRecord::default(),
+                                            t0.elapsed().as_millis() as u64,
+                                        );
+                                    }
+                                },
+                                None => None,
+                            };
+                        let client_used: &dyn LlmPort =
+                            sub_client.as_deref().unwrap_or(client_ref);
                         run_readonly_subagent(
                             args,
                             cwd,
-                            client_ref,
+                            client_used,
                             ctx_ref,
                             adapters_ref,
                             mode,
@@ -633,21 +691,39 @@ async fn run_turn_inner(
                                 });
                             }
                         };
-                        run_worker_subagent(
-                            &args,
-                            &session.cwd,
-                            session.sandbox,
-                            &session.permissions,
-                            session.permission_mode,
-                            session.client.as_ref(),
-                            session.ports.project_context.as_ref(),
-                            &adapters,
-                            confirm,
-                            Some(&mut before_write),
-                            Some(&mut out_cb),
-                            Some(&sub_cb),
-                        )
-                        .await
+                        // delegate_task: provider/model override → client LLM khusus child;
+                        // tanpa override → client sesi induk.
+                        let delegate: Result<Option<std::sync::Arc<dyn LlmPort>>, String> =
+                            match subagent_delegate_args(&args) {
+                                Some((p, m)) => session
+                                    .delegate_client(p.as_deref(), m.as_deref())
+                                    .await
+                                    .map_err(|e| format!("ERROR: delegate gagal: {e}")),
+                                None => Ok(None),
+                            };
+                        match delegate {
+                            Err(msg) => (Err(msg), UsageRecord::default()),
+                            Ok(sub_client) => {
+                                let client_ref: &dyn LlmPort = sub_client
+                                    .as_deref()
+                                    .unwrap_or_else(|| session.client.as_ref());
+                                run_worker_subagent(
+                                    &args,
+                                    &session.cwd,
+                                    session.sandbox,
+                                    &session.permissions,
+                                    session.permission_mode,
+                                    client_ref,
+                                    session.ports.project_context.as_ref(),
+                                    &adapters,
+                                    confirm,
+                                    Some(&mut before_write),
+                                    Some(&mut out_cb),
+                                    Some(&sub_cb),
+                                )
+                                .await
+                            }
+                        }
                     } else {
                         (
                             execute_tool(

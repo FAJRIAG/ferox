@@ -440,6 +440,18 @@ async fn os_sandbox_streaming_timeout_and_seatbelt() {
 
 struct StubLlm(Mutex<String>);
 
+struct StubLlmFactory;
+#[async_trait]
+impl ferox::domain::ports::LlmFactoryPort for StubLlmFactory {
+    async fn create(
+        &self,
+        _provider: Option<String>,
+        _model: Option<String>,
+    ) -> Result<Arc<dyn LlmPort>> {
+        Ok(Arc::new(StubLlm(Mutex::new("stub-delegate".into()))))
+    }
+}
+
 #[async_trait]
 impl LlmPort for StubLlm {
     fn base_url(&self) -> &str { "memory://stub" }
@@ -628,6 +640,7 @@ async fn application_in_memory_di_turn_and_slash_commands() {
             config: cfg.clone(),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,
@@ -758,6 +771,7 @@ async fn durable_queue_roundtrip_and_slash_commands() {
         config: cfg.clone(),
         updater: Arc::new(StubUpdater),
         worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
     };
     let mut session = AgentSession::new(
         Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
@@ -824,6 +838,15 @@ async fn durable_queue_roundtrip_and_slash_commands() {
     assert_eq!(s2.queued_count(), 0);
     let r2 = dispatch_slash_command(&mut s2, "/queue run", Surface::Repl).await;
     assert!(matches!(r2, SlashAction::Message { .. }), "kosong={r2:?}");
+
+    // 8. delegate_task: override provider/model memakai factory; tanpa override → client sesi.
+    let via_factory = session
+        .delegate_client(Some("deepseek"), Some("deepseek-chat"))
+        .await
+        .unwrap();
+    assert!(via_factory.is_some(), "override harus memakai LlmFactoryPort");
+    let inherit = session.delegate_client(None, None).await.unwrap();
+    assert!(inherit.is_none(), "tanpa override harus mewarisi client sesi");
 }
 
 #[tokio::test]
@@ -963,6 +986,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,
@@ -1184,6 +1208,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,
@@ -1279,6 +1304,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,
@@ -1502,6 +1528,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         Some(Arc::new(Mutex::new(FileCheckpointStore::with_dir(
             "subtest",
@@ -1898,6 +1925,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,
@@ -2266,6 +2294,7 @@ async fn audit_domain_and_application_regressions() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
             worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
         },
         None,
         None,

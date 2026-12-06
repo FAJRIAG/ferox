@@ -6,6 +6,7 @@ use crate::domain::ports::{
 };
 use crate::infrastructure::config::file_config_store::FileConfigStore;
 use crate::infrastructure::config::providers::resolve_provider;
+use crate::infrastructure::llm::factory::PrefsLlmFactory;
 use crate::infrastructure::llm::openai_client::OpenAiClient;
 use crate::infrastructure::mcp::stdio_mcp_manager::StdioMcpManager;
 use crate::infrastructure::persistence::file_checkpoint_repo::FileCheckpointStore;
@@ -35,6 +36,7 @@ pub fn create_default_ports() -> SessionPorts {
         config: Arc::new(FileConfigStore),
         updater: Arc::new(GithubUpdater::new()),
         worktrees: Arc::new(GitWorktree),
+        llm_factory: Arc::new(PrefsLlmFactory),
     }
 }
 

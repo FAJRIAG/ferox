@@ -11,7 +11,7 @@ use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
 use crate::domain::policy::security::{PermissionMode, PermissionRules};
 use crate::domain::ports::{
     BackgroundSubagentSpawner, CheckpointSummary, ConfigStorePort, FsToolsPort,
-    LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
+    LlmFactoryPort, LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
     SkillRegistryPort, SkillRepoPort, SharedCheckpoints, UndoOutcome, UpdaterPort, WebClientPort,
     WorktreeInfo, WorktreePort,
 };
@@ -34,6 +34,8 @@ pub struct SessionPorts {
     pub config: Arc<dyn ConfigStorePort>,
     pub updater: Arc<dyn UpdaterPort>,
     pub worktrees: Arc<dyn WorktreePort>,
+    /// Pabrik client LLM untuk delegate_task (provider/model per subagent).
+    pub llm_factory: Arc<dyn LlmFactoryPort>,
 }
 
 pub struct ResumeResult {
@@ -387,6 +389,26 @@ impl AgentSession {
     /// Bersihkan referensi worktree basi.
     pub async fn worktree_prune(&self) -> Result<String> {
         self.ports.worktrees.prune(&self.cwd).await
+    }
+
+    /// Client LLM untuk subagent delegate (provider/model override).
+    /// Tanpa override → `None` (pemanggil memakai client sesi).
+    pub async fn delegate_client(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Option<Arc<dyn LlmPort>>> {
+        let p = provider.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let m = model.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if p.is_none() && m.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.ports
+                .llm_factory
+                .create(p.map(String::from), m.map(String::from))
+                .await?,
+        ))
     }
 
     /// Pindahkan item antrean dari posisi ke posisi (1-based).

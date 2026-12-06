@@ -136,8 +136,7 @@ struct TuiBgSubagentSpawner {
     tx: mpsc::UnboundedSender<BgMessage>,
     client: Arc<dyn LlmPort>,
     ports: SessionPorts,
-    permissions: Arc<Mutex<PermissionRules>>,
-    /// Checkpoint store sesi induk — BG worker melaporkan setiap tulisan
+    permissions: Arc<Mutex<PermissionRules>>,    /// Checkpoint store sesi induk — BG worker melaporkan setiap tulisan
     /// file-nya agar tetap dapat dipulihkan via `/undo`.
     checkpoints: Option<SharedCheckpoints>,
     next_id: Arc<AtomicUsize>,
@@ -284,6 +283,30 @@ impl BackgroundSubagentSpawner for TuiBgSubagentSpawner {
             if let Some(ref sk) = req.skill {
                 args["skill"] = json!(sk);
             }
+            // delegate_task: subagent background bisa berjalan di provider/model lain.
+            let client = if req.provider.is_some() || req.model.is_some() {
+                match ports.llm_factory.create(req.provider.clone(), req.model.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::TurnEv(TurnEvent::SubagentProgress {
+                            id,
+                            role: role.clone(),
+                            task: task_short.clone(),
+                            round: 0,
+                            status: format!("gagal: {e}"),
+                            detail: Some(format!("r0 ✗ gagal: {e}")),
+                            done: true,
+                            error: true,
+                        }));
+                        if let Ok(mut map) = running_done.lock() {
+                            map.remove(&id);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                client
+            };
             let adapters = ToolAdapters {
                 fs: ports.fs_tools.as_ref(),
                 shell: ports.shell.as_ref(),
