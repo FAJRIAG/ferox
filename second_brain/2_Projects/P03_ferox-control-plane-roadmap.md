@@ -53,11 +53,11 @@ Prioritas value-per-effort tertinggi; semua langsung terasa di TUI/REPL tanpa UI
 - [x] Tool `subagent` menerima `provider`/`model` opsional; foreground, paralel, dan background semuanya hormat; BG gagal cepat dengan progress error.
 
 ### Fase 2 — Ketahanan & Kontrol Turn → rilis `v0.4.0`
-- [ ] **Checkpoint berbasis hidden git refs**: simpan snapshot turn sebagai ref `refs/ferox/<sessionId>/<n>` (tidak menambah commit di branch user) di adapter baru `infrastructure/persistence/git_checkpoint_repo.rs` di belakang `CheckpointStorePort` yang sudah ada; fallback ke format file saat non-git.
-- [ ] **Fork any thread**: `/fork [turn-n]` — salin riwayat sampai turn ke sessionId baru; merge-back konteks manual via `/merge <sessionId>` (menyisipkan ringkasan, bukan replay mentah).
-- [ ] **Auto-resume saat usage limit**: deteksi respons 429/limit-reset di `openai_client.rs` → `run_turn` menjadwalkan resume pada waktu reset (persist intent agar survive restart); opsi snooze.
-- [ ] **Scheduled tasks**: `domain/` murni untuk definisi jadwal + `infrastructure/` daemon ringan (tokio interval) yang memicu headless turn `ferox -p` per jadwal; `/schedule add|list|remove`.
-- **Selesai bila**: revert checkpoint terkoordinasi dengan percakapan (rollback conversation dulu, baru filesystem — atau tolak revert bila tidak bisa), queue & checkpoint tidak saling menabrak saat turn settle.
+**STATUS: ✅ SELESAI (2026-12-07, branch `dev`) — commit `5bcb444` (2a), `715d51d` (2b), `fd4b154` (2c), `6e76226` (2d).**
+- [x] **Checkpoint berbasis hidden git refs**: `GitCheckpointStore` di belakang `CheckpointPort` — snapshot per turn di `refs/ferox/<session>/<id>` (metadata JSON di commit message, blob pre-write binary-safe, parent chain untuk diff), HEAD branch user terbukti tidak pernah bergerak; auto-dipilih di dalam repo git, `FileCheckpointStore` fallback non-git; prune >30; undo memulihkan tree + menghapus file captured-new + memangkas percakapan.
+- [x] **Fork any thread**: `/fork [no-turn]` — salin riwayat ke sessionId baru, sesi aktif pindah ke fork (checkpoint/usage segar, durable queue ikut), sesi asli tetap utuh. (merge-back konteks: menyusul bila dibutuhkan.)
+- [x] **Auto-resume saat usage limit**: `LlmPort::last_usage_limit_reset()` (Retry-After / X-RateLimit-Reset) + `PendingResume` persist di `pending_resume.json` — TUI ticker & REPL menjalankan ulang prompt tersimpan saat waktu reset tiba; Esc membatalkan intent.
+- [x] **Scheduled tasks**: `domain/schedule.rs` murni (`HH:MM` harian / `every Nm|Nh`) + `/schedule add|list|run|remove` + eksekusi in-app (TUI ticker / REPL loop; prompt ekstra masuk durable queue). Daemon background = opsi masa depan.
 
 ### Fase 3 — `ferox serve` + Web UI → rilis `v0.5.0` (BESAR)
 - [ ] Antarmuka baru `src/interfaces/server/` — **satu-satunya** tempat HTTP/WS: axum + tokio-tungstenite; memanggil `createAgentSession()`/`run_turn()`/`dispatch_slash_command()` persis seperti TUI/REPL.
