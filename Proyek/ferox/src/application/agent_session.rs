@@ -13,12 +13,13 @@ use crate::domain::ports::{
     BackgroundSubagentSpawner, CheckpointSummary, ConfigStorePort, FsToolsPort,
     LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
     SkillRegistryPort, SkillRepoPort, SharedCheckpoints, UndoOutcome, UpdaterPort, WebClientPort,
+    WorktreeInfo, WorktreePort,
 };
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub struct SessionPorts {
     pub web: Arc<dyn WebClientPort>,
     pub config: Arc<dyn ConfigStorePort>,
     pub updater: Arc<dyn UpdaterPort>,
+    pub worktrees: Arc<dyn WorktreePort>,
 }
 
 pub struct ResumeResult {
@@ -361,6 +363,30 @@ impl AgentSession {
             }
             q.remove(position - 1)
         })
+    }
+
+    /// Buat (atau pakai ulang) worktree isolasi untuk sesi ini.
+    pub async fn worktree_create(&self) -> Result<PathBuf> {
+        self.ports.worktrees.create(&self.id, &self.cwd).await
+    }
+
+    /// Daftar worktree repo saat ini.
+    pub async fn worktree_list(&self) -> Result<Vec<WorktreeInfo>> {
+        self.ports.worktrees.list(&self.cwd).await
+    }
+
+    /// Hapus worktree ke-`position` (1-based) dari daftar.
+    pub async fn worktree_remove(&self, position: usize) -> Result<String> {
+        let list = self.worktree_list().await?;
+        let item = list
+            .get(position.saturating_sub(1))
+            .ok_or_else(|| anyhow::anyhow!("nomor worktree tidak valid (1-{})", list.len()))?;
+        self.ports.worktrees.remove(Path::new(&item.path)).await
+    }
+
+    /// Bersihkan referensi worktree basi.
+    pub async fn worktree_prune(&self) -> Result<String> {
+        self.ports.worktrees.prune(&self.cwd).await
     }
 
     /// Pindahkan item antrean dari posisi ke posisi (1-based).

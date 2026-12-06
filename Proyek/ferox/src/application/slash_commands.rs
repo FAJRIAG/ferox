@@ -118,6 +118,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: true,
     },
     SlashCommandSpec {
+        name: "/worktree",
+        args: "[new|list|remove|prune]",
+        description: "Isolasi kerja di git worktree terpisah per sesi",
+        category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         args: "",
         description: "Daftar sesi percakapan tersimpan",
@@ -270,6 +277,7 @@ pub fn format_help(surface: Surface) -> String {
         "/sandbox [on|off] status/toggle sandbox run_bash",
         "/mode [m]         mode izin: supervised / auto-edit / auto (full access)",
         "/queue [aksi]    antrean durable: add/run/remove/move/clear",
+        "/worktree [aksi]  isolasi kerja: new/list/remove/prune (git)",
         "/sessions         daftar sesi tersimpan",
         "/resume [no|id]   lanjutkan sesi sebelumnya",
         "/checkpoints      daftar checkpoint file yang bisa di-undo",
@@ -924,6 +932,104 @@ pub async fn dispatch_slash_command(
             }
             other => SlashAction::Message {
                 output: format!("sub-perintah tidak dikenal \"{other}\" — gunakan: list | add | run | remove | move | clear"),
+                tone: Tone::Warn,
+            },
+        };
+    }
+
+    if text == "/worktree" || text.starts_with("/worktree ") {
+        let sub = text["/worktree".len()..].trim();
+        let (verb, arg) = match sub.split_once(' ') {
+            Some((v, a)) => (v.trim().to_lowercase(), a.trim()),
+            None => (if sub.is_empty() { "list".to_string() } else { sub.to_lowercase() }, ""),
+        };
+        return match verb.as_str() {
+            "new" | "create" => match session.worktree_create().await {
+                Ok(path) => {
+                    let prev = session.cwd.clone();
+                    session.change_dir(path.clone());
+                    SlashAction::Message {
+                        output: format!(
+                            "✓ worktree siap: {}\nbranch: ferox/{}\ncwd sesi pindah ke sini (kembali dengan `/cd {}`)",
+                            path.display(),
+                            session.id,
+                            prev.display()
+                        ),
+                        tone: Tone::Success,
+                    }
+                }
+                Err(e) => SlashAction::Message {
+                    output: format!("ERROR: {e}"),
+                    tone: Tone::Error,
+                },
+            },
+            "list" | "" => match session.worktree_list().await {
+                Ok(list) if list.is_empty() => SlashAction::Message {
+                    output: "belum ada worktree — `/worktree new` untuk membuat".to_string(),
+                    tone: Tone::Info,
+                },
+                Ok(list) => {
+                    let body = list
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| {
+                            let cur = if w.path == session.cwd.to_string_lossy() { " ← saat ini" } else { "" };
+                            format!(
+                                "{:>2}. [{}] {} {}{}",
+                                i + 1,
+                                if w.branch.is_empty() { w.head.clone() } else { w.branch.clone() },
+                                w.head,
+                                w.path,
+                                cur
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    SlashAction::Message {
+                        output: format!("worktree repo ini:\n{body}\n\n`/worktree new` buat baru · `/worktree remove <no>` hapus · `/worktree prune` bersihkan"),
+                        tone: Tone::Info,
+                    }
+                }
+                Err(e) => SlashAction::Message {
+                    output: format!("ERROR: {e}"),
+                    tone: Tone::Error,
+                },
+            },
+            "remove" | "rm" => {
+                let pos = arg.parse::<usize>().ok();
+                match pos {
+                    Some(p) => match session.worktree_remove(p).await {
+                        Ok(msg) => SlashAction::Message {
+                            output: format!("✓ {msg}"),
+                            tone: Tone::Success,
+                        },
+                        Err(e) => SlashAction::Message {
+                            output: format!("ERROR: {e}"),
+                            tone: Tone::Error,
+                        },
+                    },
+                    None => SlashAction::Message {
+                        output: "ERROR: gunakan `/worktree remove <no>` (nomor dari `/worktree list`)".to_string(),
+                        tone: Tone::Warn,
+                    },
+                }
+            }
+            "prune" => match session.worktree_prune().await {
+                Ok(msg) => SlashAction::Message {
+                    output: if msg.trim().is_empty() {
+                        "✓ tidak ada referensi worktree basi".to_string()
+                    } else {
+                        format!("✓ pruned:\n{msg}")
+                    },
+                    tone: Tone::Success,
+                },
+                Err(e) => SlashAction::Message {
+                    output: format!("ERROR: {e}"),
+                    tone: Tone::Error,
+                },
+            },
+            other => SlashAction::Message {
+                output: format!("sub-perintah tidak dikenal \"{other}\" — gunakan: new | list | remove | prune"),
                 tone: Tone::Warn,
             },
         };

@@ -28,3 +28,8 @@ pub fn sessions_dir() -> PathBuf {
 pub fn checkpoints_dir() -> PathBuf {
     config_dir().join("checkpoints")
 }
+
+/// Direktori worktree git per sesi (`thread per worktree`).
+pub fn worktrees_dir() -> PathBuf {
+    config_dir().join("worktrees")
+}

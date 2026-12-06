@@ -172,6 +172,28 @@ pub trait CheckpointPort: Send + Sync {
 /// checkpoint turn induk yang sedang aktif (dapat dipulihkan via `/undo`).
 pub type SharedCheckpoints = Arc<Mutex<dyn CheckpointPort>>;
 
+/// Metadata satu git worktree (hasil `git worktree list --porcelain`).
+#[derive(Debug, Clone)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+}
+
+/// Port isolasi thread-per-worktree: ferox membuat worktree git per sesi
+/// agar beberapa agent bisa bekerja paralel tanpa saling menimpa.
+#[async_trait]
+pub trait WorktreePort: Send + Sync {
+    /// Buat (atau pakai ulang) worktree untuk sesi; branch `ferox/<session_id>`.
+    async fn create(&self, session_id: &str, repo_cwd: &Path) -> Result<PathBuf>;
+    /// Daftar worktree milik repo di `repo_cwd`.
+    async fn list(&self, repo_cwd: &Path) -> Result<Vec<WorktreeInfo>>;
+    /// Hapus worktree pada `path` (git menolak bila masih ada perubahan).
+    async fn remove(&self, path: &Path) -> Result<String>;
+    /// Bersihkan referensi admin worktree yang direktorinya sudah hilang.
+    async fn prune(&self, repo_cwd: &Path) -> Result<String>;
+}
+
 pub trait ConfigStorePort: Send + Sync {
     fn load_preferences(&self) -> UserPreferences;
     fn save_preferences(&self, prefs: &UserPreferences);

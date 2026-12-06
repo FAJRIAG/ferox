@@ -572,6 +572,22 @@ impl ConfigStorePort for StubConfig {
     fn append_history(&self, _entry: &str) {}
 }
 struct StubUpdater;
+struct StubWorktree;
+#[async_trait]
+impl ferox::domain::ports::WorktreePort for StubWorktree {
+    async fn create(&self, _session_id: &str, _repo_cwd: &Path) -> Result<std::path::PathBuf> {
+        Ok(std::path::PathBuf::from("/virtual/.ferox-wt"))
+    }
+    async fn list(&self, _repo_cwd: &Path) -> Result<Vec<ferox::domain::ports::WorktreeInfo>> {
+        Ok(vec![])
+    }
+    async fn remove(&self, _path: &Path) -> Result<String> {
+        Ok("ok".into())
+    }
+    async fn prune(&self, _repo_cwd: &Path) -> Result<String> {
+        Ok(String::new())
+    }
+}
 #[async_trait]
 impl UpdaterPort for StubUpdater {
     async fn check_update(&self, _force: bool) -> Result<Option<UpdateInfo>> {
@@ -611,6 +627,7 @@ async fn application_in_memory_di_turn_and_slash_commands() {
             web: Arc::new(StubWeb),
             config: cfg.clone(),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,
@@ -660,6 +677,73 @@ async fn application_in_memory_di_turn_and_slash_commands() {
 }
 
 #[tokio::test]
+async fn worktree_create_list_remove_roundtrip() {
+    use ferox::domain::ports::WorktreePort;
+    use ferox::infrastructure::tools::git_worktree::GitWorktree;
+    let repo = std::env::temp_dir().join(format!("ferox-wt-repo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&repo);
+    fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} gagal: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    fs::write(repo.join("a.txt"), "hi").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let wt = GitWorktree;
+    let sid = format!("wt{}test", std::process::id());
+    let path = wt.create(&sid, &repo).await.unwrap();
+    assert!(path.exists(), "worktree harus tercipta di {}", path.display());
+    assert!(path.join(".git").exists());
+
+    // create idempotent
+    let path2 = wt.create(&sid, &repo).await.unwrap();
+    assert_eq!(path, path2);
+
+    let list = wt.list(&repo).await.unwrap();
+    assert_eq!(list.len(), 2, "main + worktree: {list:?}");
+    assert!(list.iter().any(|w| w.branch == format!("ferox/{sid}")));
+
+    // Menulis di worktree TIDAK mengotori checkout utama (inti isolasi thread).
+    fs::write(path.join("a.txt"), "di worktree").unwrap();
+    let status_main = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(status_main.trim().is_empty(), "repo utama harus bersih: {status_main}");
+
+    // git menolak menghapus worktree yang masih kotor.
+    assert!(wt.remove(&path).await.is_err(), "remove harus ditolak saat kotor");
+    fs::write(path.join("a.txt"), "hi").unwrap();
+    wt.remove(&path).await.unwrap();
+    let list2 = wt.list(&repo).await.unwrap();
+    assert_eq!(list2.len(), 1, "worktree harus hilang dari daftar");
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(ferox::infrastructure::config::paths::worktrees_dir().join(&sid));
+}
+
+#[tokio::test]
 async fn durable_queue_roundtrip_and_slash_commands() {
     let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
     let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
@@ -673,6 +757,7 @@ async fn durable_queue_roundtrip_and_slash_commands() {
         web: Arc::new(StubWeb),
         config: cfg.clone(),
         updater: Arc::new(StubUpdater),
+        worktrees: Arc::new(StubWorktree),
     };
     let mut session = AgentSession::new(
         Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
@@ -877,6 +962,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,
@@ -1097,6 +1183,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,
@@ -1191,6 +1278,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,
@@ -1413,6 +1501,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         Some(Arc::new(Mutex::new(FileCheckpointStore::with_dir(
             "subtest",
@@ -1808,6 +1897,7 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,
@@ -2175,6 +2265,7 @@ async fn audit_domain_and_application_regressions() {
             web: Arc::new(StubWeb),
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
         },
         None,
         None,

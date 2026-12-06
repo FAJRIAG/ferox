@@ -14,6 +14,7 @@ use crate::infrastructure::skills::file_skill_repo::FileSkillRepo;
 use crate::infrastructure::skills::project_context::FileProjectContext;
 use crate::infrastructure::skills::skills_sh_registry::SkillsShRegistry;
 use crate::infrastructure::tools::fs_tools::StdFsTools;
+use crate::infrastructure::tools::git_worktree::GitWorktree;
 use crate::infrastructure::tools::os_sandbox::OsShellRunner;
 use crate::infrastructure::tools::web_client::ReqwestWebClient;
 use crate::infrastructure::updater::github_updater::GithubUpdater;
@@ -33,6 +34,7 @@ pub fn create_default_ports() -> SessionPorts {
         web: Arc::new(ReqwestWebClient::new()),
         config: Arc::new(FileConfigStore),
         updater: Arc::new(GithubUpdater::new()),
+        worktrees: Arc::new(GitWorktree),
     }
 }
 
