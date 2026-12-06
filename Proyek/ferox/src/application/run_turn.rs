@@ -217,9 +217,27 @@ pub async fn run_turn(
     }
     session.messages.push(ChatMessage::user(user_text));
 
-    let outcome = run_turn_inner(session, stream, auto_save, confirm, &mut *on_event).await;
+    let mut steered_log: Vec<String> = Vec::new();
+    let outcome = run_turn_inner(
+        session,
+        stream,
+        auto_save,
+        confirm,
+        &mut *on_event,
+        &mut steered_log,
+    )
+    .await;
     if outcome.is_err() {
         rollback_turn_to(&mut session.messages, convo_len);
+        // Steered message dari turn gagal dikembalikan ke antrean durable
+        // (urutan asli dipertahankan) agar tidak hilang & bisa di-retry.
+        if !steered_log.is_empty() {
+            if let Ok(mut q) = session.steer_queue.lock() {
+                for t in steered_log.iter().rev() {
+                    q.push_front(t.clone());
+                }
+            }
+        }
     }
     if let Some(cp) = session.checkpoints.as_ref() {
         if let Ok(mut cp) = cp.lock() {
@@ -235,6 +253,7 @@ async fn run_turn_inner(
     auto_save: bool,
     confirm: ConfirmFn<'_>,
     on_event: EventCallback<'_>,
+    steered_log: &mut Vec<String>,
 ) -> Result<TurnOutcome> {
     let max_rounds = session.max_rounds; // 0 = unlimited
     let mut last_err_sig = String::new();
@@ -255,16 +274,19 @@ async fn run_turn_inner(
         let round_no = round + 1;
         round = round_no;
 
-        // Auto-compact & steering prompt pengguna di sela giliran panjang
+        // Auto-compact & steering prompt pengguna di sela giliran panjang.
+        // Teks yang di-steer dicatat di `steered_log` agar bisa dikembalikan
+        // ke antrean durable bila turn gagal & di-rollback.
         if round_no > 1 {
             let steered: Vec<String> = session
                 .steer_queue
                 .lock()
                 .map(|mut q| q.drain(..).collect())
                 .unwrap_or_default();
-            for q in steered {
+            for q in &steered {
                 let trimmed = q.trim();
                 if !trimmed.is_empty() {
+                    steered_log.push(trimmed.to_string());
                     session.messages.push(ChatMessage::user(trimmed));
                     on_event(TurnEvent::SteeredUserMessage(trimmed.to_string()));
                 }

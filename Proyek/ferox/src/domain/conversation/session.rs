@@ -14,6 +14,9 @@ pub struct SessionRecord {
     pub model: String,
     pub updated_at: i64,
     pub messages: Vec<ChatMessage>,
+    /// Antrean pesan yang belum dieksekusi (durable queue — survive restart).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

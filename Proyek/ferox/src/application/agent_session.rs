@@ -38,6 +38,8 @@ pub struct ResumeResult {
     pub ok: bool,
     pub id: String,
     pub turns: usize,
+    /// Jumlah pesan durable queue yang dimuat bersama sesi.
+    pub queued: usize,
     pub reason: String,
 }
 
@@ -250,12 +252,18 @@ impl AgentSession {
         if !force && !self.messages.iter().any(|m| m.role == "user") {
             return;
         }
+        let queued = self
+            .steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
         let rec = SessionRecord {
             id: self.id.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             model: self.client.model(),
             updated_at: Utc::now().timestamp_millis(),
             messages: self.messages.clone(),
+            queued,
         };
         let _ = self.ports.sessions.save(&rec);
     }
@@ -287,6 +295,7 @@ impl AgentSession {
                 ok: false,
                 id: String::new(),
                 turns: 0,
+                queued: 0,
                 reason: format!("sesi \"{key}\" tidak ditemukan"),
             };
         };
@@ -309,12 +318,70 @@ impl AgentSession {
                 cp.reset(&self.id);
             }
         }
+        // Durable queue: antrean yang tersimpan ikut dimuat kembali — MENUNGGU
+        // konfirmasi (tidak auto-jalan); jalankan via `/queue run` atau prompt baru.
+        if let Ok(mut q) = self.steer_queue.lock() {
+            *q = loaded.queued.into_iter().collect();
+        }
         self.usage.reset();
         ResumeResult {
             ok: true,
             id: self.id.clone(),
             turns: count_user_turns(&self.messages),
+            queued: self.queued_count(),
             reason: String::new(),
+        }
+    }
+
+    /// Jumlah pesan dalam antrean durable.
+    pub fn queued_count(&self) -> usize {
+        self.steer_queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Snapshot isi antrean (untuk `/queue` & pengujian).
+    pub fn queue_snapshot(&self) -> Vec<String> {
+        self.steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Tambahkan pesan ke antrean durable.
+    pub fn enqueue(&self, text: &str) {
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.push_back(text.to_string());
+        }
+    }
+
+    /// Hapus item antrean berdasarkan posisi 1-based; kembalikan teks yang dihapus.
+    pub fn queue_remove(&self, position: usize) -> Option<String> {
+        self.steer_queue.lock().ok().and_then(|mut q| {
+            if position == 0 || position > q.len() {
+                return None;
+            }
+            q.remove(position - 1)
+        })
+    }
+
+    /// Pindahkan item antrean dari posisi ke posisi (1-based).
+    pub fn queue_move(&self, from: usize, to: usize) -> bool {
+        let Ok(mut q) = self.steer_queue.lock() else {
+            return false;
+        };
+        if from == 0 || to == 0 || from > q.len() || to > q.len() || from == to {
+            return false;
+        }
+        let Some(item) = q.remove(from - 1) else {
+            return false;
+        };
+        q.insert(to - 1, item);
+        true
+    }
+
+    /// Kosongkan antrean durable.
+    pub fn queue_clear(&self) {
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.clear();
         }
     }
 

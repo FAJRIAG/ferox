@@ -660,6 +660,88 @@ async fn application_in_memory_di_turn_and_slash_commands() {
 }
 
 #[tokio::test]
+async fn durable_queue_roundtrip_and_slash_commands() {
+    let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
+    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
+    let ports = || SessionPorts {
+        sessions: sessions.clone(),
+        skills: Arc::new(StubSkills),
+        skill_registry: Arc::new(StubSkillRegistry),
+        project_context: Arc::new(StubCtx),
+        fs_tools: Arc::new(StubFs),
+        shell: Arc::new(StubShell),
+        web: Arc::new(StubWeb),
+        config: cfg.clone(),
+        updater: Arc::new(StubUpdater),
+    };
+    let mut session = AgentSession::new(
+        Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
+        "/virtual".into(),
+        false,
+        ports(),
+        None,
+        None,
+    );
+
+    // 1. /queue add
+    let a = dispatch_slash_command(&mut session, "/queue add kerjakan tugas A", Surface::Repl).await;
+    let SlashAction::Message { output, .. } = &a else {
+        panic!("expected Message, got {a:?}")
+    };
+    assert!(output.contains("masuk antrean"), "output={output}");
+    dispatch_slash_command(&mut session, "/queue add tugas B", Surface::Repl).await;
+    dispatch_slash_command(&mut session, "/queue add tugas C", Surface::Repl).await;
+    assert_eq!(session.queued_count(), 3);
+
+    // 2. /queue list
+    let l = dispatch_slash_command(&mut session, "/queue", Surface::Repl).await;
+    let SlashAction::Message { output, .. } = l else {
+        panic!("expected Message")
+    };
+    assert!(output.contains("tugas A") && output.contains("tugas C"), "list={output}");
+
+    // 3. reorder
+    assert!(session.queue_move(3, 1));
+    assert_eq!(session.queue_snapshot()[0], "tugas C");
+    assert!(!session.queue_move(0, 1));
+
+    // 4. durable roundtrip: save → sesi baru → resume memuat antrean (menunggu, tidak auto-jalan)
+    session.save(true);
+    let id = session.id.clone();
+    let mut s2 = AgentSession::new(
+        Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
+        "/virtual".into(),
+        false,
+        ports(),
+        None,
+        None,
+    );
+    let res = s2.resume(&id);
+    assert!(res.ok, "resume={}", res.reason);
+    assert_eq!(res.queued, 3, "antrean harus survive restart");
+    assert_eq!(s2.queue_snapshot()[0], "tugas C");
+
+    // 5. /queue run → RunPrompt mem-pop item pertama
+    let r = dispatch_slash_command(&mut s2, "/queue run", Surface::Repl).await;
+    assert!(
+        matches!(r, SlashAction::RunPrompt { ref text, .. } if text == "tugas C"),
+        "run={r:?}"
+    );
+    assert_eq!(s2.queued_count(), 2);
+
+    // 6. remove (valid & invalid)
+    assert_eq!(s2.queue_remove(2).as_deref(), Some("tugas B"));
+    assert!(s2.queue_remove(9).is_none());
+    assert_eq!(s2.queued_count(), 1);
+
+    // 7. clear
+    s2.queue_clear();
+    assert_eq!(s2.queued_count(), 0);
+    let r2 = dispatch_slash_command(&mut s2, "/queue run", Surface::Repl).await;
+    assert!(matches!(r2, SlashAction::Message { .. }), "kosong={r2:?}");
+}
+
+#[tokio::test]
 async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     // 1. Permission rules (deny selalu menang atas allow + wildcard)
     let rules = PermissionRules {

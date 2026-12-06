@@ -475,8 +475,13 @@ pub async fn run_tui(
         let res = session.resume(ref_str);
         if res.ok {
             blocks = messages_to_blocks(&session.messages);
+            let queue_note = if res.queued > 0 {
+                format!(" · {} antrean (`/queue run` untuk menjalankan)", res.queued)
+            } else {
+                String::new()
+            };
             blocks.push(RenderBlock::Assistant {
-                text: format!("sesi dimuat: {} ({} turn)", res.id, res.turns),
+                text: format!("sesi dimuat: {} ({} turn){queue_note}", res.id, res.turns),
             });
         } else {
             blocks.push(RenderBlock::Assistant {
@@ -1232,6 +1237,22 @@ pub async fn run_tui(
                                 SlashAction::SandboxChanged { output } => {
                                     session_slot = Some(session);
                                     blocks.push(RenderBlock::Assistant { text: output });
+                                }
+                                SlashAction::RunPrompt { text, output, .. } => {
+                                    blocks.push(RenderBlock::Assistant { text: output });
+                                    launch_agent_turn(
+                                        session,
+                                        text,
+                                        stream,
+                                        &bg_tx,
+                                        &mut blocks,
+                                        &mut busy,
+                                        &mut busy_started,
+                                        &mut activity,
+                                        &mut active_cancel,
+                                        &mut active_task,
+                                        &mut active_turn_block_base,
+                                    );
                                 }
                                 SlashAction::Cleared { .. } => {
                                     bg_spawner_impl.bump_epoch();

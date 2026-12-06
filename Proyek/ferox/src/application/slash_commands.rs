@@ -40,6 +40,12 @@ pub enum SlashAction {
     ToggleMouseCapture,
     ResetAll,
     SandboxChanged { output: String },
+    /// Jalankan teks antrean sebagai turn baru (dari `/queue run`).
+    RunPrompt {
+        text: String,
+        output: String,
+        tone: Tone,
+    },
     Cleared { output: String },
     HistoryReplaced { output: String, tone: Tone },
     Message { output: String, tone: Tone },
@@ -102,6 +108,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         args: "[supervised|auto-edit|auto]",
         description: "Mode izin: supervised / auto-edit / full access",
         category: "Tools",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/queue",
+        args: "[add|run|remove|move|clear]",
+        description: "Antrean durable: lihat, tambah, jalankan, ubah urutan",
+        category: "Sesi",
         takes_arg: true,
     },
     SlashCommandSpec {
@@ -256,6 +269,7 @@ pub fn format_help(surface: Surface) -> String {
         "/mcp [reload]     status server MCP & daftar tool eksternal",
         "/sandbox [on|off] status/toggle sandbox run_bash",
         "/mode [m]         mode izin: supervised / auto-edit / auto (full access)",
+        "/queue [aksi]    antrean durable: add/run/remove/move/clear",
         "/sessions         daftar sesi tersimpan",
         "/resume [no|id]   lanjutkan sesi sebelumnya",
         "/checkpoints      daftar checkpoint file yang bisa di-undo",
@@ -808,6 +822,108 @@ pub async fn dispatch_slash_command(
                 output: format!(
                     "mode tidak dikenal \"{arg}\" — gunakan: /mode supervised | /mode auto-edit | /mode auto"
                 ),
+                tone: Tone::Warn,
+            },
+        };
+    }
+
+    if text == "/queue" || text.starts_with("/queue ") {
+        let rest = text["/queue".len()..].trim();
+        let (sub, arg) = match rest.split_once(' ') {
+            Some((s, a)) => (s.trim().to_lowercase(), a.trim()),
+            None => (rest.to_lowercase(), ""),
+        };
+        return match sub.as_str() {
+            "" | "list" => {
+                let q = session.queue_snapshot();
+                if q.is_empty() {
+                    SlashAction::Message {
+                        output: "antrean kosong — gunakan `/queue add <teks>` atau kirim prompt saat agent sibuk".to_string(),
+                        tone: Tone::Info,
+                    }
+                } else {
+                    let body = q
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let one = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                            format!("{:>2}. {}", i + 1, one.chars().take(80).collect::<String>())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    SlashAction::Message {
+                        output: format!("antrean durable ({} pesan, survive restart):\n{body}\n\n`/queue run` jalankan pertama · `/queue remove <no>` · `/queue move <dari> <ke>` · `/queue clear`", q.len()),
+                        tone: Tone::Info,
+                    }
+                }
+            }
+            "add" => {
+                if arg.is_empty() {
+                    SlashAction::Message {
+                        output: "ERROR: `/queue add <teks>` butuh teks pesan".to_string(),
+                        tone: Tone::Warn,
+                    }
+                } else {
+                    session.enqueue(arg);
+                    SlashAction::Message {
+                        output: format!(
+                            "✓ masuk antrean ({}) — `/queue` untuk melihat",
+                            session.queued_count()
+                        ),
+                        tone: Tone::Success,
+                    }
+                }
+            }
+            "run" => {
+                match session.queue_remove(1) {
+                    Some(next) => SlashAction::RunPrompt {
+                        text: next,
+                        output: format!("▶ menjalankan antrean (sisa {})", session.queued_count()),
+                        tone: Tone::Info,
+                    },
+                    None => SlashAction::Message {
+                        output: "antrean kosong".to_string(),
+                        tone: Tone::Warn,
+                    },
+                }
+            }
+            "remove" | "rm" => {
+                let pos = arg.parse::<usize>().ok();
+                match pos.and_then(|p| session.queue_remove(p)) {
+                    Some(_) => SlashAction::Message {
+                        output: format!("✓ dihapus — sisa {} pesan", session.queued_count()),
+                        tone: Tone::Success,
+                    },
+                    None => SlashAction::Message {
+                        output: format!("ERROR: nomor antrean tidak valid \"{arg}\""),
+                        tone: Tone::Warn,
+                    },
+                }
+            }
+            "move" | "mv" => {
+                let nums: Vec<usize> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if nums.len() == 2 && session.queue_move(nums[0], nums[1]) {
+                    SlashAction::Message {
+                        output: format!("✓ dipindah {} → {}", nums[0], nums[1]),
+                        tone: Tone::Success,
+                    }
+                } else {
+                    SlashAction::Message {
+                        output: "ERROR: gunakan `/queue move <dari> <ke>` (posisi 1-based valid)".to_string(),
+                        tone: Tone::Warn,
+                    }
+                }
+            }
+            "clear" => {
+                let n = session.queued_count();
+                session.queue_clear();
+                SlashAction::Message {
+                    output: format!("✓ antrean dikosongkan ({} pesan dibuang)", n),
+                    tone: Tone::Success,
+                }
+            }
+            other => SlashAction::Message {
+                output: format!("sub-perintah tidak dikenal \"{other}\" — gunakan: list | add | run | remove | move | clear"),
                 tone: Tone::Warn,
             },
         };

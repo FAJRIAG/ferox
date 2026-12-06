@@ -193,6 +193,7 @@ pub async fn run_repl(
             continue;
         }
 
+        let mut run_override: Option<String> = None;
         match dispatch_slash_command(&mut session, trimmed, Surface::Repl).await {
             SlashAction::Exit => break,
             SlashAction::Model { arg } => {
@@ -238,7 +239,12 @@ pub async fn run_repl(
                 }
                 let r = session.resume(ref_str);
                 if r.ok {
-                    println!("{GREEN}sesi dimuat: {} ({} turn){RESET}", r.id, r.turns);
+                    let queue_note = if r.queued > 0 {
+                        format!(" · {} antrean (`/queue` untuk lihat, `/queue run` jalankan)", r.queued)
+                    } else {
+                        String::new()
+                    };
+                    println!("{GREEN}sesi dimuat: {} ({} turn){queue_note}{RESET}", r.id, r.turns);
                 } else {
                     println!("{RED}{}{RESET}", r.reason);
                 }
@@ -247,6 +253,10 @@ pub async fn run_repl(
             SlashAction::SandboxChanged { output } => {
                 println!("{output}");
                 continue;
+            }
+            SlashAction::RunPrompt { text, output, tone } => {
+                println!("{}", color_tone(tone, &output));
+                run_override = Some(text);
             }
             SlashAction::ToggleMouseCapture
             | SlashAction::SubagentsPrompt
@@ -405,8 +415,9 @@ pub async fn run_repl(
             TurnEvent::Usage(_) => {}
         };
 
+        let prompt_text = run_override.unwrap_or_else(|| trimmed.to_string());
         if let Err(err) =
-            run_turn(&mut session, trimmed, !no_stream, true, &mut confirm, &mut on_event).await
+            run_turn(&mut session, &prompt_text, !no_stream, true, &mut confirm, &mut on_event).await
         {
             if showed_thinking || streamed {
                 println!();
