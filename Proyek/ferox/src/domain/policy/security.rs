@@ -82,14 +82,26 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 cur.clear();
                 continue;
             }
-            if c == '&' && chars.peek() == Some(&'&') {
-                chars.next();
-                let t = cur.trim();
-                if !t.is_empty() {
-                    segs.push(t.to_string());
+            if c == '&' {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        segs.push(t.to_string());
+                    }
+                    cur.clear();
+                    continue;
                 }
-                cur.clear();
-                continue;
+                // `&` tunggal = operator background bila diikuti spasi/tab/akhir
+                // command; `2>&1` dan `&>file` bukan pemisah segmen.
+                if matches!(chars.peek(), None | Some(' ') | Some('\t')) {
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        segs.push(t.to_string());
+                    }
+                    cur.clear();
+                    continue;
+                }
             }
         }
         cur.push(c);
@@ -137,9 +149,28 @@ pub fn matches_command_pattern(command: &str, pattern: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
+/// Isi command substitution (`$(...)` / backtick) — disembunyikan dari split segmen
+/// biasa, jadi harus diekstrak terpisah agar deny/risky check tetap melihatnya.
+fn substitution_payloads(command: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\$\(([^()]*)\)|`([^`]*)`").unwrap())
+        .captures_iter(command)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .filter_map(|m| {
+            let t = m.as_str().trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .collect()
+}
+
 /// Evaluasi kebijakan izin perintah bash (`deny` selalu menang atas `allow`).
 pub fn evaluate_bash_permission(command: &str, rules: &PermissionRules) -> PermissionDecision {
-    let segments = split_shell_segments(command);
+    let mut segments = split_shell_segments(command);
+    segments.extend(substitution_payloads(command));
     for pat in &rules.deny {
         if matches_command_pattern(command, pat)
             || segments.iter().any(|s| matches_command_pattern(s, pat))
@@ -170,7 +201,7 @@ fn risky_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\brm\s+-[rf]|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+/|git\s+push\s+--force|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|\bsudo\b|curl[^|]*\|\s*(ba)?sh",
+            r"\brm\s+-[rf]|\brm\s+--(?:recursive|force)\b|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|chmod\s+-R\s+777\s+/|git\s+push\s+(?:--force(?:-with-lease)?\b|-[a-z]*f\b)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|\bsudo\b|\bcurl\b[^|]*\|\s*(?:ba|z|da|k)?sh\b|\bwget\b[^|]*\|\s*(?:ba|z|da|k)?sh\b|\bfind\s+[^;&|]*-delete\b",
         )
         .unwrap()
     })
