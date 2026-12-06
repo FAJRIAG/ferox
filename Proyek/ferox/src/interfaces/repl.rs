@@ -207,11 +207,29 @@ pub async fn run_repl(
                 guarded
             }
         } else {
-            let guarded = {
-                let mut guard = reader.lock().unwrap();
-                guard.ask(&format!("{CYAN}you> {RESET}"))
-            };
-            guarded
+            // Scheduled tasks (P03 Fase 2d): tugas jatuh tempo dieksekusi sebelum input baru.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut tasks = session.ports.config.load_schedules();
+            let due_idx = tasks
+                .iter()
+                .position(|t| t.enabled && t.next_run_ms <= now_ms);
+            if let Some(idx) = due_idx {
+                let spec = tasks[idx].spec.clone();
+                tasks[idx].last_run_ms = Some(now_ms);
+                tasks[idx].next_run_ms = spec.next_run_after(now_ms);
+                session.ports.config.save_schedules(&tasks);
+                println!(
+                    "{YELLOW}⏰ tugas terjadwal [{}] jatuh tempo — mengeksekusi…{RESET}",
+                    spec.as_str()
+                );
+                Some(tasks[idx].prompt.clone())
+            } else {
+                let guarded = {
+                    let mut guard = reader.lock().unwrap();
+                    guard.ask(&format!("{CYAN}you> {RESET}"))
+                };
+                guarded
+            }
         };
         let Some(line) = input else {
             println!("{DIM}\nstdin ditutup{RESET}");

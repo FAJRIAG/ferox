@@ -3,6 +3,7 @@
 
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{ConfigStorePort, PendingResume, UserPreferences};
+use crate::domain::schedule::ScheduleTask;
 use crate::infrastructure::config::paths::config_dir;
 use anyhow::Result;
 use std::fs;
@@ -33,6 +34,10 @@ impl FileConfigStore {
 
     fn pending_resume_path() -> PathBuf {
         config_dir().join("pending_resume.json")
+    }
+
+    fn schedules_path() -> PathBuf {
+        config_dir().join("schedules.json")
     }
 
     fn read_perms_file(path: &Path) -> PermissionRules {
@@ -153,6 +158,22 @@ impl ConfigStorePort for FileConfigStore {
             }
             None => {
                 let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn load_schedules(&self) -> Vec<ScheduleTask> {
+        fs::read_to_string(Self::schedules_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<ScheduleTask>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_schedules(&self, tasks: &[ScheduleTask]) {
+        let dir = config_dir();
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Ok(json) = serde_json::to_string_pretty(tasks) {
+                let _ = fs::write(Self::schedules_path(), json);
             }
         }
     }

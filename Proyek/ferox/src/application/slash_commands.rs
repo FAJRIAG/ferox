@@ -5,6 +5,7 @@ use crate::domain::conversation::session::{format_sessions, SessionSummary};
 use crate::domain::conversation::usage::format_token_count;
 use crate::domain::policy::security::PermissionMode;
 use crate::domain::ports::{CheckpointSummary, RemoteSkillEntry};
+use crate::domain::schedule::{ScheduleSpec, ScheduleTask};
 use crate::domain::skill::SkillInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         args: "[no-turn]",
         description: "Cabangkan sesi dari turn tertentu (asli tetap tersimpan)",
         category: "Sesi",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/schedule",
+        args: "[add|run|remove]",
+        description: "Tugas terjadwal: add \"HH:MM|every Nm\" <prompt>",
+        category: "Tools",
         takes_arg: true,
     },
     SlashCommandSpec {
@@ -286,6 +294,7 @@ pub fn format_help(surface: Surface) -> String {
         "/queue [aksi]    antrean durable: add/run/remove/move/clear",
         "/worktree [aksi]  isolasi kerja: new/list/remove/prune (git)",
         "/fork [no-turn]   cabangkan sesi dari turn tertentu",
+        "/schedule [aksi]  tugas terjadwal: add \"HH:MM|every Nm\" <prompt>",
         "/sessions         daftar sesi tersimpan",
         "/resume [no|id]   lanjutkan sesi sebelumnya",
         "/checkpoints      daftar checkpoint file yang bisa di-undo",
@@ -1068,6 +1077,140 @@ pub async fn dispatch_slash_command(
             Err(e) => SlashAction::Message {
                 output: format!("ERROR: {e}"),
                 tone: Tone::Error,
+            },
+        };
+    }
+
+    if text == "/schedule" || text.starts_with("/schedule ") {
+        let rest = text["/schedule".len()..].trim();
+        let (sub, arg) = match rest.split_once(' ') {
+            Some((s, a)) => (s.trim().to_lowercase(), a.trim()),
+            None => (rest.to_lowercase(), ""),
+        };
+        let mut tasks = session.ports.config.load_schedules();
+        return match sub.as_str() {
+            "" | "list" => {
+                if tasks.is_empty() {
+                    SlashAction::Message {
+                        output: "belum ada tugas terjadwal — contoh: /schedule add \"09:00\" review PR\natau interval: /schedule add \"every 30m\" cek CI\n(catatan: eksekusi berjalan selagi ferox terbuka)".to_string(),
+                        tone: Tone::Info,
+                    }
+                } else {
+                    tasks.sort_by_key(|t| t.next_run_ms);
+                    let body = tasks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let state = if t.enabled { "▶" } else { "⏸" };
+                            format!(
+                                "{:>2}. {} [{}] {}\n     {}",
+                                i + 1,
+                                state,
+                                t.spec.as_str(),
+                                t.prompt.chars().take(60).collect::<String>(),
+                                if t.enabled {
+                                    t.spec.describe_next(t.next_run_ms)
+                                } else {
+                                    "nonaktif".to_string()
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    SlashAction::Message {
+                        output: format!("tugas terjadwal:\n{body}\n\n`/schedule run <no>` jalankan sekarang · `/schedule remove <no>` hapus"),
+                        tone: Tone::Info,
+                    }
+                }
+            }
+            "add" => {
+                // Hormati kutip: /schedule add "every 15m" cek CI — atau tanpa kutip.
+                let (spec_raw, prompt) = if let Some(rest) = arg.strip_prefix('"') {
+                    match rest.split_once('"') {
+                        Some((s, p)) => (s.trim(), p.trim()),
+                        None => {
+                            return SlashAction::Message {
+                                output: "ERROR: kutip tidak tertutup — contoh: /schedule add \"09:00\" review PR".to_string(),
+                                tone: Tone::Warn,
+                            };
+                        }
+                    }
+                } else {
+                    match arg.split_once(' ') {
+                        Some((s, p)) => (s.trim(), p.trim()),
+                        None => {
+                            return SlashAction::Message {
+                                output: "ERROR: gunakan `/schedule add \"HH:MM\" <prompt>` atau `/schedule add \"every Nm\" <prompt>`".to_string(),
+                                tone: Tone::Warn,
+                            };
+                        }
+                    }
+                };
+                let Some(spec) = ScheduleSpec::parse(spec_raw) else {
+                    return SlashAction::Message {
+                        output: format!("spesifikasi jadwal tidak valid \"{spec_raw}\" — contoh: \"09:30\", \"every 15m\", \"every 2h\""),
+                        tone: Tone::Warn,
+                    };
+                };
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    return SlashAction::Message {
+                        output: "ERROR: prompt tugas tidak boleh kosong".to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+                let now = chrono::Utc::now().timestamp_millis();
+                tasks.push(ScheduleTask {
+                    id: format!("sch-{now}"),
+                    next_run_ms: spec.next_run_after(now),
+                    spec,
+                    prompt: prompt.to_string(),
+                    last_run_ms: None,
+                    enabled: true,
+                });
+                session.ports.config.save_schedules(&tasks);
+                SlashAction::Message {
+                    output: format!("✓ tugas terjadwal ditambahkan (total {}) — eksekusi berjalan selagi ferox terbuka", tasks.len()),
+                    tone: Tone::Success,
+                }
+            }
+            "run" => {
+                let pos = arg.parse::<usize>().ok();
+                match pos.filter(|p| *p >= 1 && *p <= tasks.len()) {
+                    Some(p) => {
+                        let task = tasks[p - 1].clone();
+                        SlashAction::RunPrompt {
+                            text: task.prompt,
+                            output: format!("▶ menjalankan tugas terjadwal [{}]", task.spec.as_str()),
+                            tone: Tone::Info,
+                        }
+                    }
+                    None => SlashAction::Message {
+                        output: format!("ERROR: nomor tugas tidak valid \"{arg}\" (1-{})", tasks.len()),
+                        tone: Tone::Warn,
+                    },
+                }
+            }
+            "remove" | "rm" => {
+                let pos = arg.parse::<usize>().ok();
+                match pos.filter(|p| *p >= 1 && *p <= tasks.len()) {
+                    Some(p) => {
+                        tasks.remove(p - 1);
+                        session.ports.config.save_schedules(&tasks);
+                        SlashAction::Message {
+                            output: format!("✓ tugas dihapus — sisa {}", tasks.len()),
+                            tone: Tone::Success,
+                        }
+                    }
+                    None => SlashAction::Message {
+                        output: format!("ERROR: nomor tugas tidak valid \"{arg}\" (1-{})", tasks.len()),
+                        tone: Tone::Warn,
+                    },
+                }
+            }
+            other => SlashAction::Message {
+                output: format!("sub-perintah tidak dikenal \"{other}\" — gunakan: list | add | run | remove"),
+                tone: Tone::Warn,
             },
         };
     }

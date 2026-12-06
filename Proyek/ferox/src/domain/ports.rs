@@ -233,6 +233,11 @@ pub trait ConfigStorePort: Send + Sync {
         None
     }
     fn save_pending_resume(&self, _pending: &Option<PendingResume>) {}
+    /// Tugas terjadwal (P03 Fase 2d).
+    fn load_schedules(&self) -> Vec<crate::domain::schedule::ScheduleTask> {
+        Vec::new()
+    }
+    fn save_schedules(&self, _tasks: &[crate::domain::schedule::ScheduleTask]) {}
     fn reset_all(&self) -> Result<()> {
         Ok(())
     }

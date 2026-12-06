@@ -721,6 +721,61 @@ pub async fn run_tui(
                     }
                     // busy → cek lagi di tick berikutnya.
                 }
+                // Scheduled tasks (P03 Fase 2d): tugas jatuh tempo → jalankan saat idle.
+                let resume_pending = pending_resume
+                    .as_ref()
+                    .is_some_and(|p| chrono::Utc::now().timestamp_millis() < p.resume_at);
+                if !resume_pending {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let due = session_slot.as_deref().is_some_and(|s| {
+                        s.ports
+                            .config
+                            .load_schedules()
+                            .iter()
+                            .any(|t| t.enabled && t.next_run_ms <= now_ms)
+                    });
+                    if due {
+                        if let Some(sess) = session_slot.take() {
+                            let mut tasks = sess.ports.config.load_schedules();
+                            let mut prompts: Vec<String> = Vec::new();
+                            for t in tasks.iter_mut() {
+                                if t.enabled && t.next_run_ms <= now_ms {
+                                    t.last_run_ms = Some(now_ms);
+                                    t.next_run_ms = t.spec.next_run_after(now_ms);
+                                    prompts.push(t.prompt.clone());
+                                }
+                            }
+                            sess.ports.config.save_schedules(&tasks);
+                            if let Some(first) = prompts.first().cloned() {
+                                // Prompt ekstra masuk antrean durable berurutan.
+                                if let Ok(mut q) = sess.steer_queue.lock() {
+                                    for p in prompts.iter().skip(1) {
+                                        q.push_back(p.clone());
+                                    }
+                                }
+                                blocks.push(RenderBlock::Assistant {
+                                    text: "⏰ tugas terjadwal jatuh tempo — mengeksekusi…".to_string(),
+                                });
+                                dispatch_queued_or_launch(
+                                    sess,
+                                    first,
+                                    stream,
+                                    &bg_tx,
+                                    &mut blocks,
+                                    &mut busy,
+                                    &mut busy_started,
+                                    &mut activity,
+                                    &mut active_cancel,
+                                    &mut active_task,
+                                    &mut active_turn_block_base,
+                                );
+                            } else {
+                                session_slot = Some(sess);
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
             }
             maybe_bg = bg_rx.recv() => {
                 if let Some(msg) = maybe_bg {

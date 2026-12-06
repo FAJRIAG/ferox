@@ -600,12 +600,14 @@ impl WebClientPort for StubWeb {
 struct StubConfig {
     prefs: Mutex<UserPreferences>,
     pending: Mutex<Option<ferox::domain::ports::PendingResume>>,
+    schedules: Mutex<Vec<ferox::domain::schedule::ScheduleTask>>,
 }
 impl StubConfig {
     fn new() -> Self {
         Self {
             prefs: Mutex::new(UserPreferences::default()),
             pending: Mutex::new(None),
+            schedules: Mutex::new(Vec::new()),
         }
     }
 }
@@ -628,6 +630,12 @@ impl ConfigStorePort for StubConfig {
     }
     fn save_pending_resume(&self, pending: &Option<ferox::domain::ports::PendingResume>) {
         *self.pending.lock().unwrap() = pending.clone();
+    }
+    fn load_schedules(&self) -> Vec<ferox::domain::schedule::ScheduleTask> {
+        self.schedules.lock().unwrap().clone()
+    }
+    fn save_schedules(&self, tasks: &[ferox::domain::schedule::ScheduleTask]) {
+        *self.schedules.lock().unwrap() = tasks.to_vec();
     }
 }
 struct StubUpdater;
@@ -1067,6 +1075,71 @@ async fn run_turn_saves_pending_resume_on_usage_limit() {
     // Reset intent (simulasi dibatalkan/dihapus) → tidak ada lagi.
     cfg.save_pending_resume(&None);
     assert!(cfg.load_pending_resume().is_none());
+}
+
+#[tokio::test]
+async fn schedule_slash_commands_add_list_run_remove() {
+    let cfg = Arc::new(StubConfig::new());
+    let mut session = AgentSession::new(
+        Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
+        "/virtual".into(),
+        false,
+        SessionPorts {
+            sessions: Arc::new(MemSessions(Mutex::new(HashMap::new()))),
+            skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: cfg.clone(),
+            updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
+        },
+        None,
+        None,
+    );
+
+    // add valid
+    let a = dispatch_slash_command(&mut session, "/schedule add \"every 15m\" cek CI", Surface::Repl)
+        .await;
+    let SlashAction::Message { output, .. } = a else {
+        panic!("expected Message")
+    };
+    assert!(output.contains("ditambahkan"), "add={output}");
+    assert_eq!(cfg.load_schedules().len(), 1);
+    assert_eq!(cfg.load_schedules()[0].prompt, "cek CI");
+
+    // add invalid spec
+    let bad = dispatch_slash_command(&mut session, "/schedule add \"ngaco\" x", Surface::Repl).await;
+    let SlashAction::Message { output, .. } = bad else {
+        panic!("expected Message")
+    };
+    assert!(output.contains("tidak valid"), "bad={output}");
+    assert_eq!(cfg.load_schedules().len(), 1);
+
+    // list
+    let l = dispatch_slash_command(&mut session, "/schedule", Surface::Repl).await;
+    let SlashAction::Message { output, .. } = l else {
+        panic!("expected Message")
+    };
+    assert!(output.contains("every 15m") && output.contains("cek CI"), "list={output}");
+
+    // run → RunPrompt dengan prompt tugas
+    let r = dispatch_slash_command(&mut session, "/schedule run 1", Surface::Repl).await;
+    assert!(
+        matches!(r, SlashAction::RunPrompt { ref text, .. } if text == "cek CI"),
+        "run={r:?}"
+    );
+
+    // remove
+    let rm = dispatch_slash_command(&mut session, "/schedule remove 1", Surface::Repl).await;
+    let SlashAction::Message { output, .. } = rm else {
+        panic!("expected Message")
+    };
+    assert!(output.contains("dihapus"), "rm={output}");
+    assert!(cfg.load_schedules().is_empty());
 }
 
 #[tokio::test]
