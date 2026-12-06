@@ -1263,7 +1263,10 @@ async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
             config: Arc::new(StubConfig(Mutex::new(UserPreferences::default()))),
             updater: Arc::new(StubUpdater),
         },
-        Some(Box::new(FileCheckpointStore::with_dir("subtest", sub_cp_dir))),
+        Some(Arc::new(Mutex::new(FileCheckpointStore::with_dir(
+            "subtest",
+            sub_cp_dir,
+        )))),
         None,
     );
     let mut saw_sub_parallel = false;

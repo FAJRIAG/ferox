@@ -10,9 +10,9 @@ use crate::domain::conversation::session::{create_session_id, SessionRecord, Ses
 use crate::domain::conversation::usage::{UsageRecord, UsageTracker};
 use crate::domain::policy::security::PermissionRules;
 use crate::domain::ports::{
-    BackgroundSubagentSpawner, CheckpointPort, CheckpointSummary, ConfigStorePort, FsToolsPort,
+    BackgroundSubagentSpawner, CheckpointSummary, ConfigStorePort, FsToolsPort,
     LlmPort, McpGatewayPort, ProjectContextPort, SessionRepoPort, ShellRunnerPort,
-    SkillRegistryPort, SkillRepoPort, UndoOutcome, UpdaterPort, WebClientPort,
+    SkillRegistryPort, SkillRepoPort, SharedCheckpoints, UndoOutcome, UpdaterPort, WebClientPort,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -48,7 +48,7 @@ pub struct AgentSession {
     pub ports: SessionPorts,
     pub messages: Vec<ChatMessage>,
     pub usage: UsageTracker,
-    pub checkpoints: Option<Box<dyn CheckpointPort>>,
+    pub checkpoints: Option<SharedCheckpoints>,
     pub mcp: Option<Box<dyn McpGatewayPort>>,
     pub sandbox: bool,
     pub permissions: PermissionRules,
@@ -65,7 +65,7 @@ impl AgentSession {
         cwd: PathBuf,
         sandbox: bool,
         ports: SessionPorts,
-        checkpoints: Option<Box<dyn CheckpointPort>>,
+        checkpoints: Option<SharedCheckpoints>,
         mcp: Option<Box<dyn McpGatewayPort>>,
     ) -> Self {
         let id = create_session_id();
@@ -78,7 +78,7 @@ impl AgentSession {
             .and_then(|v| v.parse::<usize>().ok());
         // 0 = unlimited (default: tidak ada batas ronde agar tugas besar tidak terputus di tengah jalan)
         let max_rounds = env_rounds.or(prefs.max_rounds).unwrap_or(0);
-        let mut s = Self {
+        let s = Self {
             id,
             cwd,
             client,
@@ -95,8 +95,10 @@ impl AgentSession {
             steer_queue: Arc::new(Mutex::new(VecDeque::new())),
             bg_subagent_spawner: None,
         };
-        if let Some(cp) = s.checkpoints.as_mut() {
-            cp.reset(&s.id);
+        if let Some(cp) = s.checkpoints.as_ref() {
+            if let Ok(mut cp) = cp.lock() {
+                cp.reset(&s.id);
+            }
         }
         s
     }
@@ -121,7 +123,8 @@ impl AgentSession {
 
     pub fn checkpoint_summaries(&self) -> Vec<CheckpointSummary> {
         self.checkpoints
-            .as_deref()
+            .as_ref()
+            .and_then(|cp| cp.lock().ok())
             .map(|cp| cp.list_summaries(&self.cwd))
             .unwrap_or_default()
     }
@@ -255,8 +258,10 @@ impl AgentSession {
         let sys = self.build_system_prompt();
         self.messages = vec![ChatMessage::system(sys)];
         self.id = create_session_id();
-        if let Some(cp) = self.checkpoints.as_mut() {
-            cp.reset(&self.id);
+        if let Some(cp) = self.checkpoints.as_ref() {
+            if let Ok(mut cp) = cp.lock() {
+                cp.reset(&self.id);
+            }
         }
         self.usage.reset();
     }
@@ -285,8 +290,10 @@ impl AgentSession {
         self.messages = loaded.messages;
         self.refresh_system_prompt();
         self.id = loaded.id;
-        if let Some(cp) = self.checkpoints.as_mut() {
-            cp.reset(&self.id);
+        if let Some(cp) = self.checkpoints.as_ref() {
+            if let Ok(mut cp) = cp.lock() {
+                cp.reset(&self.id);
+            }
         }
         self.usage.reset();
         ResumeResult {
@@ -298,7 +305,7 @@ impl AgentSession {
     }
 
     pub fn undo(&mut self, reference: Option<&str>) -> UndoOutcome {
-        let Some(cp) = self.checkpoints.as_mut() else {
+        let Some(cp_arc) = self.checkpoints.as_ref() else {
             return UndoOutcome {
                 ok: false,
                 reason: "checkpoint tidak aktif".to_string(),
@@ -308,6 +315,20 @@ impl AgentSession {
                 deleted: vec![],
                 skipped: vec![],
             };
+        };
+        let mut cp = match cp_arc.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return UndoOutcome {
+                    ok: false,
+                    reason: "checkpoint store terkunci (subagent background aktif?)".to_string(),
+                    undone_count: 0,
+                    label: String::new(),
+                    restored: vec![],
+                    deleted: vec![],
+                    skipped: vec![],
+                };
+            }
         };
         let res = cp.undo(reference, &mut self.messages);
         if res.ok {

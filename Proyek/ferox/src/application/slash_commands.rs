@@ -810,7 +810,8 @@ pub async fn dispatch_slash_command(
     if text == "/checkpoints" {
         let output = session
             .checkpoints
-            .as_deref()
+            .as_ref()
+            .and_then(|c| c.lock().ok())
             .map(|c| c.format_list(&session.cwd))
             .unwrap_or_else(|| "checkpoint tidak aktif".to_string());
         return SlashAction::Message {
@@ -826,7 +827,8 @@ pub async fn dispatch_slash_command(
             if !summaries.is_empty() {
                 let output = session
                     .checkpoints
-                    .as_deref()
+                    .as_ref()
+                    .and_then(|c| c.lock().ok())
                     .map(|c| c.format_list(&session.cwd))
                     .unwrap_or_default();
                 return SlashAction::UndoPrompt {
@@ -845,7 +847,8 @@ pub async fn dispatch_slash_command(
         }
         let output = session
             .checkpoints
-            .as_deref()
+            .as_ref()
+            .and_then(|c| c.lock().ok())
             .map(|c| c.format_undo_result(&res, &session.cwd))
             .unwrap_or_else(|| "undo berhasil".to_string());
         return SlashAction::HistoryReplaced {

@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 /// Preferensi persisten pengguna (`~/.config/ferox/config.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +166,11 @@ pub trait CheckpointPort: Send + Sync {
     fn format_list(&self, cwd: &Path) -> String;
     fn format_undo_result(&self, res: &UndoOutcome, cwd: &Path) -> String;
 }
+
+/// Checkpoint store yang dapat dibagi dengan subagent background (Arc<Mutex>)
+/// agar setiap `write_file`/`edit_file` BG worker ikut ter-snapshot oleh
+/// checkpoint turn induk yang sedang aktif (dapat dipulihkan via `/undo`).
+pub type SharedCheckpoints = Arc<Mutex<dyn CheckpointPort>>;
 
 pub trait ConfigStorePort: Send + Sync {
     fn load_preferences(&self) -> UserPreferences;

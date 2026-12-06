@@ -207,8 +207,10 @@ pub async fn run_turn(
     }
 
     let convo_len = session.messages.len();
-    if let Some(cp) = session.checkpoints.as_mut() {
-        cp.begin_turn(user_text, convo_len);
+    if let Some(cp) = session.checkpoints.as_ref() {
+        if let Ok(mut cp) = cp.lock() {
+            cp.begin_turn(user_text, convo_len);
+        }
     }
     session.messages.push(ChatMessage::user(user_text));
 
@@ -216,8 +218,10 @@ pub async fn run_turn(
     if outcome.is_err() {
         rollback_turn_to(&mut session.messages, convo_len);
     }
-    if let Some(cp) = session.checkpoints.as_mut() {
-        cp.commit_turn();
+    if let Some(cp) = session.checkpoints.as_ref() {
+        if let Ok(mut cp) = cp.lock() {
+            cp.commit_turn();
+        }
     }
     outcome
 }
@@ -550,10 +554,15 @@ async fn run_turn_inner(
                         web: session.ports.web.as_ref(),
                         mcp: session.mcp.as_deref(),
                     };
-                    let checkpoints = &mut session.checkpoints;
-                    let mut before_write = |p: &std::path::Path| {
-                        if let Some(cp) = checkpoints.as_mut() {
-                            cp.capture_file(p);
+                    // BG worker & foreground sama-sama snapshot sebelum tulis;
+                    // Arc<Mutex> dipakai agar subagent background (tugas terpisah)
+                    // tetap bisa menangkap file ke checkpoint turn induk.
+                    let checkpoints = session.checkpoints.clone();
+                    let mut before_write = move |p: &std::path::Path| {
+                        if let Some(cp) = checkpoints.as_ref() {
+                            if let Ok(mut cp) = cp.lock() {
+                                cp.capture_file(p);
+                            }
                         }
                     };
                     let tool_name_for_out = name.clone();

@@ -2,7 +2,7 @@
 
 use crate::application::agent_session::{AgentSession, SessionPorts};
 use crate::domain::ports::{
-    CheckpointPort, ConfigStorePort, LlmPort, McpGatewayPort, UpdaterPort, UserPreferences,
+    ConfigStorePort, LlmPort, McpGatewayPort, SharedCheckpoints, UpdaterPort, UserPreferences,
 };
 use crate::infrastructure::config::file_config_store::FileConfigStore;
 use crate::infrastructure::config::providers::resolve_provider;
@@ -20,7 +20,7 @@ use crate::infrastructure::updater::github_updater::GithubUpdater;
 use crate::interfaces::cli::args::CliArgs;
 use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub fn create_default_ports() -> SessionPorts {
     SessionPorts {
@@ -110,8 +110,8 @@ pub async fn create_agent_session(
     enable_checkpoints: bool,
 ) -> AgentSession {
     let mcp: Box<dyn McpGatewayPort> = Box::new(StdioMcpManager::create(cwd.clone()).await);
-    let checkpoints: Option<Box<dyn CheckpointPort>> = if enable_checkpoints {
-        Some(Box::new(FileCheckpointStore::new("init")))
+    let checkpoints: Option<SharedCheckpoints> = if enable_checkpoints {
+        Some(Arc::new(Mutex::new(FileCheckpointStore::new("init"))))
     } else {
         None
     };
