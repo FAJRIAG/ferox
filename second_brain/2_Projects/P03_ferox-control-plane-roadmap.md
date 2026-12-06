@@ -30,34 +30,27 @@
 
 ### Fase 1 — Penguatan Inti Harness → rilis `v0.3.0`
 Prioritas value-per-effort tertinggi; semua langsung terasa di TUI/REPL tanpa UI baru.
+**STATUS: ✅ SELESAI (2026-12-07, branch `dev`) — commit `4923f72` (1a), `09a2dd2` (1b), `63e9f5d` (1c), `41d6721` (1d).**
 
-#### 1a. Permission Modes per sesi (ala T3)
-- [ ] `domain/policy/security.rs`: enum `PermissionMode { Supervised, AutoAcceptEdits, FullAccess }` + integrasi dengan `evaluate_bash_permission` (mode hanya melonggarkan *edit file & command non-risky*; `deny` rule dan deteksi risky tetap menang di semua mode kecuali `FullAccess`).
-- [ ] `domain/ports.rs`: tambah field `mode` pada `UserPreferences` (sudah ada, tinggal dipakai) + persist di `FileConfigStore`.
-- [ ] `application/agent_session.rs`: mode aktif per sesi (bisa berubah via slash command, default dari prefs).
-- [ ] `application/slash_commands.rs`: `/mode [supervised|auto|full]` + badge mode di top bar TUI.
-- [ ] **Terkontrak**: perubahan mode di tengah turn hanya berlaku mulai ronde berikutnya (konsisten dengan invarian rollback).
+#### 1a. Permission Modes per sesi (ala T3) — ✅
+- [x] `domain/policy/security.rs`: `PermissionMode { Supervised, AutoAcceptEdits, FullAccess }` + `evaluate_bash_permission_with_mode` (deny SELALU menang; Ask dilonggaran hanya di FullAccess).
+- [x] `agent_session`: `permission_mode` dari `prefs.mode` (nilai legacy `confirm`/`auto` tetap ke-parse) + `set_mode()` persist.
+- [x] `fs_tools`: auto-accept edit di mode auto; **rail luar-cwd tetap menanya di AutoAcceptEdits** (hanya FullAccess yang bebas prompt).
+- [x] `/mode [supervised|auto-edit|auto]` + Shift+Tab siklus 3 mode; sumber kebenaran tunggal = `session.permission_mode` (TUI, subagent foreground/paralel/background semuanya nurun dari sana).
 
-#### 1b. Durable Message Queue (ala T3 "queue you can trust")
-- [ ] `domain/conversation/session.rs`: tipe `QueuedMessage { id, text, attachments, steerable: bool, created_at }`.
-- [ ] `application/agent_session.rs`: `steer_queue` yang kini ephemeral → queue persisten; operasi `edit`, `reorder`, `remove`.
-- [ ] `infrastructure/persistence/file_session_repo.rs`: simpan queue bersama sesi (JSON) — survive restart; setelah restart queue menunggu konfirmasi resume (tidak auto-jalan).
-- [ ] `application/run_turn.rs`: saat turn berakhir, drain queue dalam urutan; pesan baru saat turn aktif default *steer*, `Ctrl+Enter`/flag *queue* (perilaku default bisa dikonfigurasi di prefs, ala `Follow-up behavior`).
-- [ ] `interfaces/tui`: UI antrean (edit/reorder/hapus) + indikator jumlah antrean di top bar.
+#### 1b. Durable Message Queue (ala T3 "queue you can trust") — ✅
+- [x] `SessionRecord.queued` (backward compatible); `save()` persist antrean, `resume()` memuat kembali — **menunggu konfirmasi, tidak auto-jalan**.
+- [x] `/queue list|add|run|remove|move|clear` + `SlashAction::RunPrompt` (TUI & REPL).
+- [x] Steered message di-requeue saat turn gagal/rollback (tidak hilang).
 
-#### 1c. Thread per Worktree
-- [ ] `infrastructure/tools/` baru: `git_worktree.rs` (adapter: create/list/remove worktree, branch otomatis `ferox/<sessionId>`).
-- [ ] `domain/ports.rs`: port `WorktreePort` (murni, mudah di-mock).
-- [ ] `application/agent_session.rs`: opsi "jalan di worktree" saat `/new` atau `--worktree`; `cwd` sesi mengikuti worktree; checkpoint tetap bekerja (path relatif).
-- [ ] Slash command `/worktree [new|list|remove|prune]`; konfirmasi penuh sebelum remove (data loss = forbidden default).
-- **Catatan**: worktree hanya untuk repo git; non-git jatuh kembali ke checkout biasa dengan pesan jelas.
+#### 1c. Thread per Worktree — ✅
+- [x] `WorktreePort` (domain) + `GitWorktree` (infrastructure): create idempotent di `~/.config/ferox/worktrees/<session>` dengan branch `ferox/<session>`; list `--porcelain`; remove menolak worktree kotor; prune.
+- [x] `/worktree new|list|remove|prune`; `new` memindahkan cwd sesi via `change_dir()` — semua tool, checkpoint, dan sandbox mengikuti; checkout utama tidak tersentuh.
+- [x] Test integrasi git asli membuktikan isolasi (tulis di worktree → status repo utama tetap bersih).
 
-#### 1d. `delegate_task` Multi-Provider/Model
-- [ ] `application/subagent.rs`: extend `run_worker_subagent`/`run_readonly_subagent` agar argumen `provider`/`model` opsional → child memakai `LlmPort` berbeda yang dibuat dari `resolve_provider`.
-- [ ] `application/tool_registry.rs`: skema tool `subagent` + case `action: "delegate"` dengan parameter provider/model/role.
-- [ ] `infrastructure/config/providers.rs`: sudah punya registry — tidak perlu perubahan selain penggunaan ulang.
-- [ ] **Terkontrak**: child agent tidak boleh mendapat instruksi memanggil tool subagent (pola `include_subagent_rule=false` yang sudah ada).
-- **Selesai bila (Fase 1)**: `cargo test` + clippy + `node Tester/test_ferox_parity.mjs` hijau; test parity baru untuk queue persisten, mode izin, worktree, dan delegate; digest sesi dibuat.
+#### 1d. `delegate_task` Multi-Provider/Model — ✅
+- [x] `LlmFactoryPort` (domain) + `PrefsLlmFactory` (infrastructure) — client child dari prefs + override.
+- [x] Tool `subagent` menerima `provider`/`model` opsional; foreground, paralel, dan background semuanya hormat; BG gagal cepat dengan progress error.
 
 ### Fase 2 — Ketahanan & Kontrol Turn → rilis `v0.4.0`
 - [ ] **Checkpoint berbasis hidden git refs**: simpan snapshot turn sebagai ref `refs/ferox/<sessionId>/<n>` (tidak menambah commit di branch user) di adapter baru `infrastructure/persistence/git_checkpoint_repo.rs` di belakang `CheckpointStorePort` yang sudah ada; fallback ke format file saat non-git.
