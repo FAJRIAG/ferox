@@ -921,6 +921,64 @@ async fn durable_queue_roundtrip_and_slash_commands() {
 }
 
 #[tokio::test]
+async fn fork_session_copies_history_and_switches() {
+    let sessions = Arc::new(MemSessions(Mutex::new(HashMap::new())));
+    let cfg = Arc::new(StubConfig(Mutex::new(UserPreferences::default())));
+    let mut session = AgentSession::new(
+        Arc::new(StubLlm(Mutex::new("openai/gpt-4o-mini".into()))),
+        "/virtual".into(),
+        false,
+        SessionPorts {
+            sessions: sessions.clone(),
+            skills: Arc::new(StubSkills),
+            skill_registry: Arc::new(StubSkillRegistry),
+            project_context: Arc::new(StubCtx),
+            fs_tools: Arc::new(StubFs),
+            shell: Arc::new(StubShell),
+            web: Arc::new(StubWeb),
+            config: cfg.clone(),
+            updater: Arc::new(StubUpdater),
+            worktrees: Arc::new(StubWorktree),
+            llm_factory: Arc::new(StubLlmFactory),
+        },
+        None,
+        None,
+    );
+    session.messages.push(ChatMessage::user("t1"));
+    session
+        .messages
+        .push(ChatMessage::assistant(Some("a1".to_string()), None));
+    session.messages.push(ChatMessage::user("t2"));
+    session.enqueue("antrean ikut fork");
+    let old_id = session.id.clone();
+    // Dunia nyata: sesi asli sudah tersimpan oleh autosave per-turn.
+    session.save(true);
+
+    // Fork sampai akhir turn 1 → potong sebelum user message ke-2.
+    let new_id = session.fork(Some(1)).unwrap();
+    assert_ne!(new_id, old_id, "fork harus punya id baru");
+    assert_eq!(session.id, new_id, "sesi aktif berpindah ke fork");
+    assert_eq!(session.messages.len(), 3, "system + t1 + a1");
+    assert_eq!(session.messages[1].content.as_deref(), Some("t1"));
+
+    // Sesi asli tetap utuh di repo; fork tersimpan juga.
+    {
+        let map = sessions.0.lock().unwrap();
+        assert!(map.contains_key(&old_id), "sesi asli tetap tersimpan");
+        assert!(map.contains_key(&new_id), "fork tersimpan");
+    }
+
+    // Fork penuh dari fork → seluruh riwayat ikut.
+    let full_id = session.fork(None).unwrap();
+    assert_eq!(session.messages.len(), 3);
+    assert!(sessions.0.lock().unwrap().contains_key(&full_id));
+
+    // Fork ke nomor turn yang melebihi isi → seluruh riwayat.
+    session.fork(Some(99)).unwrap();
+    assert_eq!(session.messages.len(), 3);
+}
+
+#[tokio::test]
 async fn maturity_permissions_gitignore_fuzzy_edit_and_parallel_tools() {
     // 1. Permission rules (deny selalu menang atas allow + wildcard)
     let rules = PermissionRules {

@@ -125,6 +125,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: true,
     },
     SlashCommandSpec {
+        name: "/fork",
+        args: "[no-turn]",
+        description: "Cabangkan sesi dari turn tertentu (asli tetap tersimpan)",
+        category: "Sesi",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         args: "",
         description: "Daftar sesi percakapan tersimpan",
@@ -278,6 +285,7 @@ pub fn format_help(surface: Surface) -> String {
         "/mode [m]         mode izin: supervised / auto-edit / auto (full access)",
         "/queue [aksi]    antrean durable: add/run/remove/move/clear",
         "/worktree [aksi]  isolasi kerja: new/list/remove/prune (git)",
+        "/fork [no-turn]   cabangkan sesi dari turn tertentu",
         "/sessions         daftar sesi tersimpan",
         "/resume [no|id]   lanjutkan sesi sebelumnya",
         "/checkpoints      daftar checkpoint file yang bisa di-undo",
@@ -1031,6 +1039,35 @@ pub async fn dispatch_slash_command(
             other => SlashAction::Message {
                 output: format!("sub-perintah tidak dikenal \"{other}\" — gunakan: new | list | remove | prune"),
                 tone: Tone::Warn,
+            },
+        };
+    }
+
+    if text == "/fork" || text.starts_with("/fork ") {
+        let arg = text["/fork".len()..].trim();
+        let upto = if arg.is_empty() {
+            None
+        } else {
+            match arg.parse::<usize>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    return SlashAction::Message {
+                        output: "gunakan `/fork` (seluruh riwayat) atau `/fork <no-turn>` (mis. /fork 2)".to_string(),
+                        tone: Tone::Warn,
+                    };
+                }
+            }
+        };
+        return match session.fork(upto) {
+            Ok(new_id) => SlashAction::HistoryReplaced {
+                output: format!(
+                    "✓ fork dibuat: {new_id}\nsesi aktif sekarang fork ini; sesi asli tetap tersimpan (`/sessions`)"
+                ),
+                tone: Tone::Success,
+            },
+            Err(e) => SlashAction::Message {
+                output: format!("ERROR: {e}"),
+                tone: Tone::Error,
             },
         };
     }

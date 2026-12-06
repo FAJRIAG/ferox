@@ -433,6 +433,57 @@ impl AgentSession {
         }
     }
 
+    /// Fork sesi aktif menjadi sesi baru pada batas turn tertentu.
+    /// `upto_turn = None` → seluruh riwayat; `Some(n)` → sampai akhir turn ke-n
+    /// (potong sebelum user message ke-(n+1)). Sesi aktif berpindah menjadi
+    /// fork-nya; sesi asli tetap tersimpan utuh di disk.
+    pub fn fork(&mut self, upto_turn: Option<usize>) -> Result<String> {
+        let cut = match upto_turn {
+            None => self.messages.len(),
+            Some(n) => {
+                let mut seen = 0usize;
+                let mut cut = self.messages.len();
+                for (i, m) in self.messages.iter().enumerate() {
+                    if m.role == "user" {
+                        seen += 1;
+                        if seen > n {
+                            cut = i;
+                            break;
+                        }
+                    }
+                }
+                cut.max(1) // system prompt selalu ikut
+            }
+        };
+        let messages = self.messages[..cut].to_vec();
+        let new_id = create_session_id();
+        let queued = self
+            .steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let rec = SessionRecord {
+            id: new_id.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            model: self.client.model(),
+            updated_at: Utc::now().timestamp_millis(),
+            messages: messages.clone(),
+            queued,
+        };
+        self.ports.sessions.save(&rec)?;
+        // Sesi aktif menjadi fork-nya: id baru, checkpoint baru, usage segar.
+        self.id = new_id.clone();
+        self.messages = messages;
+        if let Some(cp) = self.checkpoints.as_ref() {
+            if let Ok(mut cp) = cp.lock() {
+                cp.reset(&self.id);
+            }
+        }
+        self.usage.reset();
+        self.save(true);
+        Ok(new_id)
+    }
+
     pub fn undo(&mut self, reference: Option<&str>) -> UndoOutcome {
         let Some(cp_arc) = self.checkpoints.as_ref() else {
             return UndoOutcome {
