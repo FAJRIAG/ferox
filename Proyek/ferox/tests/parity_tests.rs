@@ -196,6 +196,32 @@ async fn fs_tools_and_checkpoint_undo() {
         .unwrap();
     assert!(w.starts_with("wrote a/b/demo.js"));
 
+    // Regresi: file BARU di luar cwd wajib konfirmasi (tidak boleh ditulis diam-diam).
+    let outside = std::env::temp_dir().join(format!("ferox-outside-{}", create_session_id()));
+    let mut always_no = |_: String| Box::pin(async { false }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+    let denied = fs_tools
+        .write_file(
+            &json!({"path": outside.join("evil.txt").to_string_lossy(), "content": "pwn"}),
+            &tmp,
+            &mut always_no,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(denied.contains("CANCELLED"), "denied={denied}");
+    assert!(!outside.join("evil.txt").exists(), "file luar cwd tidak boleh tercipta tanpa izin");
+    let allowed = fs_tools
+        .write_file(
+            &json!({"path": outside.join("ok.txt").to_string_lossy(), "content": "fine"}),
+            &tmp,
+            &mut always_yes,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(allowed.starts_with("wrote"), "allowed={allowed}");
+    let _ = fs::remove_dir_all(&outside);
+
     // edit_file preserves $&, $$, $1, $' literally & rejects empty old_string
     let bad = fs_tools
         .edit_file(

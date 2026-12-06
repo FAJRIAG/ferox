@@ -42,6 +42,24 @@ fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// True bila target tulis berada di dalam direktori kerja sesi.
+/// File existing di-kanonikalisasi (menangkap symlink yang keluar dari cwd);
+/// file baru memakai parent yang di-kanonikalisasi.
+fn is_within_cwd(cwd: &Path, p: &Path) -> bool {
+    let cwd_abs = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let p_abs = if fs::symlink_metadata(p).is_ok() {
+        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        let parent = p.parent().unwrap_or(p);
+        fs::canonicalize(parent)
+            .map(|abs| abs.join(p.file_name().unwrap_or_default()))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    // Fallback leksikal: parent belum ada / cwd non-kanonik (mis. /var → /private/var
+    // di macOS) tidak boleh memicu prompt palsu untuk tulisan dalam cwd.
+    p_abs.starts_with(&cwd_abs) || p.starts_with(cwd)
+}
+
 /// Pemindaian file mematuhi `.gitignore`, `.git/info/exclude`, dan melewati direktori build/VCS.
 fn walk_files(root: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -211,6 +229,15 @@ impl FsToolsPort for StdFsTools {
             return Ok("ERROR: content must be a string".to_string());
         };
         let p = resolve_path(cwd, raw);
+        // File BARU di luar direktori kerja = jalur escape sandbox paling murah
+        // (mis. /Library/LaunchAgents/...). Wajib konfirmasi eksplisit; file
+        // existing di luar cwd sudah tercakup oleh confirm overwrite di bawah.
+        if fs::symlink_metadata(&p).is_err()
+            && !is_within_cwd(cwd, &p)
+            && !confirm(format!("Create new file OUTSIDE the working directory: {raw}?")).await
+        {
+            return Ok("CANCELLED by user (outside-cwd write)".to_string());
+        }
         if fs::symlink_metadata(&p).is_ok() {
             if let Ok(existing) = fs::read_to_string(&p) {
                 if existing == content {
